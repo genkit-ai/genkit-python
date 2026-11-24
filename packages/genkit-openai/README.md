@@ -85,6 +85,13 @@ alias.
 On `gpt-image-2` and older GPT Image models they fail before the request is
 sent. To send one anyway, pass it as `extra={'quality': 'xhigh'}`.
 
+## Structured output
+
+OpenAI only accepts an object at the root of an output schema, so `OpenAI()`
+sends any other schema (a list, enum or scalar, such as `output_schema=list[str]`
+or a `str` Enum) as the `value` property of an object and unwraps the reply.
+`response.output` and the streamed chunks hold the value itself.
+
 ## Mistral
 
 `Mistral()` registers Mistral's models and embedders under `mistral/`, as the

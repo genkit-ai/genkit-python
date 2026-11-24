@@ -673,7 +673,13 @@ class OpenAI(Plugin):
         async def _generate(request: ModelRequest[OpenAIConfig], ctx: ModelContext) -> ModelResponse:
             client = self._client_for_call(request, ctx)
             openai_model = OpenAIModelHandler(
-                OpenAIModel(name, client, supports=info.supports, mistral=self._uses_mistral_names(client))
+                OpenAIModel(
+                    name,
+                    client,
+                    supports=info.supports,
+                    mistral=self._uses_mistral_names(client),
+                    object_schema_root=True,
+                )
             )
             return await openai_model.generate(request, ctx)
 

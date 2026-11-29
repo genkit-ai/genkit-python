@@ -1887,12 +1887,13 @@ async def test__generate_stream_keeps_parallel_tool_calls_apart_without_an_index
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('interleaved', [False, True], ids=['consecutive', 'interleaved'])
 async def test__generate_stream_treats_a_repeated_id_without_an_index_as_the_same_call(
-    sample_request: ModelRequest, make_chunk: Callable[..., ChatCompletionChunk]
+    sample_request: ModelRequest, make_chunk: Callable[..., ChatCompletionChunk], interleaved: bool
 ) -> None:
-    """A fragment that repeats the current call's id continues it."""
+    """A fragment that repeats a call id continues that call."""
     mock_client = MagicMock()
-    mock_client.chat.completions.create = _mock_stream([
+    chunks = [
         _delta_chunk(
             make_chunk,
             tool_calls=[
@@ -1903,7 +1904,20 @@ async def test__generate_stream_treats_a_repeated_id_without_an_index_as_the_sam
             make_chunk,
             tool_calls=[{'id': 'call_a', 'type': 'function', 'function': {'arguments': '"Paris"}'}}],
         ),
-    ])
+    ]
+    expected = [('call_a', 'get_weather', {'city': 'Paris'})]
+    if interleaved:
+        chunks.insert(
+            1,
+            _delta_chunk(
+                make_chunk,
+                tool_calls=[
+                    {'id': 'call_b', 'type': 'function', 'function': {'name': 'get_time', 'arguments': '{"tz": "UTC"}'}}
+                ],
+            ),
+        )
+        expected.append(('call_b', 'get_time', {'tz': 'UTC'}))
+    mock_client.chat.completions.create = _mock_stream(chunks)
 
     model = OpenAIModel(model='gemini-2.5-flash', client=mock_client)
 
@@ -1911,4 +1925,4 @@ async def test__generate_stream_treats_a_repeated_id_without_an_index_as_the_sam
 
     assert response.message is not None
     requests = [p.tool_request for p in response.message.content if p.tool_request is not None]
-    assert [(r.ref, r.name, r.input) for r in requests] == [('call_a', 'get_weather', {'city': 'Paris'})]
+    assert [(r.ref, r.name, r.input) for r in requests] == expected

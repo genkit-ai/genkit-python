@@ -185,8 +185,9 @@ def _tool_call_key(tool_call: Any, accumulated: dict[int, Any]) -> int:  # noqa:
     """The slot a streamed tool call fragment accumulates into.
 
     OpenAI sends an ``index`` on every fragment. Some OpenAI-compatible endpoints
-    (Gemini) omit it: a fragment with a new ``id`` (or, lacking an id, a function name)
-    then starts a new call, and any other fragment continues the latest one.
+    (Gemini) omit it. Match fragments with an id to their existing slot or
+    start a new call. Without an id, a function name starts a new call and
+    other fragments continue the latest one.
     """
     if tool_call.index is not None:
         return tool_call.index
@@ -194,10 +195,13 @@ def _tool_call_key(tool_call: Any, accumulated: dict[int, Any]) -> int:  # noqa:
         return 0
     latest = max(accumulated)
     if tool_call.id:
-        starts_new_call = tool_call.id != accumulated[latest].id
-    else:
-        starts_new_call = bool(tool_call.function and tool_call.function.name)
-    return latest + 1 if starts_new_call else latest
+        for key, call in accumulated.items():
+            if call.id == tool_call.id:
+                return key
+        return latest + 1
+    if tool_call.function and tool_call.function.name:
+        return latest + 1
+    return latest
 
 
 def _failure_message(extras: dict[str, Any] | None) -> str | None:

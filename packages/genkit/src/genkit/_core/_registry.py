@@ -28,6 +28,7 @@ from dotpromptz import Dotprompt
 from pydantic import BaseModel
 from typing_extensions import Never, TypeVar
 
+from genkit._core import _background
 from genkit._core._action import (
     GENKIT_DYNAMIC_ACTION_PROVIDER_ATTR,
     Action,
@@ -55,7 +56,7 @@ from genkit._core._model import (
 from genkit._core._operation import Operation
 from genkit._core._plugin import Plugin, resolved_action_name
 from genkit._core._tool import Tool
-from genkit._core._typing import ActionMetadata, EmbedResponse
+from genkit._core._typing import ActionMetadata, EmbedResponse, EvalResponse, EvaluatorRequest
 
 logger = get_logger(__name__)
 
@@ -927,6 +928,20 @@ class Registry:
             action,
         )
 
+    async def resolve_evaluator(self, name: str) -> Action[EvaluatorRequest, EvalResponse, Never] | None:
+        """Resolve an evaluator action by name with full type information.
+
+        Args:
+            name: The evaluator name (e.g., "my-evaluator" or "plugin/evaluator").
+
+        Returns:
+            A fully typed evaluator action, or None if not found.
+        """
+        action = await self.resolve_action(ActionKind.EVALUATOR, name)
+        if action is None:
+            return None
+        return cast(Action[EvaluatorRequest, EvalResponse, Never], action)
+
 
 def define_dynamic_action_provider(
     registry: Registry,
@@ -952,3 +967,9 @@ def define_dynamic_action_provider(
 
     # DynamicActionProvider stamps itself on ``action``.
     return DynamicActionProvider(action, fn, cache_ttl_millis)
+
+
+# _background imports Registry only for type checking (this module imports it at
+# runtime). Bind the name there so typing.get_type_hints() can resolve
+# BackgroundAction.lookup's `registry: Registry` (FastAPI/Pydantic introspection).
+_background.Registry = Registry

@@ -18,7 +18,6 @@
 
 from __future__ import annotations
 
-import base64
 import inspect
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
@@ -32,16 +31,30 @@ from genkit._core._action import (
     Action,
     ActionContext,
     ActionKind,
+    CtxDefaultInputFn,
+    DefaultedAction,
+    DefaultInputCtxFn,
+    DefaultInputFn,
     get_func_description,
     resolve_type_hints,
 )
 from genkit._core._error import ErrorReason, GenkitError
-from genkit._core._model import MultipartToolResponse, Part, as_part
+from genkit._core._model import (
+    MultipartToolResponse,
+    Part,
+    as_part,
+    dump_part as dump_part,
+    dump_tool_metadata as dump_tool_metadata,
+    dump_tool_output as dump_tool_output,
+    live_payload_error as live_payload_error,
+    wire_part_is_live as wire_part_is_live,
+)
 from genkit._core._schema import to_json_schema
 from genkit._core._telemetry._instrumentation import set_custom_metadata_attributes
 from genkit._core._typing import MultipartToolResponse as MultipartToolResponseData, ToolDefinition
 
-InputT = TypeVar('InputT', default=Any)
+# Contravariant, like Action's InputT.
+InputT = TypeVar('InputT', default=Any, contravariant=True)
 OutputT = TypeVar('OutputT', default=Any)
 ChunkT = TypeVar('ChunkT', default=Any)
 
@@ -60,70 +73,6 @@ _tool_resumed_metadata: ContextVar[dict[str, Any] | None] = ContextVar('tool_res
 _tool_original_input: ContextVar[Any | None] = ContextVar('tool_original_input', default=None)  # noqa: ANN401
 
 
-def _usable_locator(value: object) -> bool:
-    return isinstance(value, str) and bool(value.strip())
-
-
-def wire_part_is_live(dumped: dict[str, Any]) -> bool:
-    """True when a dumped part has a payload a model plugin can actually use."""
-    if isinstance(dumped.get('text'), str):
-        return True
-    media = dumped.get('media')
-    if isinstance(media, dict) and _usable_locator(media.get('url')):
-        return True
-    if dumped.get('data') is not None or dumped.get('custom') is not None:
-        return True
-    if isinstance(dumped.get('reasoning'), str):
-        return True
-    resource = dumped.get('resource')
-    if isinstance(resource, dict) and _usable_locator(resource.get('uri')):
-        return True
-    tool_request = dumped.get('toolRequest')
-    if isinstance(tool_request, dict) and _usable_locator(tool_request.get('name')):
-        return True
-    tool_response = dumped.get('toolResponse')
-    if isinstance(tool_response, dict) and _usable_locator(tool_response.get('name')):
-        return True
-    return False
-
-
-def _wire_fallback(obj: object) -> object:
-    if isinstance(obj, bytes):
-        try:
-            return base64.b64encode(obj).decode('utf-8')
-        except Exception:
-            return '<bytes>'
-    raise TypeError(f'{type(obj).__name__} is not JSON-serializable')
-
-
-def dump_part(part: Part, *, tool_name: str | None = None, what: str = 'content') -> dict[str, Any]:
-    """Dump a part to JSON-compatible wire dict, raising INVALID_ARGUMENT if unserializable."""
-    try:
-        return as_part(part).model_dump(mode='json', by_alias=True, exclude_none=True, fallback=_wire_fallback)
-    except GenkitError:
-        raise
-    except Exception as e:
-        if tool_name is not None:
-            message = f'Tool {tool_name!r} {what} is not JSON-serializable.'
-        else:
-            message = f'MultipartToolResponse {what} is not JSON-serializable.'
-        raise GenkitError(
-            status='INVALID_ARGUMENT',
-            message=message,
-            cause=e,
-            reason=ErrorReason.INVALID_PART,
-        ) from e
-
-
-def live_payload_error(*, tool_name: str, where: str) -> GenkitError:
-    """Build the INVALID_ARGUMENT error for a part with no usable payload."""
-    return GenkitError(
-        status='INVALID_ARGUMENT',
-        message=f'Tool {tool_name!r} {where} includes a part with no live payload.',
-        reason=ErrorReason.INVALID_PART,
-    )
-
-
 def require_live_part(part: Part, *, tool_name: str | None = None, where: str = 'content') -> Part:
     """Return ``part`` as a :class:`Part` if it carries a live payload, else raise ``INVALID_ARGUMENT``."""
     p = as_part(part)
@@ -136,41 +85,6 @@ def require_live_part(part: Part, *, tool_name: str | None = None, where: str = 
         status='INVALID_ARGUMENT',
         message='MultipartToolResponse content includes a part with no live payload.',
         reason=ErrorReason.INVALID_PART,
-    )
-
-
-def dump_tool_output(value: Any, *, tool_name: str | None = None, what: str = 'output') -> Any:  # noqa: ANN401
-    """Dump structured output the way the advertised JSON Schema describes it."""
-    try:
-        if isinstance(value, BaseModel):
-            return value.model_dump(mode='json', by_alias=True)
-        return TypeAdapter(object).dump_python(value, mode='json', by_alias=True)
-    except GenkitError:
-        raise
-    except Exception as e:
-        # The handler already ran. A dump crash here would look like an
-        # internal failure, and a retry would do the side effect twice.
-        name = tool_name if tool_name is not None else 'tool'
-        raise GenkitError(
-            status='INVALID_ARGUMENT',
-            message=f'Tool {name!r} {what} is not JSON-serializable.',
-            cause=e,
-            reason=ErrorReason.INVALID_INPUT,
-        ) from e
-
-
-def dump_tool_metadata(value: dict[str, Any] | None, *, tool_name: str | None = None) -> dict[str, Any] | None:
-    """Dump envelope metadata the same way as structured output."""
-    if value is None:
-        return None
-    dumped = dump_tool_output(value, tool_name=tool_name, what='metadata')
-    if isinstance(dumped, dict):
-        return dumped
-    name = tool_name if tool_name is not None else 'tool'
-    raise GenkitError(
-        status='INVALID_ARGUMENT',
-        message=f'Tool {name!r} metadata is not a JSON object.',
-        reason=ErrorReason.INVALID_INPUT,
     )
 
 
@@ -359,10 +273,33 @@ class Tool(Action[InputT, OutputT, ChunkT, None]):
         input_schema: type[BaseModel] | dict[str, object] | None = None,
     ) -> None: ...
 
+    # The defaulted-input shapes are self-typed to DefaultedTool, so they
+    # apply when define_tool builds one. Tool(fn) itself stays a Tool and
+    # skips them. `(x = ..., ctx = None)` also fits (input, ctx); catch it first.
+    @overload
+    def __init__(
+        self: DefaultedTool[_I, _O, _C],
+        func: DefaultInputCtxFn[ToolContext[_C], _I, _O],
+        *,
+        name: str | None = None,
+        description: str | None = None,
+        input_schema: type[BaseModel] | dict[str, object] | None = None,
+    ) -> None: ...
+
     @overload
     def __init__(
         self: Tool[_I, _O, _C],
         func: Callable[[_I, ToolContext[_C]], Awaitable[_O]],
+        *,
+        name: str | None = None,
+        description: str | None = None,
+        input_schema: type[BaseModel] | dict[str, object] | None = None,
+    ) -> None: ...
+
+    @overload
+    def __init__(
+        self: DefaultedTool[_I, _O, _C],
+        func: CtxDefaultInputFn[ToolContext[_C], _I, _O],
         *,
         name: str | None = None,
         description: str | None = None,
@@ -391,8 +328,18 @@ class Tool(Action[InputT, OutputT, ChunkT, None]):
 
     @overload
     def __init__(
-        self: Tool[Any, _O, _C],
+        self: Tool[None, _O, _C],
         func: Callable[[ToolContext[_C]], Awaitable[_O]],
+        *,
+        name: str | None = None,
+        description: str | None = None,
+        input_schema: type[BaseModel] | dict[str, object] | None = None,
+    ) -> None: ...
+
+    @overload
+    def __init__(
+        self: DefaultedTool[_I, _O, Any],
+        func: DefaultInputFn[_I, _O],
         *,
         name: str | None = None,
         description: str | None = None,
@@ -495,13 +442,13 @@ class Tool(Action[InputT, OutputT, ChunkT, None]):
         self._wire_action = wire
 
     @classmethod
-    def from_action(cls, action: Action[InputT, OutputT, ChunkT, Any]) -> Tool[InputT, OutputT, ChunkT]:
+    def from_action(cls, action: Action[_I, _O, _C, Any]) -> Tool[_I, _O, _C]:
         """View a tool ``Action`` that wasn't built as a ``Tool`` (plugin, DAP, hand-registered) as one.
 
         Shares the action's function and metadata; there is no ``tool.v2`` companion.
         """
         if isinstance(action, Tool):
-            return action
+            return cast(Tool[_I, _O, _C], action)  # pyrefly: ignore[redundant-cast] - ty needs it
         return _ActionTool(action)
 
     @property
@@ -552,6 +499,16 @@ class Tool(Action[InputT, OutputT, ChunkT, None]):
         output = await super()._invoke(input, ctx)
         as_multipart_tool_response(output, tool_name=self.name)
         return output
+
+
+class DefaultedTool(DefaultedAction[InputT, OutputT, ChunkT, None], Tool[InputT, OutputT, ChunkT]):
+    """A ``Tool`` whose function gives the input a default.
+
+    ``@ai.tool`` and ``define_tool`` return one for ``async def
+    check_allergens(dish: str = 'pad thai')``. ``await check_allergens()``
+    runs with the default; ``await check_allergens(None)`` is a type error.
+    It's still a ``Tool``, so a ``Tool[str, str]`` annotation accepts it.
+    """
 
 
 class _ActionTool(Tool[InputT, OutputT, ChunkT]):

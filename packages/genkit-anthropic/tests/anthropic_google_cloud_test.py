@@ -249,6 +249,7 @@ async def test_google_cloud_retries_credentials_after_a_failed_load(fake_adc: Ma
         await plugin._backend.request_client(None)
     client = await plugin._backend.request_client(None)
 
+    assert isinstance(client, AsyncAnthropicVertex)
     assert client.credentials is FAKE_CREDENTIALS
     assert fake_adc.call_count == 2
 

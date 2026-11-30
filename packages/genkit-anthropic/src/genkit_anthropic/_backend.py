@@ -37,6 +37,11 @@ class Backend(ABC, Generic[ClientT_co]):
 
     # Sent on beta-surface calls that don't pass their own betas.
     default_betas: ClassVar[tuple[str, ...]] = ()
+    # Whether list_actions() appends SUPPORTED_ANTHROPIC_MODELS to what the
+    # backend lists. True when the backend accepts bare Anthropic API ids
+    # (Anthropic API, Google Cloud); False for backends with their own id scheme
+    # (Amazon Bedrock Runtime).
+    include_static_catalog: ClassVar[bool] = True
 
     @abstractmethod
     def _new_client(self) -> ClientT_co:

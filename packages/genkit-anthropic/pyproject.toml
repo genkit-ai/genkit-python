@@ -59,6 +59,8 @@ version = "0.14.0"
 [project.optional-dependencies]
 # Anthropic(backend=GoogleCloud()): google-auth for application default credentials.
 google-cloud = ["anthropic[vertex]>=0.96.0,<1"]
+# Anthropic(backend=AmazonBedrock()): boto3 and botocore for AWS SigV4 signing.
+amazon-bedrock = ["anthropic[bedrock]>=0.96.0,<1"]
 
 [project.urls]
 "Bug Tracker"   = "https://github.com/genkit-ai/genkit-python/issues"

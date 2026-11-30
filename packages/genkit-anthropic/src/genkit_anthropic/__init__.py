@@ -55,15 +55,21 @@ Credentials:
     and billed to the project (``uv add 'genkit-anthropic[google-cloud]'``).
     Refs, config and ``.prompt`` files stay the same.
 
+    ``Anthropic(backend=AmazonBedrock(region=...))`` serves Claude from Amazon
+    Bedrock Runtime with AWS credentials or a Bedrock bearer token
+    (``uv add 'genkit-anthropic[amazon-bedrock]'``).
+
 See Also:
     - Anthropic documentation: https://docs.anthropic.com/
 """
 
+from genkit_anthropic._amazon_bedrock import AmazonBedrock
 from genkit_anthropic._config import AnthropicConfig, Effort, ThinkingDisplay, ThinkingMode
 from genkit_anthropic._google_cloud import GoogleCloud
 from genkit_anthropic._plugin import Anthropic
 
 __all__ = [
+    'AmazonBedrock',
     'Anthropic',
     'AnthropicConfig',
     'Effort',

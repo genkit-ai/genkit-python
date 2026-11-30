@@ -92,6 +92,8 @@ async def test_generate_ollama_preserves_tool_property_enums(server: Server) -> 
     class InventoryQuery(BaseModel):
         warehouse: Literal['north', 'south']
         priority: Literal[0, 1]
+        region: Literal['us', 'eu'] | None = None
+        code: Literal['a', 'b'] | int = 0
         sku: str
 
     @ai.tool()
@@ -104,6 +106,8 @@ async def test_generate_ollama_preserves_tool_property_enums(server: Server) -> 
     properties = server.last_body['tools'][0]['function']['parameters']['properties']
     assert properties['warehouse'].get('enum') == ['north', 'south']
     assert properties['priority'].get('enum') == [0, 1]
+    assert properties['region'].get('enum') == ['us', 'eu']
+    assert 'enum' not in properties['code']
     assert 'enum' not in properties['sku']
 
 

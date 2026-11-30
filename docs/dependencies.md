@@ -21,18 +21,18 @@ Leave everything else floor-only (`starlette`, `anyio`, `structlog`, `uvicorn`, 
 
 A floor promises Genkit works at that version. When a PR uses a newer API, the floor must rise in the same PR.
 
-- **CI gate:** `tests-minimum-deps` in `python.yml` resolves direct deps at their floors (`uv lock --resolution lowest-direct`) and runs tests on Python 3.10. It runs automatically on every PR; CI doesn't run `bin/find_min_dep_version` because binary-searching PyPI takes several test runs.
-- **When `tests-minimum-deps` fails on your PR:** say `genkit-openai` declares `openai>=1.60.0`, `uv.lock` has `1.90.0`, and your PR calls a field added in `1.68.0`—regular tests pass, `tests-minimum-deps` fails. Run `bin/find_min_dep_version` locally with `--apply` to find the exact cutoff, rewrite `pyproject.toml`, and refresh `uv.lock`:
+- **CI gate:** `tests-minimum-deps` in `python.yml` resolves direct deps at their declared `>=` floors (`uv lock --resolution lowest-direct`) and runs tests on Python 3.10. It runs automatically on every PR.
+- **When `tests-minimum-deps` fails on your PR:** regular `tests` passed on `uv.lock` (newest), so the PR relies on an API or fix newer than a declared `>=` floor. The failed CI log prints a self-contained prompt you can copy-paste straight into a coding agent, or follow the same steps by hand:
+  1. **Check whether a small code tweak keeps the current floor working.** Prefer keeping compatibility over raising a floor when the fix is simple.
+  2. **Otherwise, find the lowest passing release:** check the failing dependency's release notes/changelog for the missing API or fix (and probe candidate versions if the cutoff isn't obvious).
+     - **Shared deps** (`pydantic`, `anyio`, `httpx`, `fastapi`, `opentelemetry-*`): avoid jumping straight to `uv.lock`, since users often pin these in their apps.
+     - **Leaf provider SDKs** (`openai`, `anthropic`, `google-genai`, `ollama`): finding the exact cutoff is preferred, or bumping straight to the `uv.lock` version is fine if unclear (overshooting fails cleanly at `pip install` time instead of crashing at runtime).
+  3. **Update `>=` in `packages/<pkg>/pyproject.toml`** (keep any `<N` cap intact), verify locally, and refresh the lockfile:
 
-  ```bash
-  bin/find_min_dep_version genkit-openai openai --apply
-  # => openai==1.64.0: FAIL (3 failed, 486 passed)
-  #    openai==1.68.0: PASS (489 passed)
-  #    RESULT: genkit-openai requires openai>=1.68.0 (currently declared >=1.60.0)
-  #    APPLIED: updated packages/genkit-openai/pyproject.toml to openai>=1.68.0 and refreshed uv.lock.
-  ```
-
-- **Shortcut when `find_min_dep_version` is slow** (e.g., `boto3` has hundreds of releases between the floor and `uv.lock`, or a big suite takes minutes per step): set the floor straight to the version already in `uv.lock` (`>=1.90.0`). Overshooting fails cleanly at `pip install` time if a user pins an older version, whereas leaving the floor too low lets incompatible versions install and crash at runtime.
+     ```bash
+     just test-min-deps packages/<pkg>/tests   # runs lowest-direct and restores uv.lock on exit
+     uv lock && just check
+     ```
 
 Don't bump floors just because a newer version is out. Only bump on purpose when:
 

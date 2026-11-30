@@ -148,6 +148,7 @@ def genkit_flask_handler(
     ```
 
     """
+
     def decorator(flow: Action) -> Callable[..., Awaitable[Response]]:
         if not isinstance(flow, Action):
             raise GenkitError(status='INVALID_ARGUMENT', message='must apply @genkit_flask_handler on a @flow')

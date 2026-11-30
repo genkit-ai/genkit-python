@@ -55,6 +55,36 @@ OpenAI(
 )
 ```
 
+## Tools on reasoning models
+
+On Chat Completions, some reasoning models, such as `gpt-6-sol`, accept
+function tools only with `reasoning_effort='none'` and do not default to it.
+Set it when you pass tools:
+
+```python
+res = await ai.generate(
+    model=OpenAI.gpt('gpt-6-sol'),
+    prompt='What is the weather in Paris?',
+    tools=['get_weather'],
+    config={'reasoning_effort': 'none'},
+)
+```
+
+## Model discovery
+
+Discovery lists the host's `/v1/models` ids, minus ids this plugin cannot
+serve on that host. A hidden id still resolves by name. Ids that OpenAI has
+shut down are not registered at startup. They resolve by name with generic
+capabilities, for OpenAI-compatible hosts that still serve them. A dated
+snapshot such as `gpt-5-2025-08-07` takes the capabilities and stage of its
+alias.
+
+## Image quality
+
+`quality='xhigh'` and `quality='max'` work only on models that accept them.
+On `gpt-image-2` and older GPT Image models they fail before the request is
+sent. To send one anyway, pass it as `extra={'quality': 'xhigh'}`.
+
 ## Mistral
 
 `Mistral()` registers Mistral's models and embedders under `mistral/`, as the
@@ -158,10 +188,10 @@ before the request is sent, so a typo fails by name:
 
 ```python
 res = await ai.generate(
-    model=OpenAI.gpt('gpt-4o'),
+    model=OpenAI.gpt('gpt-5.5'),
     prompt='Write a haiku about the sea.',
     config={
-        'temperature': 0.2,
+        'reasoning_effort': 'low',
         'max_output_tokens': 200,  # caps reply length
         'extra': {'user': 'diner-42'},  # a field OpenAIConfig doesn't declare
     },
@@ -188,7 +218,7 @@ the plugin serves:
 
 ```python
 res = await ai.generate(
-    model=OpenAI.gpt('gpt-4o'),
+    model=OpenAI.gpt('gpt-5.5'),
     prompt='hi',
     context={'secrets': {'api_key': tenant_key}},
 )

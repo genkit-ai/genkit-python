@@ -39,10 +39,11 @@ from genkit.plugin_api import StrEnum
 
 
 class ReasoningEffort(StrEnum):
-    """Reasoning effort level for reasoning models (o1, o3, o4 series).
+    """Reasoning effort level for reasoning models (o-series, GPT-5 and GPT-6).
 
     Controls how much effort the model spends on reasoning before responding.
-    Higher values produce more thorough reasoning but use more tokens.
+    Higher values produce more thorough reasoning but use more tokens. Each
+    model accepts only some of these values.
 
     See: https://platform.openai.com/docs/api-reference/chat/create#chat-create-reasoning_effort
     """
@@ -53,6 +54,9 @@ class ReasoningEffort(StrEnum):
     MEDIUM = 'medium'
     HIGH = 'high'
     XHIGH = 'xhigh'
+    # Mistral only (its ReasoningEffort has it; OpenAI's doesn't). Refused
+    # before the request for any other target.
+    MAX = 'max'
 
 
 class Verbosity(StrEnum):
@@ -119,7 +123,7 @@ class OpenAIConfig(ModelConfig):
         - Python SDK Types: https://github.com/openai/openai-python/blob/main/src/openai/types/chat/completion_create_params.py
 
     Attributes:
-        model: Model ID override (e.g., 'gpt-4o', 'o3').
+        model: Model ID override (e.g., 'gpt-5.5', 'gpt-6-luna').
             See: https://platform.openai.com/docs/api-reference/chat/create#chat-create-model
 
         temperature: Sampling temperature (0.0 to 2.0). Higher = more random.
@@ -149,7 +153,8 @@ class OpenAIConfig(ModelConfig):
         top_logprobs: Number of top log probabilities to return (0-20).
             See: https://platform.openai.com/docs/api-reference/chat/create#chat-create-top_logprobs
 
-        seed: Random seed for deterministic sampling (beta).
+        seed: Random seed for deterministic sampling (beta). Sent as
+            ``random_seed`` to Mistral (see ``_models/_mistral.py``).
             See: https://platform.openai.com/docs/api-reference/chat/create#chat-create-seed
 
         safety_identifier: Stable identifier for detecting policy violations.
@@ -163,7 +168,7 @@ class OpenAIConfig(ModelConfig):
         prompt_cache_retention: Cache retention policy ('in-memory' or '24h').
             See: https://platform.openai.com/docs/api-reference/chat/create#chat-create-prompt_cache_retention
 
-        reasoning_effort: Reasoning effort for o-series models.
+        reasoning_effort: Reasoning effort for reasoning models (o-series, GPT-5, GPT-6).
             See: https://platform.openai.com/docs/api-reference/chat/create#chat-create-reasoning_effort
 
         verbosity: Response verbosity level (low, medium, high).
@@ -193,7 +198,8 @@ class OpenAIConfig(ModelConfig):
         prediction: Predicted output content for regeneration.
             See: https://platform.openai.com/docs/api-reference/chat/create#chat-create-prediction
 
-        stream_options: Streaming options (e.g., include_usage).
+        stream_options: Streaming options (e.g., include_usage). Not sent
+            to Mistral, which has no such field (see ``_models/_mistral.py``).
             See: https://platform.openai.com/docs/api-reference/chat/create#chat-create-stream_options
 
         web_search_options: Web search tool configuration.
@@ -201,7 +207,8 @@ class OpenAIConfig(ModelConfig):
 
         max_output_tokens: Genkit's cross-model reply cap (``maxOutputTokens``
             in the Dev UI). Sent as ``max_tokens``, or ``max_completion_tokens``
-            on reasoning models and when ``reasoning_effort`` is set.
+            on reasoning models and when ``reasoning_effort`` is set. Always
+            ``max_tokens`` to Mistral (see ``_models/_mistral.py``).
 
         stop_sequences: Genkit's cross-model stop strings. Sent as ``stop``.
 
@@ -270,7 +277,7 @@ class OpenAIConfig(ModelConfig):
     # https://platform.openai.com/docs/api-reference/chat/create#chat-create-prompt_cache_retention
     prompt_cache_retention: PromptCacheRetention | None = None
 
-    # Reasoning models (o1, o3, o4 series)
+    # Reasoning models (o-series, GPT-5, GPT-6)
     # https://platform.openai.com/docs/api-reference/chat/create#chat-create-reasoning_effort
     # https://platform.openai.com/docs/guides/reasoning
     reasoning_effort: ReasoningEffort | None = None

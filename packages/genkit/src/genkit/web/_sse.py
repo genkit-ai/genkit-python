@@ -75,7 +75,9 @@ def _frame_value(obj: object) -> object:
         # model_copy(update=) would otherwise only accept Mapping[str, Never].
         update: dict[str, Any] = {'error': client_safe_failure(obj.error)}
         obj = obj.model_copy(update=update)
-    return to_jsonable_python(obj, by_alias=True, exclude_none=True)
+    # NaN/Infinity go out as null, the same as tool outputs and model
+    # messages (mode='json'), instead of crashing allow_nan=False with a 500.
+    return to_jsonable_python(obj, by_alias=True, exclude_none=True, inf_nan_mode='null')
 
 
 def _dumps(value: object) -> str:

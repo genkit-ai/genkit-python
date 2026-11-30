@@ -81,13 +81,15 @@ class OpenAIGptImageConfig(GenkitConfig):
     extra: dict[str, Any] | None = Field(default=None, description=_IMAGE_EXTRA_DESCRIPTION)
 
 
-_MAX_QUALITY_GPT_IMAGE_MODEL = re.compile(r'^gpt-image-2\.[56]-(sunburst|flare)(-\d{4}-\d{2}-\d{2})?$')
+_STANDARD_QUALITY_GPT_IMAGE_MODEL = re.compile(
+    r'^(gpt-image-(1|1-mini|1\.5|2)|chatgpt-image-latest)(-\d{4}-\d{2}-\d{2})?$'
+)
 _MAX_QUALITY_VALUES = ('xhigh', 'max')
 
 
 def _takes_max_quality(model_name: str) -> bool:
     """Whether a GPT Image model accepts quality ``xhigh`` and ``max``."""
-    return _MAX_QUALITY_GPT_IMAGE_MODEL.match(model_name) is not None
+    return _STANDARD_QUALITY_GPT_IMAGE_MODEL.match(model_name) is None
 
 
 def _limit_quality_options(model_name: str, custom_options: dict[str, Any]) -> None:
@@ -159,7 +161,7 @@ def _to_image_generate_params(
         raise GenkitError(
             status='INVALID_ARGUMENT',
             message=f'openai image: quality {quality!r} is not supported by {model_name}; '
-            f"use low, medium, high or auto, or pass extra={{'quality': {quality!r}}} to send it anyway",
+            f"use low, medium, high or auto, or move it to extra={{'quality': {quality!r}}} to send it anyway",
         )
 
     # Start with required params.

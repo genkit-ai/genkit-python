@@ -32,15 +32,13 @@ _SUPPORTED_MODELS = cast(Mapping[str, ModelInfo], SUPPORTED_OPENAI_MODELS)
 class OpenAIModelHandler:
     """Handles OpenAI API interactions for the Genkit plugin."""
 
-    def __init__(self, model: OpenAIModel, info: ModelInfo | None = None) -> None:
+    def __init__(self, model: OpenAIModel) -> None:
         """Initializes the OpenAIModelHandler with a specified model.
 
         Args:
             model: An instance of a Model subclass representing the OpenAI model.
-            info: The model's resolved info. Defaults to its catalog entry, if any.
         """
         self._model = model
-        self._info = info if info is not None else _SUPPORTED_MODELS.get(model.name)
 
     @classmethod
     def get_model_handler(
@@ -69,20 +67,7 @@ class OpenAIModelHandler:
 
         info = _SUPPORTED_MODELS[model]
         openai_model = OpenAIModel(model, client, supports=info.supports)
-        return cls(openai_model, info).generate
-
-    def _validate_version(self, version: str) -> None:
-        """Validates whether the specified model version is supported.
-
-        Args:
-            version: The version of the model to be validated.
-
-        Raises:
-            ValueError: If the specified model version is not supported.
-        """
-        versions = self._info.versions if self._info is not None else None
-        if versions is not None and version not in versions:
-            raise ValueError(f"Model version '{version}' is not supported.")
+        return cls(openai_model).generate
 
     async def generate(self, request: ModelRequest, ctx: ModelContext) -> ModelResponse:
         """Processes the request using OpenAI's chat completion API.
@@ -93,13 +78,6 @@ class OpenAIModelHandler:
 
         Returns:
             A ModelResponse containing the model's response.
-
-        Raises:
-            ValueError: If the specified model version is not supported.
         """
         request.config = self._model._normalize_config(request.config)
-
-        if request.config and hasattr(request.config, 'model') and request.config.model:
-            self._validate_version(request.config.model)
-
         return await self._model.generate(request, ctx)

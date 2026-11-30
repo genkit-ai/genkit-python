@@ -199,7 +199,7 @@ def _undated(name: str) -> str:
 # Ids no host serves through Chat Completions or this plugin's other endpoints.
 _NON_CHAT_COMPLETIONS_PATTERN = re.compile(
     r'^gpt-[\w.-]*realtime|^(omni|text)-moderation|^gpt-live-|^sora'
-    r'|(^|-)(babbage|curie|davinci)(-|:|$)|^((text|code)-)?ada(-\d{3}$|:)|^(text|code)-(similarity|search)-'
+    r'|^((text|code)-)?(babbage|curie|davinci)(-|:|$)|^((text|code)-)?ada(-\d{3}$|:)|^(text|code)-(similarity|search)-'
     r'|^gpt-3\.5-turbo-instruct'
 )
 # Ids OpenAI serves only on other APIs; compatible hosts may serve the same names on Chat Completions.
@@ -569,7 +569,7 @@ class OpenAI(Plugin):
 
         async def _generate(request: ModelRequest[OpenAIConfig], ctx: ModelContext) -> ModelResponse:
             openai_model = OpenAIModelHandler(
-                OpenAIModel(name, self._client_for_call(request, ctx), supports=info.supports), info
+                OpenAIModel(name, self._client_for_call(request, ctx), supports=info.supports)
             )
             return await openai_model.generate(request, ctx)
 

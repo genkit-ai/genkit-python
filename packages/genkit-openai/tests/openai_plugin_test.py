@@ -232,7 +232,6 @@ def test_catalog_stages_match_announced_shutdowns() -> None:
     assert {name: info.stage for name, info in SUPPORTED_OPENAI_MODELS.items()} == {
         'gpt-4o': deprecated,
         'gpt-4o-mini': deprecated,
-        'gpt-4o-mini-2024-07-18': deprecated,
         'gpt-4.1': deprecated,
         'gpt-4.1-mini': deprecated,
         'o3': deprecated,
@@ -403,6 +402,7 @@ def test_responses_only_ids_are_known_unsupported(model: str) -> None:
 @pytest.mark.parametrize(
     ('model', 'base'),
     [
+        ('gpt-4o-mini-2024-07-18', 'gpt-4o-mini'),
         ('gpt-5-2025-08-07', 'gpt-5'),
         ('gpt-5.4-mini-2026-03-17', 'gpt-5.4-mini'),
         ('gpt-5-search-api-2025-10-14', 'gpt-5-search-api'),

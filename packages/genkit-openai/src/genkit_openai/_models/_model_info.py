@@ -79,7 +79,6 @@ KnownGpt: TypeAlias = Literal[
     'chat-latest',
     'gpt-4o',
     'gpt-4o-mini',
-    'gpt-4o-mini-2024-07-18',
     'gpt-4.1',
     'gpt-4.1-mini',
     'o3',
@@ -120,7 +119,6 @@ SUPPORTED_OPENAI_MODELS: dict[KnownGpt, ModelInfo] = {
     # --- GPT-4o / GPT-4.1 (shutdown 2027-01-14) ---
     'gpt-4o': _info('gpt-4o', MULTIMODAL_MODEL_SUPPORTS, deprecated=True),
     'gpt-4o-mini': _info('gpt-4o-mini', MULTIMODAL_MODEL_SUPPORTS, deprecated=True),
-    'gpt-4o-mini-2024-07-18': _info('gpt-4o-mini-2024-07-18', MULTIMODAL_MODEL_SUPPORTS, deprecated=True),
     'gpt-4.1': _info('gpt-4.1', MULTIMODAL_MODEL_SUPPORTS, deprecated=True),
     'gpt-4.1-mini': _info('gpt-4.1-mini', MULTIMODAL_MODEL_SUPPORTS, deprecated=True),
     # --- O-series (o3: shutdown 2026-12-11) ---

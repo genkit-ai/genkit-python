@@ -77,6 +77,8 @@ _HIDDEN_ON_OPENAI = [
 _LISTED_ON_EVERY_HOST = [
     'my-chat-model',
     'my-realtime-llama',
+    'llama-3-davinci',
+    'marie-curie-7b',
     'llama-guard-moderation',
     'text-embedding-3-small',
     'text-embedding-ada-002',

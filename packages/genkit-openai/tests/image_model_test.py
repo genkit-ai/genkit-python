@@ -49,6 +49,7 @@ _MAX_QUALITY_MODELS = [
     'gpt-image-2.5-flare-2026-09-08',
     'gpt-image-2.6-sunburst',
     'gpt-image-2.6-flare',
+    'gpt-image-3',
 ]
 _STANDARD_QUALITY_MODELS = [
     'gpt-image-2',

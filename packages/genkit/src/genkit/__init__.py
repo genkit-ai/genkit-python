@@ -45,6 +45,7 @@ from genkit._ai._prompt import (
 from genkit._core._action import FlowContext, StreamResponse
 from genkit._core._error import ErrorReason, Failure, GenkitError, Interrupt, PublicError
 from genkit._core._flow import Flow
+from genkit._core._google_cloud import GoogleCloud
 from genkit._core._logger import GenkitLogger, get_logger
 from genkit._core._model import (
     Document,
@@ -61,6 +62,7 @@ from genkit._core._typing import Embedding, FinishReason, Media, Role
 
 __all__ = [
     'Genkit',
+    'GoogleCloud',
     # Construct a turn
     'Message',
     'Role',

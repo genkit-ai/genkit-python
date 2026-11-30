@@ -25,6 +25,13 @@ from genkit._core._constants import GENKIT_USER_AGENT
 from genkit._core._dap import DynamicActionProvider
 from genkit._core._environment import is_dev_environment
 from genkit._core._error import StatusName, provider_error
+from genkit._core._google_cloud import (
+    GoogleAdcToken,
+    load_google_adc,
+    require_google_auth,
+    resolve_google_cloud_location,
+    resolve_google_cloud_project,
+)
 from genkit._core._loop_cache import loop_local_client
 from genkit._core._plugin import Plugin
 from genkit._core._schema import to_json_schema
@@ -43,6 +50,12 @@ __all__ = [
     'StrEnum',
     # Provider failures
     'provider_error',
+    # Google Cloud backend helpers
+    'GoogleAdcToken',
+    'load_google_adc',
+    'require_google_auth',
+    'resolve_google_cloud_location',
+    'resolve_google_cloud_project',
     # HTTP / version stamping
     'GENKIT_USER_AGENT',
     # Loop-local caching

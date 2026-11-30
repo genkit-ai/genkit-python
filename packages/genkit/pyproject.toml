@@ -122,8 +122,9 @@ DEP002 = [
   "genkit-vertexai",
 ]
 # Standard library on Python 3.14+; imported behind a version check.
-DEP001 = ["annotationlib"]
-DEP003 = ["pydantic_core"]
+# google-auth is optional and supplied by plugins' [google-cloud] extras (DEP001 bare, DEP003 in workspace).
+DEP001 = ["annotationlib", "google"]
+DEP003 = ["pydantic_core", "google"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/genkit"]

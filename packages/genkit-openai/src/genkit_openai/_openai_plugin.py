@@ -671,11 +671,9 @@ class OpenAI(Plugin):
         info = self._chat_info(name)
 
         async def _generate(request: ModelRequest[OpenAIConfig], ctx: ModelContext) -> ModelResponse:
-            # Mistral's listed supports can arrive after the action is created.
-            supports = self._mistral_supports(name) if self._targets_mistral() else info.supports
             client = self._client_for_call(request, ctx)
             openai_model = OpenAIModelHandler(
-                OpenAIModel(name, client, supports=supports, mistral=self._uses_mistral_names(client))
+                OpenAIModel(name, client, supports=info.supports, mistral=self._uses_mistral_names(client))
             )
             return await openai_model.generate(request, ctx)
 

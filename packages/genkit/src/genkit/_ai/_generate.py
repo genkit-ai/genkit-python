@@ -44,7 +44,6 @@ from genkit._ai._model import (
     annotated_config_class,
     check_config_before_turn,
     resolve_model_name,
-    text_from_content,
 )
 from genkit._ai._tools import (
     ORIGINAL_OUTPUT_SCHEMA_KEY,
@@ -62,8 +61,10 @@ from genkit._ai._tools import (
 from genkit._core._action import (
     GENKIT_DYNAMIC_ACTION_PROVIDER_ATTR,
     Action,
+    ActionContext,
     ActionKind,
-    ActionRunContext,
+    _action_context,  # pyright: ignore[reportPrivateUsage]
+    collect_model_usage,
     create_action_key,
     get_current_context,
     parse_action_key,
@@ -80,6 +81,8 @@ from genkit._core._error import (
     PublicError,
     _StreamingCallbackError,
     attached_cause,
+    mark_logged_failure,
+    mark_public_failure,
 )
 from genkit._core._logger import get_logger, is_debug_enabled
 from genkit._core._middleware import (
@@ -97,12 +100,13 @@ from genkit._core._middleware import (
 )
 from genkit._core._model import (
     ABNORMAL_FINISH_REASONS,
-    Document,
     GenerateActionOptions,
     MultipartToolResponse,
     OutputConfig,
     Part,
     as_message,
+    augment_with_context as augment_with_context,
+    check_max_turns,
     chunk_for_stream,
     reject_config_api_key,
     reject_unanswered_interrupts,
@@ -116,6 +120,7 @@ from genkit._core._typing import (
     ConstrainedSupport,
     FinishReason,
     GenerateActionOutputConfig,
+    GenerationUsage,
     MiddlewareRef,
     Role,
     ToolDefinition,
@@ -123,6 +128,8 @@ from genkit._core._typing import (
     ToolResponse,
 )
 
+# Tool rounds allowed when the caller sets no max_turns; matches Go default.
+# Each round is a paid model call; a run stops after this many turns.
 DEFAULT_MAX_TURNS = 50
 
 # Interrupt is a BaseException so a tool's `except Exception` can't swallow it.
@@ -285,16 +292,21 @@ def register_middleware(
 ) -> list[MiddlewareRef] | None:
     """Normalize ``use=`` to ``MiddlewareRef`` entries (name + config only).
 
-    Inline ``Middleware`` instances are not stored on the registry. Their
-    config is serialized onto the ref and, when the class is not registered on
-    a parent registry, a ``_MiddlewareMetadata`` is registered on this layer so
-    ``resolve_middleware_from_use`` can build a fresh instance per ``generate()``.
+    Inline ``Middleware`` instances keep their config on the ref for traces
+    and the Dev UI. When the class is not registered on a parent registry, a
+    ``_MiddlewareMetadata`` is registered on this layer under a synthetic
+    name. The instances themselves are stored on this layer so
+    ``resolve_middleware_from_use`` hands back the caller's instance instead
+    of rebuilding it from the serialized config.
     """
     if use is None:
         return None
     refs: list[MiddlewareRef] = []
     # Build the class→name index once so resolving the use list is O(M+N).
     cls_index = middleware_class_index(registry)
+    # (ref name, instance) per entry, so resolve can hand back the caller's
+    # instance instead of rebuilding it from serialized config.
+    inline: list[tuple[str, Middleware | None]] = []
     for i, entry in enumerate(use):
         if isinstance(entry, Middleware):
             # Prefer the registered name so traces show ``concise_reply_mw``
@@ -303,8 +315,8 @@ def register_middleware(
             # with any globally registered middleware.
             mw_cls = type(entry)
             registered = cls_index.get(mw_cls)
-            # Each ref carries its own config and resolves to a fresh instance,
-            # so the same registered name can appear more than once.
+            # Each entry keeps its own instance and ref, so the same
+            # registered name can appear more than once.
             reg_name = registered or f'dynamic-middleware-{i}-{secrets.token_hex(5)}'
             if registered is None:
                 registry.register_value(
@@ -313,26 +325,60 @@ def register_middleware(
                     mw_cls._middleware_metadata(reg_name),
                 )
             # Dump keys that match the schema and that the config class validates.
+            # The ref is for traces and the Dev UI; a config that is not JSON
+            # (a callable, a client) still runs because resolve uses the instance.
             config = _dump_middleware_ref_config(entry.config)
             refs.append(MiddlewareRef(name=reg_name, config=config))
+            inline.append((reg_name, entry))
         else:
             refs.append(entry)
+            inline.append((entry.name, None))
+    if any(mw is not None for _, mw in inline):
+        registry.register_value(_INLINE_MIDDLEWARE_KIND, _INLINE_MIDDLEWARE_KEY, inline)
     return refs
+
+
+# Child-registry slot for the instances behind this call's inline ``use=[...]``.
+_INLINE_MIDDLEWARE_KIND = 'genkit:inline-middleware'
+_INLINE_MIDDLEWARE_KEY = 'use'
 
 
 def resolve_middleware_from_use(
     registry: Registry,
     use: Sequence[MiddlewareRef] | None,
 ) -> list[Middleware]:
-    """Resolve ``MiddlewareRef`` entries to fresh ``Middleware`` instances.
+    """Resolve ``MiddlewareRef`` entries to ``Middleware`` instances.
 
-    Each ref is instantiated from the registered ``_MiddlewareMetadata`` and
-    ``ref.config`` (same path for Dev UI, dotprompt, and inline ``use=[Mw(...)]``).
+    Inline ``use=[Mw(...)]`` entries keep the caller's instance registered on
+    the per-call child registry; ref entries (Dev UI, dotprompt) are
+    instantiated from the registered ``_MiddlewareMetadata`` and ``ref.config``.
     """
     if not use:
         return []
+    inline = registry.lookup_value(_INLINE_MIDDLEWARE_KIND, _INLINE_MIDDLEWARE_KEY)
+    instances: list[tuple[str, Middleware | None]] | None = None
+    if isinstance(inline, list):
+        typed_inline = cast(list[tuple[str, Middleware | None]], inline)
+        if len(typed_inline) != len(use) or any(
+            inst is not None and reg_name != entry.name
+            for (reg_name, inst), entry in zip(typed_inline, use, strict=True)
+        ):
+            raise GenkitError(
+                status='INTERNAL',
+                message=(
+                    'Inline middleware instances on the per-call registry do not match use= '
+                    f'({[name for name, _ in typed_inline]} vs {[entry.name for entry in use]}).'
+                ),
+                source='genkit.generate',
+            )
+        instances = typed_inline
     out: list[Middleware] = []
-    for entry in use:
+    for i, entry in enumerate(use):
+        if instances is not None and instances[i][1] is not None:
+            # Inline use=[Mw(...)]: keep the caller's instance (custom __init__,
+            # clients, compiled regex flags, callables) rather than rebuild it.
+            out.append(cast(Middleware, instances[i][1]))
+            continue
         defn = registry.lookup_value('middleware', entry.name)
         if defn is None:
             raise GenkitError(
@@ -661,84 +707,6 @@ async def register_tools(registry: Registry, tools: Sequence[str | Tool] | None)
         registry.register_action_from_instance(t)
 
 
-CONTEXT_PREFACE = '\n\nUse the following information to complete your task:\n\n'
-
-
-def last_user_message(*, messages: list[Message]) -> Message | None:
-    """Find the last user message in a list."""
-    for i in range(len(messages) - 1, -1, -1):
-        if messages[i].role == 'user':
-            return messages[i]
-    return None
-
-
-def context_item_template(d: Document, index: int) -> str:
-    """Render a document as a citation line for context injection."""
-    out = '- '
-    ref = (d.metadata and (d.metadata.get('ref') or d.metadata.get('id'))) or index
-    out += f'[{ref}]: '
-    out += text_from_content(d.content) + '\n'
-    return out
-
-
-def augment_with_context(
-    request: ModelRequest,
-    *,
-    preface: str | None = CONTEXT_PREFACE,
-    item_template: Callable[[Document, int], str] | None = None,
-    citation_key: str | None = None,
-) -> ModelRequest:
-    """Return a deepcopy of ``request`` with ``request.docs`` injected as a context part on the last user message.
-
-    No-op (returns ``request`` unchanged) when there are no docs, no user message, or the last user message
-    already has a non-pending ``purpose: 'context'`` part.
-    """
-    if not request.docs:
-        return request
-
-    user_message = last_user_message(messages=request.messages)
-    if user_message is None:
-        return request
-
-    # Find any existing context part in the last user message
-    context_idx = -1
-    for i, part in enumerate(user_message.content):
-        metadata = part.metadata or {}
-        if metadata.get('purpose') == 'context':
-            context_idx = i
-            break
-
-    # If context already exists, only proceed if it is a pending placeholder
-    if context_idx >= 0:
-        meta = user_message.content[context_idx].metadata or {}
-        if not meta.get('pending'):
-            return request
-
-    # Render all documents as a single formatted text string
-    template = item_template or context_item_template
-    rendered_docs = []
-    for i, doc_data in enumerate(request.docs):
-        doc = Document(content=doc_data.content, metadata=doc_data.metadata)
-        if citation_key and doc.metadata:
-            doc.metadata['ref'] = doc.metadata.get(citation_key, i)
-        rendered_docs.append(template(doc, i))
-
-    text_content = (preface or '') + ''.join(rendered_docs) + '\n'
-    text_part = Part.from_text(text_content, metadata={'purpose': 'context'})
-
-    # Safe-mutation via deep copy
-    new_req = copy.deepcopy(request)
-    new_user = last_user_message(messages=new_req.messages)
-    assert new_user is not None
-
-    if context_idx >= 0:
-        new_user.content[context_idx] = text_part
-    else:
-        new_user.content.append(text_part)
-
-    return new_req
-
-
 def raise_if_stopped(caller_stopped: asyncio.Event | None) -> None:
     if caller_stopped is not None and caller_stopped.is_set():
         raise GenkitError(status='CANCELLED', message='Generation aborted.')
@@ -793,12 +761,19 @@ def start_generate_stream(
     return StoppableStream(chunks=channel, stop=stop_model), task
 
 
+def failed_span_message(response: ModelResponse) -> str | None:
+    """Status text for a generate span whose response came back failed."""
+    if response._failure is not None:
+        return response._failure.trace_message or response._failure.message
+    return response.error.message if response.error is not None else None
+
+
 def define_generate_action(ai: _aio.Genkit) -> None:
     """Register the generation action triggered by the Dev UI."""
 
     async def generate_action_fn(
         input: GenerateActionOptions,
-        ctx: ActionRunContext,
+        ctx: ActionContext,
     ) -> ModelResponse:
         on_chunk = cast(Callable[[ModelResponseChunk], None], ctx.streaming_callback) if ctx.is_streaming else None
         response = await run_generate(
@@ -808,7 +783,7 @@ def define_generate_action(ai: _aio.Genkit) -> None:
             context=dict(ctx.context),
         )
         if response.error is not None:
-            set_span_state('error')
+            set_span_state('error', message=failed_span_message(response))
         return response
 
     _ = ai._registry.register_action(
@@ -851,7 +826,7 @@ async def generate_action(
             context=context,
         )
         if result.error is not None:
-            set_span_state('error')
+            set_span_state('error', message=failed_span_message(result))
         return result
 
     return await run_in_new_span('generate', body, action_type='util', input=options)
@@ -881,12 +856,7 @@ async def run_generate(
     )
     if caller_stopped is not None and caller_stopped.is_set():
         return box_aborted_turn(messages=list(options.messages or []))
-    if options.max_turns is not None and options.max_turns < 0:
-        raise GenkitError(
-            status='INVALID_ARGUMENT',
-            message=f'max turns cannot be negative, got {options.max_turns}',
-            reason=ErrorReason.INVALID_INPUT,
-        )
+    check_max_turns(options.max_turns)
     # The veneer already checked ahead of its span. /util/generate (Dev UI,
     # reflection) starts here, so it fails before middleware or the model runs.
     reject_config_api_key(options.config)
@@ -915,69 +885,78 @@ async def run_generate(
         on_chunk=on_chunk,
     )
 
-    mw_pipeline: MiddlewarePipeline | None = None
-    if middleware:
-        mw_pipeline = prepare_middleware(middleware, ctx=ctx, caller_stopped=caller_stopped)
-        mw_tools: list[Tool] = []
-        for mw in mw_pipeline.middleware:
-            mw_tools.extend(mw.tools(mw_pipeline.ctx))
-
-        if mw_tools:
-            existing = list(options.tools) if options.tools else []
-            declared = set(existing)
-            contributed_names: list[str] = []
-            for t in mw_tools:
-                name = t.name
-                if name in declared or name in contributed_names:
-                    raise GenkitError(
-                        status='INVALID_ARGUMENT',
-                        message=(f"tool '{name}' is contributed by middleware but already declared elsewhere"),
-                        reason=ErrorReason.INVALID_INPUT,
-                    )
-                registry.register_action_from_instance(t)
-                contributed_names.append(name)
-            options = options.model_copy()
-            options.tools = existing + contributed_names
-    else:
-        mw_pipeline = MiddlewarePipeline(middleware=[], ctx=ctx, caller_stopped=caller_stopped)
-
-    call = GenerateRun(messages=list(options.messages or []), caller_stopped=caller_stopped)
-
-    if is_debug_enabled(logger):
-        resolved: dict[str, object] = {
-            'model': options.model,
-            'messages': len(options.messages),
-            'tools': len(options.tools or []),
-            'max_turns': options.max_turns,
-            'streaming': on_chunk is not None,
-        }
-        resolved['format'] = options.output.format if options.output else None
-        resolved['constrained'] = options.output.constrained if options.output else None
-        if middleware:
-            resolved['middleware'] = [middleware_name(m) for m in middleware]
-        logger.debug('generate request resolved', **resolved)
-
+    # Bind the generate-scoped copy so middleware and hooks calling
+    # Genkit.current_context() see ctx.context (including earlier mutations)
+    # without mutating an enclosing flow's context.
+    context_token = _action_context.set(ctx.context)
     try:
-        return await run_wrap_generate(
-            registry=registry,
-            options=options,
-            mw_pipeline=mw_pipeline,
-            message_index=message_index,
-            current_turn=current_turn,
-            call=call,
-        )
-    except asyncio.CancelledError as exc:
-        stamp_cancelled_error(exc=exc, messages=call.messages)
-        raise
-    except (Exception, _StreamingCallbackError) as exc:
-        if streaming_callback_cause(exc=exc) is None:
+        mw_pipeline: MiddlewarePipeline | None = None
+        if middleware:
+            mw_pipeline = prepare_middleware(middleware, ctx=ctx, caller_stopped=caller_stopped)
+            mw_tools: list[Tool] = []
+            for mw in mw_pipeline.middleware:
+                mw_tools.extend(mw.tools(mw_pipeline.ctx))
+
+            if mw_tools:
+                existing = list(options.tools) if options.tools else []
+                declared = set(existing)
+                contributed_names: list[str] = []
+                for t in mw_tools:
+                    name = t.name
+                    if name in declared or name in contributed_names:
+                        raise GenkitError(
+                            status='INVALID_ARGUMENT',
+                            message=(f"tool '{name}' is contributed by middleware but already declared elsewhere"),
+                            reason=ErrorReason.INVALID_INPUT,
+                        )
+                    registry.register_action_from_instance(t)
+                    contributed_names.append(name)
+                options = options.model_copy()
+                options.tools = existing + contributed_names
+        else:
+            mw_pipeline = MiddlewarePipeline(middleware=[], ctx=ctx, caller_stopped=caller_stopped)
+
+        call = GenerateRun(messages=list(options.messages or []), caller_stopped=caller_stopped)
+
+        if is_debug_enabled(logger):
+            resolved: dict[str, object] = {
+                'model': options.model,
+                'messages': len(options.messages),
+                'tools': len(options.tools or []),
+                'max_turns': options.max_turns,
+                'streaming': on_chunk is not None,
+            }
+            resolved['format'] = options.output.format if options.output else None
+            resolved['constrained'] = options.output.constrained if options.output else None
+            if middleware:
+                resolved['middleware'] = [middleware_name(m) for m in middleware]
+            logger.debug('generate request resolved', **resolved)
+
+        try:
+            with collect_model_usage(call.add_usage):
+                result = await run_wrap_generate(
+                    registry=registry,
+                    options=options,
+                    mw_pipeline=mw_pipeline,
+                    message_index=message_index,
+                    current_turn=current_turn,
+                    call=call,
+                )
+        except asyncio.CancelledError as exc:
+            stamp_cancelled_error(exc=exc, messages=call.messages)
             raise
-        return box_from_exc(
-            response=ModelResponse(),
-            messages=call.messages,
-            exc=exc,
-            caller_stopped=False,
-        )
+        except (Exception, _StreamingCallbackError) as exc:
+            if streaming_callback_cause(exc=exc) is None:
+                raise
+            result = box_from_exc(
+                response=ModelResponse(),
+                messages=call.messages,
+                exc=exc,
+                caller_stopped=False,
+            )
+        return call.stamp_total_usage(result)
+    finally:
+        _action_context.reset(context_token)
 
 
 class ChunkAccumulator:
@@ -1147,6 +1126,7 @@ def as_model_response(*, raw: object, name: str) -> ModelResponse:
         finish_message=raw.finish_message,
         latency_ms=raw.latency_ms,
         usage=raw.usage,
+        total_usage=raw.total_usage,
         custom=raw.custom,
         raw=raw.raw,
         request=raw.request,
@@ -1183,6 +1163,20 @@ class GenerateRun:
     output: GenerateActionOutputConfig | None = None
     request: ModelRequest | None = None
     answered: ModelResponse | None = None
+    total_usage: GenerationUsage | None = None
+
+    def add_usage(self, usage: GenerationUsage) -> None:
+        """Add one billed model call to the running total for the whole call."""
+        # An empty usage ({} from models that report nothing) adds nothing, so
+        # a run where no model reported usage leaves total_usage None.
+        if usage.model_dump(exclude_none=True):
+            self.total_usage = sum_usage(self.total_usage, usage)
+
+    def stamp_total_usage(self, response: ModelResponse) -> ModelResponse:
+        """Every model call's usage, summed, rides out on the response they get."""
+        if self.total_usage is not None:
+            response.total_usage = self.total_usage
+        return response
 
     def is_stopped(self) -> bool:
         return self.caller_stopped is not None and self.caller_stopped.is_set()
@@ -1217,6 +1211,48 @@ class GenerateRun:
         self.last_response = result
 
 
+def sum_usage(total: GenerationUsage | None, usage: GenerationUsage) -> GenerationUsage:
+    """Field-wise sum of two usages. A field stays None only if both are None.
+
+    Providers fill different fields (Gemini reports ``thoughts_tokens`` outside
+    ``output_tokens``; OpenAI counts reasoning inside it), so each field is
+    summed as reported and never derived.
+    """
+    if total is None:
+        return usage.model_copy(deep=True)
+    summed: dict[str, Any] = {}
+    for name in GenerationUsage.model_fields:
+        a = getattr(total, name)
+        b = getattr(usage, name)
+        if name == 'custom':
+            summed[name] = sum_custom_usage(a, b)
+        elif a is None:
+            summed[name] = b
+        elif b is None:
+            summed[name] = a
+        else:
+            summed[name] = a + b
+    return GenerationUsage(**summed)
+
+
+def sum_custom_usage(a: dict[str, Any] | None, b: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Sum numeric custom counters; the latest turn wins for anything else."""
+    if a is None or b is None:
+        return copy.deepcopy(b if a is None else a)
+    merged = dict(a)
+    for key, value in b.items():
+        prev = merged.get(key)
+        if is_count(prev) and is_count(value):
+            merged[key] = prev + value
+        else:
+            merged[key] = value
+    return merged
+
+
+def is_count(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
 def history_with_closed_turn(*, messages: list[Message], result: ModelResponse) -> list[Message]:
     """If this response closed a model turn, that turn is on the history they can resend."""
     if result.message is None:
@@ -1247,10 +1283,10 @@ async def turn_request(*, options: GenerateActionOptions, resolved: ResolvedTurn
     answers still echoes docs, config, tools, and tool_choice instead of a
     rebuilt subset.
     """
-    request = await to_model_request(options=options, tools=resolved.tools, model=resolved.model)
-    if request.docs:
-        request = augment_with_context(request)
-    return request
+    # docs= stay on request.docs. The model action inlines them after every
+    # wrap_model (Action._run), so a middleware that clears docs keeps them
+    # from the model, and a backup model called directly still gets them.
+    return await to_model_request(options=options, tools=resolved.tools, model=resolved.model)
 
 
 async def paused_request(
@@ -1368,45 +1404,83 @@ def boxed_finish_message(*, exc: BaseException, pipe_failed: bool) -> str:
     return INTERNAL_FINISH_MESSAGE
 
 
-# Set on an exception once log_dropped_failure has logged it, so the tool site
-# and the generate-level box never log the same failure twice.
+# Set on an exception once log_dropped_failure has logged it, so the tool site,
+# the generate-level box, and an outer agent never log the same failure twice.
 _LOGGED_ATTR = '_genkit_failure_logged'
 
 
-def log_dropped_failure(exc: BaseException, *, model: str | None = None, tool: str | None = None) -> None:
-    """Log a failure whose cause boxing hides behind ``internal error``.
+def mark_failure_logged(exc: BaseException) -> None:
+    """Stamp ``exc`` as already logged so an outer handler skips it."""
+    with contextlib.suppress(AttributeError, TypeError):
+        setattr(exc, _LOGGED_ATTR, True)
 
-    The caller only gets ``finish_reason=failed`` with ``internal error``, so
-    without this line the cause lives only in an exported trace. Failures that
-    keep their own message (``PublicError``, a ``GenkitError`` without a
-    foreign cause) are already on ``response.error`` and are not logged.
+
+def log_dropped_failure(
+    exc: BaseException,
+    *,
+    model: str | None = None,
+    tool: str | None = None,
+    agent: str | None = None,
+    redacted: bool = False,
+) -> bool:
+    """Log an unraised turn failure boxed onto ``ModelResponse`` or redacted on the agent wire.
+
+    ``generate()`` returns ``finish_reason=failed`` instead of raising once a
+    turn has started, so callers reading ``response.text`` would otherwise get
+    an empty string with no log output. ``PublicError`` is an intentional
+    caller-facing rejection on ``response.error`` and is not logged. A served
+    agent's wire (``client_safe_failure``) hides every message not raised as a
+    ``PublicError`` itself and passes ``redacted=True``, so a ``PublicError``
+    wrapped as a cause is still logged there. Returns True once ``exc`` has
+    been logged (on this call or an earlier inner one).
 
     Args:
         exc: The exception about to be boxed.
         model: Model the turn was calling, when known.
         tool: Tool that raised, when known. Named over ``model``.
+        agent: Agent whose turn raised, when known. ``tool`` and ``model``
+            are named over it.
+        redacted: Caller's boundary hides ``exc`` even when it wraps a
+            ``PublicError`` cause.
     """
     if getattr(exc, _LOGGED_ATTR, False):
-        return
-    if boxed_finish_message(exc=exc, pipe_failed=False) != INTERNAL_FINISH_MESSAGE:
-        return
-    with contextlib.suppress(AttributeError, TypeError):
-        setattr(exc, _LOGGED_ATTR, True)
+        return True
+    if not redacted and public_error(exc) is not None:
+        return False
+    mark_failure_logged(exc)
     fields: dict[str, object] = {}
     if model:
         fields['model'] = model
     if tool:
         fields['tool'] = tool
+    if agent:
+        fields['agent'] = agent
     span = current_span.get()
     if span is not None and span.trace_id:
         fields['trace_id'] = span.trace_id
+    message = str(exc)
+    fields['error'] = f'{type(exc).__name__}: {message}' if message else type(exc).__name__
+    tb = exc.__traceback__
+    while tb is not None and tb.tb_next is not None:
+        tb = tb.tb_next
+    if tb is not None:
+        fields['at'] = f'{tb.tb_frame.f_code.co_filename}:{tb.tb_lineno}'
     if tool:
         culprit = f'tool {tool!r}'
     elif model:
         culprit = f'model {model!r}'
+    elif agent:
+        culprit = f'agent {agent!r}'
     else:
-        culprit = 'generate'
-    logger.error('%s raised, returning finish_reason=failed', culprit, exc_info=exc, **fields)
+        culprit = 'agent' if redacted else 'generate'
+    # one line, no traceback: a pretty-printed traceback with locals costs
+    # hundreds of ms per failed turn and dumps frame locals into the logs.
+    logger.error('%s raised, returning finish_reason=failed', culprit, **fields)
+    # The box hides the cause and no span keeps the stack, so a bug in Genkit
+    # or a plugin would otherwise leave no traceback anywhere. GENKIT_LOG=debug
+    # brings it back.
+    logger.debug('%s failure details', culprit, exc_info=exc, **fields)
+    return True
 
 
 def stamp_cancelled_error(
@@ -1468,14 +1542,16 @@ def box_from_exc(
     """Box a failure after generate has entered: closed history, unanswered turn dropped."""
     callback_cause = streaming_callback_cause(exc=exc)
     pipe_failed = False
+    logged = bool(getattr(exc, _LOGGED_ATTR, False))
     if callback_cause is not None:
         # The stream pipe is framework plumbing, not a tool or model
         # sentinel. Keep the sink's wording; replace any loop reason.
         exc = callback_cause
         reason = ErrorReason.STREAM_CALLBACK_FAILED
         pipe_failed = True
+        logged = False
     elif not caller_stopped:
-        log_dropped_failure(exc, model=model)
+        logged = log_dropped_failure(exc, model=model)
     finish_message = boxed_finish_message(exc=exc, pipe_failed=pipe_failed)
     if caller_stopped:
         finish_message = 'Generation aborted.'
@@ -1495,12 +1571,17 @@ def box_from_exc(
         details['reason'] = reason.value
     # Failure.details is a JSON object (Go's map[string]any); drop an empty one.
     failure_details = dict(cast(Mapping[str, Any], details)) if isinstance(details, Mapping) and details else None
+    failure = Failure(status=status, message=finish_message, details=failure_details)
+    if not caller_stopped and not pipe_failed and isinstance(exc, PublicError):
+        mark_public_failure(failure)
+    if logged:
+        mark_logged_failure(failure)
     out = box_dead_turn(
         response=response,
         messages=messages,
         finish_reason=FinishReason.ABORTED if caller_stopped else FinishReason.FAILED,
         finish_message=finish_message,
-        error=Failure(status=status, message=finish_message, details=failure_details),
+        error=failure,
         request=request,
     )
     if not caller_stopped:
@@ -1835,7 +1916,7 @@ async def generate_turn(
             resolved=resolved,
         )
         if result.error is not None:
-            set_span_state('error')
+            set_span_state('error', message=failed_span_message(result))
         return result
 
     return await hop(
@@ -1869,9 +1950,13 @@ async def call_model(
     # request the caller made instead of a rebuilt subset of it.
     call.request = request
 
+    sent: list[ModelRequest] = []
+
     async def run_action(params: ModelHookParams, c: MiddlewareContext) -> ModelResponse:
         # After they stop, another model call would be billed and thrown away.
         raise_if_stopped(call.caller_stopped)
+        # What the provider actually received, after every wrap_model edit.
+        sent.append(params.request)
         if is_debug_enabled(logger):
             logger.debug(
                 'calling model',
@@ -1897,6 +1982,9 @@ async def call_model(
         # The provider has charged for this by now. Middleware still gets to
         # reject what came back, and a rejection should not erase usage.
         call.answered = answered
+        # total_usage is fed by the model action itself (collect_model_usage in
+        # run_generate), so a Fallback that calls the backup model directly
+        # instead of next() still counts.
         return answered
 
     # generate built the config as the model's class once. Middleware edits
@@ -1926,7 +2014,9 @@ async def call_model(
             ),
             name=turn_model.name,
         )
-    response.request = request
+    # Echo the request the model saw, not the pre-middleware one: a wrap_model
+    # that redacts PII must not see the raw text come back on response.request.
+    response.request = sent[-1] if sent else request
     formatter = resolved.formatter
     if formatter:
         parse = formatter.parse_message
@@ -2201,8 +2291,12 @@ def apply_format(
 
     out_request.output.constrained = constrained
 
-    if format_def.config.content_type is not None:
+    # The format fills in a content type only when the caller didn't set one,
+    # the same as `constrained` above and JS applyFormat.
+    if out_request.output.content_type is None:
         out_request.output.content_type = format_def.config.content_type
+    # `format` stays format-owned: a custom format (say `cited-json`) maps onto
+    # the wire format (`json`) that models and the instruction rule key on.
     if format_def.config.format is not None:
         out_request.output.format = format_def.config.format
 
@@ -2710,9 +2804,9 @@ async def resolve_resume_options(
     last_message = messages[-1] if messages else None
     tool_requests = [p for p in last_message.content if p.tool_request is not None] if last_message else []
     if last_message is None or last_message.role != Role.MODEL or len(tool_requests) == 0:
-        raise GenkitError(
-            status='FAILED_PRECONDITION',
-            message=(
+        raise PublicError(
+            'FAILED_PRECONDITION',
+            (
                 "Cannot 'resume' generation unless the previous message is a model "
                 'message with at least one tool request.'
             ),
@@ -2763,9 +2857,9 @@ async def resolve_resume_options(
         return (options, interrupted, None)
 
     if len(tool_responses) != len(tool_requests):
-        raise GenkitError(
-            status='FAILED_PRECONDITION',
-            message=f'Expected {len(tool_requests)} responses, but resolved to {len(tool_responses)}',
+        raise PublicError(
+            'FAILED_PRECONDITION',
+            f'Expected {len(tool_requests)} responses, but resolved to {len(tool_responses)}',
             reason=ErrorReason.INVALID_RESUME,
         )
 
@@ -2854,20 +2948,8 @@ async def resolve_resumed_tool(
         tool_request=tool_req_root,
     )
     if provided_response:
-        # remove the 'interrupt' but leave a 'resolvedInterrupt'
-        metadata = dict(tool_req_root.metadata) if tool_req_root.metadata else {}
-        interrupt = metadata.get('interrupt')
-        if interrupt:
-            del metadata['interrupt']
         return (
-            Part(
-                tool_request=ToolRequest(
-                    name=tool_req.name,
-                    ref=tool_req.ref,
-                    input=tool_req.input,
-                ),
-                metadata={**metadata, 'resolvedInterrupt': interrupt},
-            ),
+            resolved_interrupt_part(original=tool_req_root, tool_input=tool_req.input),
             provided_response,
         )
 
@@ -2883,6 +2965,8 @@ async def resolve_resumed_tool(
                 message=f'Tool {tool_req.name} not found',
                 reason=ErrorReason.TOOL_NOT_FOUND,
             )
+        restart_req = restart_trp.tool_request
+        assert restart_req is not None
         try:
             executed = await run_restart(
                 tool=tool,
@@ -2893,28 +2977,21 @@ async def resolve_resumed_tool(
         except TOOL_RAISES as e:
             intr = interrupt_from_exc(e)
             if intr is not None:
-                return (interrupt_request_part(tool_req_root, intr), None)
+                # Paused again on the input it actually ran with, so the next
+                # answer (and the history) sees the approved input.
+                metadata, _ = strip_interrupt_metadata(tool_req_root)
+                paused_req = ToolRequest(name=tool_req.name, ref=tool_req.ref, input=restart_req.input)
+                return (interrupt_request_part(Part(tool_request=paused_req, metadata=metadata), intr), None)
             log_dropped_failure(e, tool=tool_req.name)
             raise
-        metadata = dict(tool_req_root.metadata) if tool_req_root.metadata else {}
-        interrupt = metadata.get('interrupt')
-        if interrupt:
-            del metadata['interrupt']
         return (
-            Part(
-                tool_request=ToolRequest(
-                    name=tool_req.name,
-                    ref=tool_req.ref,
-                    input=tool_req.input,
-                ),
-                metadata={**metadata, 'resolvedInterrupt': interrupt},
-            ),
+            resolved_interrupt_part(original=tool_req_root, tool_input=restart_req.input),
             executed,
         )
 
-    raise GenkitError(
-        status='INVALID_ARGUMENT',
-        message=f"Unresolved tool request '{tool_req.name}' "
+    raise PublicError(
+        'INVALID_ARGUMENT',
+        f"Unresolved tool request '{tool_req.name}' "
         + "was not handled by the 'resume' argument. You must supply replies or "
         + 'restarts for all interrupted tool requests.',
         reason=ErrorReason.UNRESOLVED_TOOL_REQUEST,
@@ -3001,6 +3078,30 @@ async def run_restart(
             content=parts_to_wire(multipart.content, tool_name=tool_req.name),
         ),
         metadata=multipart.metadata,
+    )
+
+
+def strip_interrupt_metadata(part: Part) -> tuple[dict[str, Any], object]:
+    """Return metadata without ``interrupt`` or ``replacedInput``, plus the interrupt payload.
+
+    On a tool request in history, ``replacedInput`` would read as a pending
+    restart, so both ``interrupt`` and ``replacedInput`` are cleared when an
+    interrupt is resolved or re-paused.
+    """
+    metadata = dict(part.metadata) if part.metadata else {}
+    interrupt = metadata.pop('interrupt', None)
+    metadata.pop('replacedInput', None)
+    return metadata, interrupt
+
+
+def resolved_interrupt_part(*, original: Part, tool_input: object) -> Part:
+    """Return the resolved history ToolRequest part with ``resolvedInterrupt``."""
+    orig_req = original.tool_request
+    assert orig_req is not None
+    metadata, interrupt = strip_interrupt_metadata(original)
+    return Part(
+        tool_request=ToolRequest(name=orig_req.name, ref=orig_req.ref, input=tool_input),
+        metadata={**metadata, 'resolvedInterrupt': interrupt},
     )
 
 

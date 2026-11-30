@@ -45,7 +45,7 @@ from pydantic import BaseModel, Field
 from websockets.asyncio.server import serve
 
 from genkit import Genkit, Interrupt
-from genkit._core._action import Action, ActionKind, ActionRunContext, BidiAction
+from genkit._core._action import Action, ActionContext, ActionKind, BidiAction
 from genkit._core._error import StatusCodes
 from genkit._core._middleware import Middleware
 from genkit._core._model import AgentInit, AgentInput, ModelConfig
@@ -170,9 +170,11 @@ async def test_reflection_server_v2_register(fake_manager: FakeReflectionManager
         assert isinstance(params, dict)
         assert params.get('name') == 'test-app'
         assert params.get('id')
-        assert isinstance(params.get('pid'), (int, float))
+        # Integers on the wire, like JS (the generated schema types them as float).
+        assert type(params.get('pid')) is int
         assert str(params.get('genkitVersion', '')).startswith('py/')
-        assert isinstance(params.get('reflectionApiSpecVersion'), (int, float))
+        assert params.get('reflectionApiSpecVersion') == 1
+        assert type(params.get('reflectionApiSpecVersion')) is int
         envs = params.get('envs')
         assert isinstance(envs, list) and envs == ['dev']
     finally:
@@ -582,7 +584,7 @@ async def test_reflection_server_v2_run_tool_that_interrupts_replies_with_error(
         assert isinstance(err, dict)
         assert err.get('data', {}).get('code') == StatusCodes.INTERNAL.value
         # Same wording as every other boundary, not Interrupt's empty str().
-        assert str(err.get('message')).startswith('Interrupt raised outside a tool')
+        assert str(err.get('message')).startswith('INTERNAL: Interrupt raised outside a tool')
     finally:
         await _stop_client(client, task)
 
@@ -591,7 +593,7 @@ async def test_reflection_server_v2_run_tool_that_interrupts_replies_with_error(
 async def test_reflection_server_v2_streaming_run_action(fake_manager: FakeReflectionManager) -> None:
     registry = Registry()
 
-    async def stream_inc(x: int, ctx: ActionRunContext) -> int:
+    async def stream_inc(x: int, ctx: ActionContext) -> int:
         for i in range(x):
             ctx.send_chunk(i)
         return x
@@ -1010,7 +1012,7 @@ async def test_reflection_v1_run_tool_that_interrupts_writes_error_payload() -> 
     assert body is not None
     error = json.loads(body)['error']
     assert error['code'] == StatusCodes.INTERNAL.value
-    assert error['message'].startswith('Interrupt raised outside a tool')
+    assert error['message'].startswith('INTERNAL: Interrupt raised outside a tool')
     assert runner.queue.get_nowait() is None
 
 
@@ -1046,11 +1048,11 @@ async def test_reflection_server_v2_run_action_context_reaches_flow_and_subflow(
     caller = {'auth': {'uid': 'u_42', 'tier': 'gold'}, 'locale': 'en-US'}
 
     @ai.flow()
-    async def allergy_check(dish: str, ctx: ActionRunContext) -> dict[str, Any]:
+    async def allergy_check(dish: str, ctx: ActionContext) -> dict[str, Any]:
         return dict(ctx.context)
 
     @ai.flow()
-    async def order_dish(dish: str, ctx: ActionRunContext) -> dict[str, Any]:
+    async def order_dish(dish: str, ctx: ActionContext) -> dict[str, Any]:
         return {'flow': dict(ctx.context), 'subflow': await allergy_check(dish)}
 
     client, task = await _run_client_lifecycle(ai._registry, fake_manager)
@@ -1140,5 +1142,37 @@ async def test_reflection_server_v2_run_bidi_action_context_reaches_agent(
         assert resp.get('id') == 'bidi-ctx'
         assert resp.get('error') is None
         assert resp['result']['result'] == {'context': caller}
+    finally:
+        await _stop_client(client, task)
+
+
+@pytest.mark.asyncio
+async def test_reflection_v2_accepts_messages_over_one_mib(fake_manager: FakeReflectionManager) -> None:
+    """A runAction carrying a screenshot (>1 MiB) must not close the socket with 1009."""
+    registry = Registry()
+
+    async def measure(data: str) -> int:
+        return len(data)
+
+    registry.register_action_from_instance(Action(ActionKind.CUSTOM, 'test/measure', measure))
+    payload = 'x' * (3 * 1024 * 1024 // 2)
+
+    client, task = await _run_client_lifecycle(registry, fake_manager)
+    try:
+        await ack_register(fake_manager)
+        await fake_manager.write_rpc({
+            'jsonrpc': '2.0',
+            'method': 'runAction',
+            'params': {'key': '/custom/test/measure', 'input': payload},
+            'id': 'big',
+        })
+        resp: dict[str, Any] | None = None
+        while resp is None:
+            msg = await fake_manager.read_rpc(timeout=5.0)
+            if msg.get('method') == 'runActionState':
+                continue
+            resp = msg
+        assert resp.get('id') == 'big'
+        assert resp['result']['result'] == len(payload)
     finally:
         await _stop_client(client, task)

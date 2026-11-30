@@ -69,19 +69,6 @@ class OpenAIModelHandler:
         openai_model = OpenAIModel(model, client, supports=info.supports)
         return cls(openai_model).generate
 
-    def _validate_version(self, version: str) -> None:
-        """Validates whether the specified model version is supported.
-
-        Args:
-            version: The version of the model to be validated.
-
-        Raises:
-            ValueError: If the specified model version is not supported.
-        """
-        model_info = _SUPPORTED_MODELS[self._model.name]
-        if model_info.versions is not None and version not in model_info.versions:
-            raise ValueError(f"Model version '{version}' is not supported.")
-
     async def generate(self, request: ModelRequest, ctx: ModelContext) -> ModelResponse:
         """Processes the request using OpenAI's chat completion API.
 
@@ -91,13 +78,6 @@ class OpenAIModelHandler:
 
         Returns:
             A ModelResponse containing the model's response.
-
-        Raises:
-            ValueError: If the specified model version is not supported.
         """
         request.config = self._model._normalize_config(request.config)
-
-        if request.config and hasattr(request.config, 'model') and request.config.model:
-            self._validate_version(request.config.model)
-
         return await self._model.generate(request, ctx)

@@ -27,11 +27,19 @@ from genkit_openai import OpenAI
 
 ai = Genkit(plugins=[OpenAI()])
 
-res = await ai.generate(
-    model=OpenAI.gpt('gpt-5.2'),
-    prompt='Suggest 2 catchy names for an AI newsletter.',
-)
-print(res.text)
+
+async def main() -> None:
+    res = await ai.generate(
+        model=OpenAI.gpt('gpt-5.2'),
+        prompt='Suggest 2 catchy names for an AI newsletter.',
+    )
+    print(res.text)
+    # => 1. The Neural Brief
+    #    2. Prompt & Circumstance
+
+
+if __name__ == '__main__':
+    ai.run_main(main())
 ```
 
 Set `OPENAI_API_KEY` in the environment, or pass `api_key=` to `OpenAI()`.
@@ -47,6 +55,132 @@ OpenAI(
 )
 ```
 
+## Tools on reasoning models
+
+On Chat Completions, some reasoning models, such as `gpt-6-sol`, accept
+function tools only with `reasoning_effort='none'` and do not default to it.
+Set it when you pass tools:
+
+```python
+res = await ai.generate(
+    model=OpenAI.gpt('gpt-6-sol'),
+    prompt='What is the weather in Paris?',
+    tools=['get_weather'],
+    config={'reasoning_effort': 'none'},
+)
+```
+
+## Model discovery
+
+Discovery lists the host's `/v1/models` ids, minus ids this plugin cannot
+serve on that host. A hidden id still resolves by name. Ids that OpenAI has
+shut down are not registered at startup. They resolve by name with generic
+capabilities, for OpenAI-compatible hosts that still serve them. A dated
+snapshot such as `gpt-5-2025-08-07` takes the capabilities and stage of its
+alias.
+
+## Image quality
+
+`quality='xhigh'` and `quality='max'` work only on models that accept them.
+On `gpt-image-2` and older GPT Image models they fail before the request is
+sent. To send one anyway, pass it as `extra={'quality': 'xhigh'}`.
+
+## Mistral
+
+`Mistral()` registers Mistral's models and embedders under `mistral/`, as the
+JS and Dart SDKs do, so it can sit beside `OpenAI()`:
+
+```python
+from genkit import Genkit
+from genkit_openai import Mistral, OpenAI
+
+# The Mistral key comes from MISTRAL_API_KEY, the OpenAI one from OPENAI_API_KEY.
+ai = Genkit(plugins=[OpenAI(), Mistral()])
+
+res = await ai.generate(
+    model=Mistral.model('mistral-small-latest'),  # or 'mistral/mistral-small-latest'
+    prompt='Suggest 2 names for a French bakery.',
+    config={'temperature': 0.3, 'seed': 42, 'max_output_tokens': 200},
+)
+
+embeddings = await ai.embed(embedder='mistral/mistral-embed', content='croissant')
+```
+
+`Mistral()` is `OpenAI(provider='mistral')`. `OpenAI(base_url=...)` with one of
+Mistral's hosts (`OPENAI_BASE_URL` too) is the same plugin, also named
+`mistral`. Its key comes from `api_key=` or `MISTRAL_API_KEY`, never
+`OPENAI_API_KEY`. The EU and US endpoints, `https://api.eu.mistral.ai/v1` and
+`https://api.us.mistral.ai/v1`, work the same way.
+
+At startup it registers Mistral's own catalog, not OpenAI's:
+`mistral-large-latest`, `mistral-large-4`, `mistral-small-latest`,
+`ministral-14b-latest`, `ministral-8b-latest`, `ministral-3b-latest`,
+`codestral-latest` and `mistral-medium-latest` (deprecated by Mistral), and
+the `mistral-embed` (1024 dimensions) and `codestral-embed` (1536) embedders.
+The Dev UI's model list comes from Mistral's `/models`, read by each entry's
+`capabilities`: ids with `embed` are embedders, entries with `completion_chat`
+are chat models, and OCR, moderation, transcription and speech models are left
+out. A model outside the catalog takes tool and image support from
+`function_calling` and `vision`. Any other id still resolves as a chat model
+when named, e.g. `mistral/magistral-medium-latest`.
+
+A gateway in front of Mistral on another host needs `Mistral(base_url=...)`
+(or `provider='mistral'`); without it the plugin can't tell the API behind it
+is Mistral's and sends OpenAI's field names, which Mistral rejects. Pass the
+gateway's own key as `api_key=`, or the plugin reads `MISTRAL_API_KEY`:
+
+```python
+Mistral(base_url='https://llm-gateway.example.com/v1', api_key=gateway_key)
+```
+
+`Mistral()` with no `base_url` goes to `https://api.mistral.ai/v1`;
+`OPENAI_BASE_URL` isn't read then.
+
+Mistral rejects any request field it doesn't declare, so with a Mistral host
+(or `provider='mistral'`) the plugin sends Mistral's names for the settings
+that differ:
+
+- `max_output_tokens` goes out as `max_tokens`, never `max_completion_tokens`,
+  even with `reasoning_effort` set.
+- `seed` goes out as `random_seed`.
+- `top_k` is refused before the request goes out: Mistral's models reject
+  `top_k` sampling. So are `logprobs=True` and any `top_logprobs`: Mistral's
+  models answer "Logprobs are not enabled for this model". `logprobs=False`
+  is left out of the request.
+- `reasoning_effort` also takes `'max'`, which Mistral's API declares and
+  OpenAI's doesn't; other targets refuse it before the request goes out.
+  Which values a model accepts varies: Mistral Small takes `none` and `high`,
+  Mistral Large `low`, `medium` and `high`.
+- Streaming sends no `stream_options`; Mistral reports usage on the last chunk
+  without it.
+- An embedder's `dimensions` goes out as `output_dimension`.
+- Media other than images, such as a PDF, is refused before the request goes
+  out: every media part goes out as `image_url`. The type comes from the part's
+  `content_type`, else a `data:` URL's header; a remote URL with neither is
+  sent as an image.
+- OpenAI-only settings Mistral doesn't declare are left out of the request,
+  with a warning in the log: `verbosity`, `safety_identifier`, `store`,
+  `logit_bias`, `prompt_cache_retention`, `web_search_options`, `modalities`
+  and `audio`. Mistral would fail the call with a 422 naming them.
+  `service_tier`, `prompt_cache_key`, `metadata`, `prediction` and
+  `parallel_tool_calls` are Mistral fields too and go out as given
+  (`service_tier` takes only `auto` or `standard_only`).
+- `extra` gets the same renames: `seed` and `max_completion_tokens` there go
+  out as `random_seed` and `max_tokens`, and `stream_options` is dropped.
+  Nothing else in `extra` is dropped.
+
+With `reasoning_effort` set, replies carry their reasoning in `thinking`
+chunks. Each comes back as its own reasoning part, in the order it came among
+the text, with its own signature in `metadata['thoughtSignature']`; a streamed
+reply's final message keeps the same order and joins each chunk's fragments
+back into one part, ending a part at the fragment that carries a signature. On the next turn each part goes back to Mistral as its own
+`thinking` chunk, in order, as Mistral asks, so a signature stays with the text
+it signs. Only reasoning that came from Mistral goes back: each such part is
+marked `metadata['reasoningSource'] == 'mistral'`, which survives saving the
+history as JSON. Reasoning another model left in a mixed history is dropped.
+
+Mistral-only fields like `min_tokens` go in `extra`.
+
 ## Config
 
 `config` takes the settings `OpenAIConfig` declares. Any other key raises
@@ -54,21 +188,22 @@ before the request is sent, so a typo fails by name:
 
 ```python
 res = await ai.generate(
-    model='openai/gpt-4o',
+    model=OpenAI.gpt('gpt-5.5'),
     prompt='Write a haiku about the sea.',
     config={
-        'temperature': 0.2,
+        'reasoning_effort': 'low',
         'max_output_tokens': 200,  # caps reply length
-        'extra': {'reasoning': {'effort': 'low'}},  # fields OpenAIConfig doesn't declare
+        'extra': {'user': 'diner-42'},  # a field OpenAIConfig doesn't declare
     },
 )
 ```
 
 - `max_output_tokens` (`maxOutputTokens` in the Dev UI) caps reply length.
   It goes out as `max_tokens`, or as `max_completion_tokens` on reasoning
-  models. `stop_sequences` goes out as `stop`. OpenAI's own names
-  (`max_tokens`, `max_completion_tokens`, `stop`) are not declared on
-  `OpenAIConfig`, so passing them at the top level raises `INVALID_ARGUMENT`.
+  models and whenever `reasoning_effort` is set. `stop_sequences` goes out as
+  `stop`. OpenAI's own names (`max_tokens`, `max_completion_tokens`, `stop`)
+  are not declared on `OpenAIConfig`, so passing them at the top level raises
+  `INVALID_ARGUMENT`.
 - `extra` goes out as top-level request body fields. A key in `extra`
   replaces a setting of the same name (including `max_tokens` or
   `max_completion_tokens` for OpenAI-compatible servers). An API key in
@@ -78,12 +213,12 @@ res = await ai.generate(
 ## Per-request API key
 
 To bill a call to someone else's OpenAI account, pass their key in
-`context.secrets`. It's used for that call only, on chat, image,
-text-to-speech, and transcription models:
+`context.secrets`. It's used for that call only, on every model and embedder
+the plugin serves:
 
 ```python
 res = await ai.generate(
-    model='openai/gpt-4o',
+    model=OpenAI.gpt('gpt-5.5'),
     prompt='hi',
     context={'secrets': {'api_key': tenant_key}},
 )
@@ -97,9 +232,10 @@ res = await ai.generate(
   timeouts and other `default_headers` carry over. A plugin whose
   `default_headers` pin `Authorization` refuses a tenant key with
   `FAILED_PRECONDITION`.
-- The plugin doesn't need a key of its own for chat, image, text-to-speech,
-  and transcription models: `OpenAI()` with no `OPENAI_API_KEY` serves every
-  call that brings a key in `context.secrets`, and a call without one fails
-  with `FAILED_PRECONDITION`.
-- Embedders run on the plugin's key only, since `ai.embed()` takes no
-  `context`. On a plugin without a key they fail with `FAILED_PRECONDITION`.
+- The plugin doesn't need a key of its own: `OpenAI()` with no
+  `OPENAI_API_KEY` serves every `generate()` or `embed()` call that brings a
+  key in `context.secrets`, and a call without one fails with
+  `FAILED_PRECONDITION`.
+- Embedders read the same key:
+  `ai.embed(..., context={'secrets': {'api_key': tenant_key}})`. A call
+  without one runs on the plugin's key.

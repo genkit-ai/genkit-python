@@ -34,7 +34,6 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import traceback
 from collections.abc import Awaitable, Callable, Coroutine
 from typing import Any
 
@@ -50,6 +49,7 @@ from genkit._core._error import (
     ReflectionError,
     ReflectionErrorDetails,
     StatusCodes,
+    format_exception_stack,
     get_reflection_json,
     interrupt_escape_error,
 )
@@ -78,6 +78,7 @@ from genkit._core._typing import (
 logger = get_logger(__name__)
 
 GENKIT_REFLECTION_API_SPEC_VERSION = 1
+_MAX_MESSAGE_BYTES = 100 * 1024 * 1024
 
 JSON_RPC_METHOD_NOT_FOUND = -32601
 JSON_RPC_INVALID_PARAMS = -32602
@@ -178,6 +179,9 @@ class ReflectionServerV2:
                     self.ws_url,
                     ping_interval=20,
                     ping_timeout=20,
+                    # websockets defaults to 1 MiB; one screenshot in runAction or
+                    # GoogleAI's listActions exceeds that. Match the CLI's 100 MiB.
+                    max_size=_MAX_MESSAGE_BYTES,
                 ) as ws:
                     self.ws = ws
                     attempt = 0
@@ -287,6 +291,9 @@ class ReflectionServerV2:
             envs=['dev'],
             secret=self.secret,
         ).model_dump(by_alias=True, exclude_none=True)
+        # The generated schema types these as float; send integers like JS.
+        params['pid'] = os.getpid()
+        params['reflectionApiSpecVersion'] = GENKIT_REFLECTION_API_SPEC_VERSION
         try:
             result = await self.send_request('register', params)
             if isinstance(result, dict) and (telemetry_url := result.get('telemetryServerUrl')):
@@ -440,7 +447,10 @@ class ReflectionServerV2:
         stream.close()
 
     async def flush_tracing(self) -> None:
-        await asyncio.to_thread(flush_developer_ui_collector)
+        try:
+            await asyncio.to_thread(flush_developer_ui_collector)
+        except Exception as e:
+            logger.debug('Failed to flush Developer UI trace collector: %s', e)
 
     @staticmethod
     def run_action_call_options(
@@ -524,13 +534,14 @@ class ReflectionServerV2:
         ref = get_reflection_json(exc)
         stack = ref.details.stack if ref.details else None
         if not stack and exc.__traceback__:
-            stack = ''.join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+            stack = format_exception_stack(exc)
         tid = trace_holder[0] or (ref.details.trace_id if ref.details else None)
         status = ReflectionError(
             code=ref.code,
             message=coerce_json_rpc_message(ref.message),
             details=ReflectionErrorDetails(stack=stack, trace_id=tid) if (stack or tid) else None,
         )
+        await self.flush_tracing()
         await self.send_error(
             sid,
             JSON_RPC_SERVER_ERROR,

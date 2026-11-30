@@ -34,6 +34,7 @@ from genkit_google_genai import (
     GoogleAI,
     VertexAI,
 )
+from genkit_google_genai._evaluators._evaluation import VertexAIEvaluationMetricType
 from genkit_google_genai._google import (
     GOOGLEAI_PLUGIN_NAME,
     VERTEXAI_PLUGIN_NAME,
@@ -53,6 +54,7 @@ from genkit import Document, Genkit, GenkitError, Message, Operation, Part, Role
 # null-default-stripping schema helper, which has no public export.
 from genkit._core._schema import custom_options_schema  # noqa: TID251
 from genkit.embedder import EmbedRequest, EmbedResponse
+from genkit.evaluator import BaseDataPoint
 from genkit.model import BackgroundModel, ModelRequest
 from genkit.plugin_api import Action, ActionKind, to_json_schema
 
@@ -111,14 +113,11 @@ def test_googleai_initialization_from_env() -> None:
 
 
 def test_googleai_initialization_without_api_key() -> None:
-    """Test GoogleAI plugin raises error without API key."""
+    """A keyless GoogleAI loads; the missing key surfaces on the first call instead."""
     with patch.dict(os.environ, {}, clear=True):
-        with pytest.raises(ValueError) as exc_info:
-            GoogleAI()
-        assert 'GEMINI_API_KEY environment variable not set' in str(exc_info.value)
-        assert 'Obtain an API key from Google AI Studio' in str(exc_info.value)
-        assert 'https://aistudio.google.com/app/apikey' in str(exc_info.value)
-        assert 'https://genkit.dev/docs/python/integrations/google-genai/' in str(exc_info.value)
+        plugin = GoogleAI()
+    assert plugin._plugin_api_key() is None
+    assert plugin._has_plugin_auth() is False
 
 
 def test_vertexai_initialization() -> None:
@@ -135,6 +134,94 @@ def test_vertexai_initialization_from_env() -> None:
         with patch('genkit_google_genai._google.genai.client.Client'):
             plugin = VertexAI()
             assert plugin.name == 'vertexai'
+
+
+@patch('genkit_google_genai._google.genai.client.Client')
+@patch('genkit_google_genai._google._list_genai_models')
+@pytest.mark.asyncio
+async def test_vertexai_with_api_key_and_no_project_init_skips_evaluators(
+    mock_list_models: MagicMock, mock_client: MagicMock
+) -> None:
+    """VertexAI(api_key=...) with no project: init() returns no evaluator actions."""
+    mock_list_models.return_value = GenaiModels()
+    with patch.dict(os.environ, {'GCLOUD_PROJECT': '', 'GOOGLE_CLOUD_PROJECT': ''}):
+        actions = await VertexAI(api_key='k').init()
+    assert not [a for a in actions if a.kind == ActionKind.EVALUATOR]
+
+
+@patch('genkit_google_genai._google.genai.client.Client')
+@patch('genkit_google_genai._google._list_genai_models')
+@pytest.mark.asyncio
+async def test_vertexai_with_api_key_and_no_project_evaluate_says_project_needed(
+    mock_list_models: MagicMock, mock_client: MagicMock
+) -> None:
+    """ai.evaluate('vertexai/fluency') with no project raises FAILED_PRECONDITION naming the fix."""
+    mock_list_models.return_value = GenaiModels()
+    with patch.dict(os.environ, {'GCLOUD_PROJECT': '', 'GOOGLE_CLOUD_PROJECT': ''}):
+        ai = Genkit(plugins=[VertexAI(api_key='k')])
+        with pytest.raises(GenkitError) as exc_info:
+            await ai.evaluate(
+                evaluator='vertexai/fluency',
+                dataset=[BaseDataPoint(input='hi', output='hello')],
+            )
+    assert exc_info.value.status == 'FAILED_PRECONDITION'
+    assert 'VertexAI(project=...)' in str(exc_info.value)
+    assert 'GOOGLE_CLOUD_PROJECT' in str(exc_info.value)
+    assert 'Application Default Credentials' in str(exc_info.value)
+
+
+@patch('genkit_google_genai._google.genai.client.Client')
+@patch('genkit_google_genai._google._list_genai_models')
+@pytest.mark.asyncio
+async def test_vertexai_with_api_key_and_no_project_evaluate_unknown_name_says_not_found(
+    mock_list_models: MagicMock, mock_client: MagicMock
+) -> None:
+    """ai.evaluate('vertexai/not-a-metric') with no project still says not found."""
+    mock_list_models.return_value = GenaiModels()
+    with patch.dict(os.environ, {'GCLOUD_PROJECT': '', 'GOOGLE_CLOUD_PROJECT': ''}):
+        ai = Genkit(plugins=[VertexAI(api_key='k')])
+        with pytest.raises(GenkitError) as exc_info:
+            await ai.evaluate(
+                evaluator='vertexai/not-a-metric',
+                dataset=[BaseDataPoint(input='hi', output='hello')],
+            )
+        assert exc_info.value.status == 'NOT_FOUND'
+        assert 'vertexai/not-a-metric' in str(exc_info.value)
+
+
+@patch('genkit_google_genai._google.genai.client.Client')
+@patch('genkit_google_genai._google._list_genai_models')
+@pytest.mark.asyncio
+async def test_vertexai_with_api_key_and_no_project_lists_no_evaluators(
+    mock_list_models: MagicMock, mock_client: MagicMock
+) -> None:
+    """The Dev UI action list for VertexAI(api_key=...) with no project has no evaluators."""
+    mock_list_models.return_value = GenaiModels()
+    with patch.dict(os.environ, {'GCLOUD_PROJECT': '', 'GOOGLE_CLOUD_PROJECT': ''}):
+        plugin = VertexAI(api_key='k')
+        actions = await plugin.list_actions()
+    assert not [a for a in actions if a.kind == ActionKind.EVALUATOR]
+
+
+@patch('genkit_google_genai._google.genai.client.Client')
+@patch('genkit_google_genai._google._list_genai_models')
+@pytest.mark.asyncio
+async def test_vertex_init_does_not_create_a_second_app(mock_list_models: MagicMock, mock_client: MagicMock) -> None:
+    """Starting VertexAI(project='p') builds its evaluators without constructing another Genkit app."""
+    mock_list_models.return_value = GenaiModels()
+    plugin = VertexAI(project='p', location='us-central1')
+
+    with patch.object(Genkit, '__init__', side_effect=AssertionError('plugin constructed a second Genkit app')):
+        actions = await plugin.init()
+        resolved = await plugin.resolve(ActionKind.EVALUATOR, 'fluency')
+
+    evaluators = [a for a in actions if a.kind == ActionKind.EVALUATOR]
+    assert sorted(a.name for a in evaluators) == sorted(f'vertexai/{m.lower()}' for m in VertexAIEvaluationMetricType)
+    fluency = next(a for a in evaluators if a.name == 'vertexai/fluency')
+    assert cast('dict[str, object]', fluency.metadata['evaluator'])['evaluatorDisplayName'] == 'Fluency'
+    assert resolved is not None
+    assert resolved.kind == ActionKind.EVALUATOR
+    assert resolved.name == 'vertexai/fluency'
 
 
 @patch('genkit_google_genai._google.genai.client.Client')
@@ -992,16 +1079,18 @@ async def test_vertexai_resolve_veo_background_model(mock_list_models: MagicMock
     assert check.name == 'vertexai/veo-3.1-generate-001/check'
 
 
+@patch('genkit_google_genai._google.create_vertex_evaluators')
 @patch('genkit_google_genai._google.genai.client.Client')
 @patch('genkit_google_genai._google._list_genai_models')
 @pytest.mark.asyncio
 async def test_vertexai_list_actions_registers_veo_as_background(
-    mock_list_models: MagicMock, mock_client: MagicMock
+    mock_list_models: MagicMock, mock_client: MagicMock, mock_evaluators: MagicMock
 ) -> None:
     """Vertex list_actions registers Veo start/check, never a blocking MODEL action."""
     models = GenaiModels()
     models.veo = ['veo-3.1-generate-001']
     mock_list_models.return_value = models
+    mock_evaluators.return_value = []
 
     plugin = VertexAI(project='test-project')
     actions = await plugin.list_actions()
@@ -1142,6 +1231,12 @@ def test_importing_embedding_task_type_raises() -> None:
         from genkit_google_genai import EmbeddingTaskType  # type: ignore[attr-defined]  # noqa: F401
 
 
+def test_importing_vertex_ai_evaluation_metric_type_raises() -> None:
+    """from genkit_google_genai import VertexAIEvaluationMetricType raises ImportError."""
+    with pytest.raises(ImportError):
+        from genkit_google_genai import VertexAIEvaluationMetricType  # type: ignore[attr-defined]  # noqa: F401
+
+
 def test_gemini_config() -> None:
     """Test GeminiConfig can be instantiated."""
     config = GeminiConfig(temperature=0.7, max_output_tokens=1000)
@@ -1194,25 +1289,25 @@ async def test_generate_googleai_model_resolves_unchanged(mock_list_models: Magi
 async def test_googleai_init_and_resolve_build_the_same_action_name(
     mock_list_models: MagicMock, mock_client: MagicMock
 ) -> None:
-    """`googleai/gemini-2.5-flash` from init and resolve is the same name and sends the bare id."""
+    """`googleai/gemini-flash-latest` from init and resolve is the same name and sends the bare id."""
     listed = GenaiModels()
-    listed.gemini = ['gemini-2.5-flash']
+    listed.gemini = ['gemini-flash-latest']
     mock_list_models.return_value = listed
     mock_client.return_value.aio.models.generate_content = AsyncMock(return_value=_gemini_reply('hello'))
     plugin = GoogleAI(api_key='test-key')
 
-    init_action = next(a for a in await plugin.init() if a.name == 'googleai/gemini-2.5-flash')
-    resolved = await plugin.resolve(ActionKind.MODEL, 'gemini-2.5-flash')
+    init_action = next(a for a in await plugin.init() if a.name == 'googleai/gemini-flash-latest')
+    resolved = await plugin.resolve(ActionKind.MODEL, 'gemini-flash-latest')
     ai = Genkit(plugins=[GoogleAI(api_key='test-key')])
-    response = await ai.generate(model='googleai/gemini-2.5-flash', prompt='hi')
+    response = await ai.generate(model='googleai/gemini-flash-latest', prompt='hi')
 
-    assert init_action.name == 'googleai/gemini-2.5-flash'
+    assert init_action.name == 'googleai/gemini-flash-latest'
     assert resolved is not None
-    assert resolved.name == 'googleai/gemini-2.5-flash'
+    assert resolved.name == 'googleai/gemini-flash-latest'
     assert response.text == 'hello'
     sent = mock_client.return_value.aio.models.generate_content.await_args
     assert sent is not None
-    assert sent.kwargs['model'] == 'gemini-2.5-flash'
+    assert sent.kwargs['model'] == 'gemini-flash-latest'
 
 
 @patch('genkit_google_genai._google.genai.client.Client')

@@ -20,17 +20,21 @@ import json
 from collections.abc import Callable
 from typing import Any, cast
 
+from genkit_openai._models._mistral import is_mistral, mistral_chat_body, refuse_non_image_media
 from genkit_openai._models._utils import (
     OPENAI_CALL_ERRORS,
     DictMessageAdapter,
     MessageAdapter,
     MessageConverter,
+    _base_id,
     check_extra_body,
     extract_response_metadata,
+    merge_streamed_reasoning,
+    reply_content,
     reraise_openai_error,
     strip_markdown_fences,
 )
-from genkit_openai._typing import OpenAIConfig
+from genkit_openai._typing import OpenAIConfig, ReasoningEffort
 from openai import AsyncOpenAI
 from openai.lib._pydantic import _ensure_strict_json_schema
 from openai.types import CompletionUsage
@@ -72,13 +76,10 @@ def _uses_max_completion_tokens(model: str | None) -> bool:
     """Whether a model requires the reasoning-model token-limit parameter."""
     if not model:
         return False
-    model_id = model.rsplit('/', 1)[-1].lower()
-    # Fine-tuned OpenAI model ids are prefixed with ``ft:`` and custom
-    # deployment names may put the base model after an arbitrary prefix.
-    if model_id.startswith('ft:'):
-        parts = model_id.split(':')
-        if len(parts) > 1:
-            model_id = parts[1]
+    # Custom deployment names may put the base model after an arbitrary prefix.
+    model_id = _base_id(model.rsplit('/', 1)[-1].lower())
+    if model_id == 'chat-latest':
+        return True
     reasoning_prefixes = ('o1', 'o3', 'o4', 'gpt-5', 'gpt-6')
     return model_id.startswith(reasoning_prefixes) or any(f'-{prefix}' in model_id for prefix in reasoning_prefixes)
 
@@ -93,7 +94,8 @@ def _openai_create_kwargs(*, config: OpenAIConfig, model: str | None = None) -> 
     the JSON body, so a colliding key wins. ``max_output_tokens`` goes out as
     ``max_completion_tokens`` for reasoning models (or when
     ``reasoning_effort`` is set), since the OpenAI API rejects the deprecated
-    ``max_tokens`` there, and as ``max_tokens`` otherwise.
+    ``max_tokens`` there, and as ``max_tokens`` otherwise. ``_mistral.py``
+    renames the fields Mistral spells differently after this runs.
     """
     body: dict[str, Any] = {}
     for name in type(config).model_fields:
@@ -181,6 +183,29 @@ def _usage_from_completion(usage: CompletionUsage | None) -> GenerationUsage:
     )
 
 
+def _tool_call_key(tool_call: Any, accumulated: dict[int, Any]) -> int:  # noqa: ANN401
+    """The slot a streamed tool call fragment accumulates into.
+
+    OpenAI sends an ``index`` on every fragment. Some OpenAI-compatible endpoints
+    (Gemini) omit it. Match fragments with an id to their existing slot or
+    start a new call. Without an id, a function name starts a new call and
+    other fragments continue the latest one.
+    """
+    if tool_call.index is not None:
+        return tool_call.index
+    if not accumulated:
+        return 0
+    latest = max(accumulated)
+    if tool_call.id:
+        for key, call in accumulated.items():
+            if call.id == tool_call.id:
+                return key
+        return latest + 1
+    if tool_call.function and tool_call.function.name:
+        return latest + 1
+    return latest
+
+
 def _failure_message(extras: dict[str, Any] | None) -> str | None:
     """The message of an error object a provider attached to a choice.
 
@@ -210,6 +235,8 @@ _FINISH_REASONS: dict[str, FinishReason] = {
     'insufficient_system_resource': FinishReason.OTHER,
     'length': FinishReason.LENGTH,
     'model_context_window_exceeded': FinishReason.LENGTH,
+    # Mistral: the model's own length limit, as opposed to max_tokens.
+    'model_length': FinishReason.LENGTH,
     'network_error': FinishReason.OTHER,
     'sensitive': FinishReason.BLOCKED,
     'stop': FinishReason.STOP,
@@ -244,10 +271,120 @@ def _finish_state(
     return finish_reason, failure_message
 
 
+# The field a non-object tool input rides under on the wire, as in genkit-google-genai.
+_TOOL_INPUT_FIELD = 'input'
+# Definitions a root ``$ref`` points into. They stay at the root when the
+# schema is wrapped so ``#/$defs/...`` still resolves.
+_DEFS_KEYS = ('$defs', 'definitions')
+
+
+def _root_ref_target(schema: dict[str, Any]) -> dict[str, Any] | None:
+    """The definition a root ``$ref`` points at (``#/$defs/SpiceLevel``), or None."""
+    ref = schema.get('$ref')
+    if not isinstance(ref, str):
+        return None
+    for key in _DEFS_KEYS:
+        prefix = f'#/{key}/'
+        defs = schema.get(key)
+        if ref.startswith(prefix) and isinstance(defs, dict):
+            target = cast(dict[str, Any], defs).get(ref[len(prefix) :])
+            return cast(dict[str, Any], target) if isinstance(target, dict) else None
+    return None
+
+
+def _is_wrapped_tool_schema(schema: dict[str, Any] | None) -> bool:
+    """True for a non-empty schema that is not an object (``{'type': 'string'}``).
+
+    A root ``$ref`` is judged by its target: Pydantic emits one for an Enum
+    input, which is a string, not an object.
+    """
+    if not schema:
+        return False
+    schema_type = schema.get('type')
+    if schema_type is None:
+        if '$ref' in schema:
+            target = _root_ref_target(schema)
+            # An unresolvable ref is sent as is rather than guessed at.
+            return target is not None and _is_wrapped_tool_schema(target)
+        # anyOf/oneOf roots: only an object schema is safe to send as-is.
+        return 'properties' not in schema
+    return schema_type != 'object'
+
+
+def _wrap_tool_schema(schema: dict[str, Any]) -> dict[str, Any]:
+    """``schema`` under one ``input`` property, with any ``$defs`` kept at the root."""
+    defs = {k: schema[k] for k in _DEFS_KEYS if k in schema}
+    inner = {k: v for k, v in schema.items() if k not in defs}
+    return {
+        'type': 'object',
+        'properties': {_TOOL_INPUT_FIELD: inner},
+        'required': [_TOOL_INPUT_FIELD],
+        **defs,
+    }
+
+
+def _wrapped_tool_names(tools: list[ToolDefinition] | None) -> frozenset[str]:
+    return frozenset(t.name for t in tools or [] if _is_wrapped_tool_schema(t.input_schema))
+
+
+def _map_tool_requests(message: Message, wrapped: frozenset[str], wrap: bool) -> Message:
+    if not wrapped:
+        return message
+    changed = False
+    content: list[Part] = []
+    for part in message.content:
+        req = part.tool_request
+        if req is not None and req.name in wrapped:
+            if wrap:
+                new_input: object = {_TOOL_INPUT_FIELD: req.input}
+            elif isinstance(req.input, dict) and set(req.input) == {_TOOL_INPUT_FIELD}:
+                new_input = cast(dict[str, Any], req.input)[_TOOL_INPUT_FIELD]
+            else:
+                content.append(part)
+                continue
+            content.append(Part(tool_request=req.model_copy(update={'input': new_input}), metadata=part.metadata))
+            changed = True
+        else:
+            content.append(part)
+    return message.model_copy(update={'content': content}) if changed else message
+
+
+def _unwrapped_args_text(arguments: str) -> str:
+    """JSON text of the bare value in a wrapped call's ``'{"input": ...}'`` arguments.
+
+    Arguments that are not exactly that shape are returned unchanged, as
+    ``_unwrap_tool_inputs`` leaves them.
+    """
+    try:
+        parsed = json.loads(arguments)
+    except ValueError:
+        return arguments
+    if isinstance(parsed, dict) and set(cast(dict[str, Any], parsed)) == {_TOOL_INPUT_FIELD}:
+        return json.dumps(parsed[_TOOL_INPUT_FIELD], ensure_ascii=False)
+    return arguments
+
+
+def _wrap_tool_inputs(messages: list[Message], wrapped: frozenset[str]) -> list[Message]:
+    """Replay earlier calls to scalar-input tools in the wrapped wire shape."""
+    return [_map_tool_requests(m, wrapped, wrap=True) for m in messages]
+
+
+def _unwrap_tool_inputs(message: Message, wrapped: frozenset[str]) -> Message:
+    """Hand scalar-input tools their bare value, not ``{'input': value}``."""
+    return _map_tool_requests(message, wrapped, wrap=False)
+
+
 class OpenAIModel:
     """Handles OpenAI API interactions for the Genkit plugin."""
 
-    def __init__(self, model: str, client: AsyncOpenAI, *, supports: ModelSupports | None = None) -> None:
+    def __init__(
+        self,
+        model: str,
+        client: AsyncOpenAI,
+        *,
+        supports: ModelSupports | None = None,
+        mistral: bool | None = None,
+    ) -> None:
         """Initializes the OpenAIModel instance with the specified model and OpenAI client parameters.
 
         Args:
@@ -257,10 +394,13 @@ class OpenAIModel:
                 ``supports.output`` means the endpoint accepts schema-less JSON
                 mode. ``None`` (or an entry that omits ``output``) still sends
                 ``json_object`` so a fine-tune keeps working.
+            mistral: Send Mistral's field names (see ``_mistral.py``).
+                ``None`` decides from the client's host.
         """
         self._model = model
         self._openai_client = client
         self._supports = supports
+        self._mistral = is_mistral(client) if mistral is None else mistral
 
     @property
     def name(self) -> str:
@@ -280,9 +420,11 @@ class OpenAIModel:
         Raises:
             ValueError: If no messages are provided in the request.
         """
+        if self._mistral:
+            refuse_non_image_media(messages)
         openai_messages = []
         for message in messages:
-            openai_messages.extend(MessageConverter.to_openai(message=message))
+            openai_messages.extend(MessageConverter.to_openai(message=message, replay_thinking=self._mistral))
         return openai_messages
 
     async def _get_tools_definition(self, tools: list[ToolDefinition]) -> list[dict]:
@@ -304,6 +446,10 @@ class OpenAIModel:
         result = []
         for tool_definition in tools:
             parameters = tool_definition.input_schema or {}
+            if _is_wrapped_tool_schema(parameters):
+                # Function parameters must be an object; a scalar tool input
+                # (``async def tool(city: str)``) rides under one field.
+                parameters = _wrap_tool_schema(parameters)
             if parameters:
                 parameters = _ensure_strict_json_schema(parameters, path=(), root=parameters)
 
@@ -348,8 +494,8 @@ class OpenAIModel:
             A dictionary representing the response format, which may include:
             - 'type': 'json_schema' and a validated JSON Schema if a schema is provided.
             - 'type': 'json_object' if the model supports JSON mode, or the id
-              is not in the catalog (fine-tune, dated snapshot), and no schema
-              is provided.
+              is not in the catalog (such as a fine-tune), and no schema is
+              provided.
             - 'type': 'text' as the default fallback.
         """
         if request.output_format == 'json':
@@ -445,7 +591,8 @@ class OpenAIModel:
         Returns:
             A dictionary representing the OpenAI request configuration.
         """
-        messages = self._get_messages(request.messages)
+        wrapped = _wrapped_tool_names(request.tools)
+        messages = self._get_messages(_wrap_tool_inputs(request.messages, wrapped) if wrapped else request.messages)
 
         # For models that only support json_object mode, inject the schema
         # into the messages so the model knows the expected output structure.
@@ -469,14 +616,26 @@ class OpenAIModel:
             if response_format:
                 # pyrefly: ignore[bad-typed-dict-key] - response_format dict is valid for OpenAI API
                 openai_config['response_format'] = response_format
+        top_k: int | None = None
         if request.config:
             config = (
                 request.config if isinstance(request.config, OpenAIConfig) else self._normalize_config(request.config)
             )
+            top_k = config.top_k
+            if config.reasoning_effort == ReasoningEffort.MAX and not self._mistral:
+                raise GenkitError(
+                    status='INVALID_ARGUMENT',
+                    message=(
+                        "reasoning_effort='max' is Mistral's; OpenAI's API stops at 'xhigh'. For another host "
+                        "that takes it, pass extra={'reasoning_effort': 'max'}."
+                    ),
+                )
             if config.version:
                 openai_config['model'] = config.version
             effective_model = config.model or config.version or self._model
             openai_config.update(_openai_create_kwargs(config=config, model=effective_model))
+        if self._mistral:
+            openai_config = mistral_chat_body(openai_config, top_k=top_k)
         return openai_config
 
     async def _generate(self, request: ModelRequest) -> ModelResponse:
@@ -513,7 +672,7 @@ class OpenAIModel:
             failure_message=_failure_message(choice.model_extra),
         )
 
-        genkit_message = MessageConverter.to_genkit(message)
+        genkit_message = _unwrap_tool_inputs(MessageConverter.to_genkit(message), _wrapped_tool_names(request.tools))
         # An empty message is the answer when the model was blocked or cut off; at a clean stop it is unreadable.
         if not genkit_message.content and finish_reason is FinishReason.STOP:
             raise ValueError('Unable to determine content part')
@@ -526,7 +685,10 @@ class OpenAIModel:
             finish_message=finish_message,
             usage=_usage_from_completion(response.usage),
             custom=metadata or None,
-            raw=response.to_dict(),
+            # raw is the provider's reply as sent. A list content (Mistral's
+            # thinking chunks) doesn't fit the SDK's str field, which is not
+            # worth a serializer warning on every call.
+            raw=response.to_dict(warnings=False),
         )
         return self._clean_json_response(result, request)
 
@@ -544,16 +706,23 @@ class OpenAIModel:
         """
         openai_config = await self._get_openai_request_config(request=request)
         openai_config['stream'] = True
-        openai_config['stream_options'] = {
-            **(openai_config.get('stream_options') or {}),
-            'include_usage': True,
-        }
+        # Mistral has no stream_options and sends usage unasked.
+        if not self._mistral:
+            openai_config['stream_options'] = {
+                **(openai_config.get('stream_options') or {}),
+                'include_usage': True,
+            }
 
         stream = await self._openai_client.chat.completions.create(**openai_config)
 
         tool_calls: dict[int, Any] = {}
-        reasoning_parts: list[Part] = []
-        text_parts: list[Part] = []
+        wrapped = _wrapped_tool_names(request.tools)
+        # As a full reply is read (MessageConverter.to_genkit): reasoning from
+        # its own field (DeepSeek's reasoning_content) first, then the
+        # content's reasoning and text in the order they arrived (Mistral's
+        # thinking chunks can come between text chunks), then tool calls.
+        field_reasoning: list[Part] = []
+        content_parts: list[Part] = []
         metadata: dict[str, Any] = {}
         usage: CompletionUsage | None = None
         saw_choice = False
@@ -586,29 +755,32 @@ class OpenAIModel:
             # Reasoning content (DeepSeek R1 / reasoner models).
             if reasoning_text := MessageAdapter(delta).reasoning_content:
                 reasoning_part = Part.from_reasoning(reasoning_text)
-                reasoning_parts.append(reasoning_part)
+                field_reasoning.append(reasoning_part)
                 parts.append(reasoning_part)
 
-            # Text content
-            if delta.content:
-                text_part = MessageConverter.text_part_to_genkit(delta.content)
-                text_parts.append(text_part)
-                parts.append(text_part)
+            # Text content; Mistral's reasoning models stream reasoning in it too.
+            for item in reply_content(delta.content):
+                part = MessageConverter.text_part_to_genkit(item) if isinstance(item, str) else item
+                content_parts.append(part)
+                parts.append(part)
 
             # Tool calls (partial function calls)
             if delta.tool_calls:
                 for tool_call in delta.tool_calls:
                     fragment = (tool_call.function.arguments or '') if tool_call.function else ''
+                    key = _tool_call_key(tool_call, tool_calls)
                     # Accumulate fragmented tool call arguments
-                    if tool_call.index not in tool_calls:
-                        tool_calls[tool_call.index] = tool_call
+                    if key not in tool_calls:
+                        tool_calls[key] = tool_call
                     else:
-                        existing = tool_calls[tool_call.index]
+                        existing = tool_calls[key]
                         if hasattr(existing, 'function') and existing.function and tool_call.function:
                             existing.function.arguments = (existing.function.arguments or '') + fragment
-                    parts.append(
-                        MessageConverter.tool_call_to_genkit(tool_calls[tool_call.index], args_segment=fragment)
-                    )
+                    call = tool_calls[key]
+                    if call.function and call.function.name in wrapped:
+                        # Fragments are pieces of '{"input": ...}'; sent unwrapped once complete.
+                        continue
+                    parts.append(MessageConverter.tool_call_to_genkit(call, args_segment=fragment))
 
             if parts:
                 callback(ModelResponseChunk(role=Role.MODEL, content=parts))
@@ -620,10 +792,27 @@ class OpenAIModel:
                 details={'usage': _usage_from_completion(usage).model_dump(exclude_none=True)},
             )
 
-        accumulated_content: list[Part] = [*reasoning_parts, *text_parts]
+        # A stream consumer joining tool_request.input fragments sees the bare
+        # value, same as response.message, not the '{"input": ...}' wire shape.
+        held = [c for c in tool_calls.values() if c.function and c.function.name in wrapped]
+        if held:
+            callback(
+                ModelResponseChunk(
+                    role=Role.MODEL,
+                    content=[
+                        MessageConverter.tool_call_to_genkit(
+                            c, args_segment=_unwrapped_args_text(c.function.arguments or '')
+                        )
+                        for c in held
+                    ],
+                )
+            )
+
+        accumulated_content: list[Part] = [*field_reasoning, *merge_streamed_reasoning(content_parts)]
         if tool_calls:
-            message = MessageConverter.to_genkit(
-                DictMessageAdapter({'tool_calls': tool_calls.values(), 'role': Role.MODEL})
+            message = _unwrap_tool_inputs(
+                MessageConverter.to_genkit(DictMessageAdapter({'tool_calls': tool_calls.values(), 'role': Role.MODEL})),
+                wrapped,
             )
             accumulated_content.extend(message.content)
 
@@ -674,8 +863,6 @@ class OpenAIModel:
 
         if isinstance(config, dict):
             config_dict = cast(dict[str, Any], config)
-            if config_dict.get('top_k'):
-                del config_dict['top_k']
             return OpenAIConfig(**config_dict)
 
         raise ValueError(f'Expected request.config to be a dict or OpenAIConfig, got {type(config).__name__}.')

@@ -27,6 +27,7 @@ from genkit_google_genai._constants import (
     multi_regional_base_url,
     vertex_api_host,
 )
+from genkit_google_genai._evaluators._evaluation import EvaluatorFactory
 from genkit_google_genai._models import _gemini as gemini_module
 from genkit_google_genai._models._gemini import GeminiConfig, GeminiModel
 from google import genai
@@ -168,8 +169,8 @@ class TestVertexAIPluginProject:
     def test_regional_resolves_project_from_adc(self) -> None:
         """A regional plugin resolves the project via ADC when none is configured.
 
-        The plugin resolves it up front, so the SDK never does the blocking
-        ADC lookup on the event loop.
+        Evaluator registration in init() needs a concrete project, so leaving
+        it unresolved would fail a deployment that relies purely on ADC.
         """
         with patch.dict(os.environ, {}, clear=True):
             with patch('genkit_google_genai._google.genai.client.Client'):
@@ -294,6 +295,27 @@ class TestRealClientHonorsPinnedBaseUrl:
         assert client._api_client._http_options.base_url == US_REP_URL
         assert client._api_client.project == 'p'
         assert client._api_client.location == 'us'
+
+
+class TestEvaluatorApiHost:
+    """Tests for evaluator endpoint host selection."""
+
+    def test_regional_host(self) -> None:
+        """Regional locations use the {location}-aiplatform pattern."""
+        factory = EvaluatorFactory(project='p', location='us-central1')
+        assert factory._api_host() == 'us-central1-aiplatform.googleapis.com'
+
+    def test_global_rejected(self) -> None:
+        """The evaluation service is regional; 'global' is rejected."""
+        factory = EvaluatorFactory(project='p', location='global')
+        with pytest.raises(GenkitError, match='does not support'):
+            factory._api_host()
+
+    def test_multi_region_rejected(self) -> None:
+        """The evaluation service is regional; multi-regions are rejected."""
+        factory = EvaluatorFactory(project='p', location='eu')
+        with pytest.raises(GenkitError, match='does not support'):
+            factory._api_host()
 
 
 class TestGeminiConfigLocation:
@@ -652,7 +674,8 @@ class TestResolveRequestClient:
         assert exc.value.status == 'INVALID_ARGUMENT'
 
     @pytest.mark.asyncio
-    async def test_empty_secrets_is_invalid_argument(self) -> None:
+    async def test_secrets_without_api_key_uses_plugin_client(self) -> None:
+        """App secrets with no api_key fall back to the plugin key, as in genkit-openai."""
         client = MagicMock()
         client.vertexai = False
         model = GeminiModel(
@@ -660,9 +683,13 @@ class TestResolveRequestClient:
             client,
             client_kwargs={'vertexai': False, 'api_key': 'plugin-key'},
         )
-        with pytest.raises(GenkitError, match='context.secrets') as exc:
-            await model._resolve_request_client(_text_request(), context={'secrets': {}})
-        assert exc.value.status == 'INVALID_ARGUMENT'
+        for secrets in ({}, {'db_password': 'hunter2'}):
+            resolved = await model._resolve_request_client(_text_request(), context={'secrets': secrets})
+            assert resolved is client
+        for bad, match in ((None, 'must be a string'), ('', 'blank')):
+            with pytest.raises(GenkitError, match=match) as exc:
+                await model._resolve_request_client(_text_request(), context={'secrets': {'api_key': bad}})
+            assert exc.value.status == 'INVALID_ARGUMENT'
 
     @pytest.mark.asyncio
     async def test_secrets_api_key_surrounding_whitespace_stripped(self) -> None:
@@ -764,7 +791,7 @@ class TestPluginModelWiring:
         assert action is not None
         with patch('genkit_google_genai._google.GeminiModel') as mock_model:
             mock_model.return_value.generate = AsyncMock(return_value=MagicMock())
-            await action._fn(_text_request(), MagicMock())
+            await action._fn(_text_request(), MagicMock(context={}))
         kwargs = mock_model.call_args.kwargs
         assert kwargs['client_kwargs'] is plugin._client_kwargs
         assert kwargs['base_url_pinned'] is plugin._base_url_pinned
@@ -780,7 +807,7 @@ class TestPluginModelWiring:
         assert action is not None
         with patch('genkit_google_genai._google.GeminiModel') as mock_model:
             mock_model.return_value.generate = AsyncMock(return_value=MagicMock())
-            await action._fn(_text_request(), MagicMock())
+            await action._fn(_text_request(), MagicMock(context={}))
         kwargs = mock_model.call_args.kwargs
         assert kwargs['client_kwargs'] is plugin._client_kwargs
 

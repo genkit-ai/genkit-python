@@ -16,6 +16,7 @@
 
 """Tests for Veo video generation model helpers and lifecycle."""
 
+import base64
 from typing import Any, get_args
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -51,10 +52,27 @@ def _sdk_op(
     return op
 
 
+_NON_UTF8_VIDEO = b'\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00\xff\xfe\x80'
+
+
+def _inline_bytes_op() -> genai_types.GenerateVideosOperation:
+    return _sdk_op(
+        name='operations/inline-bytes',
+        done=True,
+        response=genai_types.GenerateVideosResponse(
+            generated_videos=[
+                genai_types.GeneratedVideo(
+                    video=genai_types.Video(video_bytes=_NON_UTF8_VIDEO, mime_type='video/mp4'),
+                ),
+            ],
+        ),
+    )
+
+
 def _media(output: object) -> list:
     assert isinstance(output, ModelResponse)
     assert output.finish_reason == FinishReason.STOP
-    return output.media
+    return output.media_parts
 
 
 def _text_request(*, config: object | None = None) -> ModelRequest:
@@ -219,7 +237,7 @@ class TestFromVeoOperation:
         assert media.content_type == 'video/webm'
 
     def test_finished_operation_attaches_sdk_response_to_raw_field(self) -> None:
-        """The complete SDK response is attached to op.output.raw."""
+        """The SDK response is attached to op.output.raw."""
         sdk_response = genai_types.GenerateVideosResponse(
             generated_videos=[
                 genai_types.GeneratedVideo(video=genai_types.Video(uri='https://example.com/v1.mp4')),
@@ -232,6 +250,19 @@ class TestFromVeoOperation:
         assert isinstance(op.output, ModelResponse)
         assert op.output.raw is not None
         assert 'generatedVideos' in op.output.raw or 'generated_videos' in op.output.raw
+
+    def test_inline_video_bytes_stay_out_of_raw(self) -> None:
+        """Raw keeps the rest of the video but not its inline bytes."""
+        op = _from_veo_operation(api_op=_inline_bytes_op())
+        assert isinstance(op.output, ModelResponse)
+        assert op.output.raw == {'generatedVideos': [{'video': {'mimeType': 'video/mp4'}}]}
+
+    def test_inline_video_bytes_survive_json_round_trip_as_data_url(self) -> None:
+        """The media part still carries the bytes as a data URL after a JSON round trip."""
+        op = _from_veo_operation(api_op=_inline_bytes_op())
+        restored = Operation.model_validate_json(op.model_dump_json())
+        media = _media(ModelResponse.model_validate(restored.output))[0]
+        assert media.url == f'data:video/mp4;base64,{base64.b64encode(_NON_UTF8_VIDEO).decode()}'
 
     def test_empty_video_bytes_surfaces_empty_media_error(self) -> None:
         """An operation completing with empty bytes (b'') and no URI surfaces an explicit error."""
@@ -756,20 +787,27 @@ class TestVeoContextClient:
         assert opts.api_version == 'v1'
 
     @pytest.mark.asyncio
-    async def test_empty_secrets_pocket_is_invalid_argument(self) -> None:
+    async def test_secrets_without_api_key_uses_plugin_client(self) -> None:
+        """App secrets with no api_key fall back to the plugin client."""
+        plugin_client = MagicMock()
+        veo = VeoModel('veo-3.1-generate-001', plugin_client)
+        for pocket in ({}, {'db_password': 'hunter2'}):
+            client = veo._client_for_context(ModelContext(context={'secrets': pocket}))
+            assert client is plugin_client
+
+    @pytest.mark.asyncio
+    async def test_none_or_blank_api_key_is_invalid_argument(self) -> None:
+        """An explicit None or blank tenant key raises instead of falling back to the plugin key."""
         veo = VeoModel('veo-3.1-generate-001', MagicMock())
-        for pocket in ({}, {'api_key': None}, {'api_key': ''}):
+        for bad in (None, '', '   '):
             with pytest.raises(GenkitError) as raised:
-                await veo.start(
-                    _text_request(),
-                    ModelContext(context={'secrets': pocket}),
-                )
+                veo._client_for_context(ModelContext(context={'secrets': {'api_key': bad}}))
             assert raised.value.status == 'INVALID_ARGUMENT'
 
     @pytest.mark.asyncio
     async def test_top_level_api_key_is_invalid_argument(self) -> None:
         veo = VeoModel('veo-3.1-generate-001', MagicMock())
-        for bag in ({'api_key': 'sk-wrong'}, {'apiKey': 'sk-wrong'}):
+        for bag in ({'api_key': 'sk-wrong'}, {'apiKey': 'sk-wrong'}, {'api_key': None}, {'apiKey': None}):
             with pytest.raises(GenkitError) as raised:
                 await veo.start(_text_request(), ModelContext(context=bag))
             assert raised.value.status == 'INVALID_ARGUMENT'

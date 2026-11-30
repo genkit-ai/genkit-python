@@ -217,10 +217,10 @@ jobs:
 
   # Floors in packages/*/pyproject.toml are what users resolve against, but the
   # tests job only runs uv.lock (newest). This job resolves every direct dep at
-  # its declared floor. If it fails, the PR started using a newer API: run
-  # `bin/find_min_dep_version <package> <dep>` and raise the floor in the same PR.
+  # its declared floor so a PR can't silently require an API newer than its
+  # declared '>=' bound.
   tests-minimum-deps:
-    name: Tests (minimum pyproject.toml versions, Python 3.10)
+    name: Tests (oldest supported deps, Python 3.10)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -243,6 +243,7 @@ jobs:
 
       - name: Resolve direct deps at their floors
         run: |
+          cp uv.lock /tmp/uv.lock.before
           uv lock --resolution lowest-direct
           echo "=== Direct deps downgraded from uv.lock -> declared floors ==="
           git diff -U1 uv.lock | grep -E '^[ +-](name|version) = ' || echo 'uv.lock already at floors'
@@ -254,28 +255,112 @@ jobs:
         run: ./bin/generate_schema_typing --ci
 
       - name: Run tests
-        run: uv run --no-sync --python 3.10 pytest
-
-      - name: Print self-triage guide on failure
-        if: failure()
         run: |
-          cat <<'EOF' | tee -a "$GITHUB_STEP_SUMMARY"
-          ### `tests-minimum-deps` failed — how to fix
+          set +e
+          set -o pipefail
+          uv run --no-sync --python 3.10 pytest | tee /tmp/min-deps.log
+          status=$?
+          if [[ "$status" -ne 0 ]]; then
+            python3 - <<'PY'
+          import os, pathlib, re
 
-          This job tests `packages/*/pyproject.toml` at their minimum `>=` versions (`uv lock --resolution lowest-direct`). If regular `tests` passed and this job failed, a package calls an API newer than its declared floor.
+          def parse_lock(path: pathlib.Path) -> dict[str, str]:
+              out: dict[str, str] = {}
+              for m in re.finditer(r'name = "([^"]+)"\nversion = "([^"]+)"', path.read_text()):
+                  out[m.group(1).lower().replace('_', '-')] = m.group(2)
+              return out
 
-          1. **Find the failing package & dep** from the pytest traceback above (e.g. `packages/genkit-openai/tests/...` -> package `genkit-openai`, dep `openai`; check the `Resolve direct deps` step above to see which deps moved down).
-          2. **Auto-bump the exact minimum passing floor and refresh `uv.lock`:**
-             ```bash
-             bin/find_min_dep_version <package> <dep> --apply
-             ```
-             *(Shortcut if `find_min_dep_version` has too many releases to search: set the floor in `packages/<package>/pyproject.toml` straight to the version in `uv.lock`, then run `uv lock`.)*
-          3. **Verify policy & commit** `packages/<package>/pyproject.toml` + `uv.lock` (keep existing `<N` caps intact; see `docs/dependencies.md`):
-             ```bash
-             python3 scripts/check_consistency.py
-             ```
-          EOF
-          echo "::error title=tests-minimum-deps failed::A declared '>=' floor in packages/*/pyproject.toml is too old. Run 'bin/find_min_dep_version <package> <dep> --apply' locally (see step log / summary for full steps and docs/dependencies.md)."
+          before = parse_lock(pathlib.Path('/tmp/uv.lock.before'))
+          after = parse_lock(pathlib.Path('uv.lock'))
+          downgraded = {k: (after[k], before[k]) for k in after if k in before and after[k] != before[k]}
+
+          log_lines = pathlib.Path('/tmp/min-deps.log').read_text(errors='replace').splitlines()
+          failures = [ln.strip() for ln in log_lines if re.match(r'^(FAILED|ERROR)\s+\S+', ln.strip())]
+          failed_pkgs = sorted({m.group(1) for ln in failures if (m := re.search(r'packages/([^/]+)/', ln))})
+
+          def declared_deps(pkg: str) -> list[str]:
+              text = (pathlib.Path('packages') / pkg / 'pyproject.toml').read_text()
+              deps: list[str] = []
+              for m in re.finditer(r'"([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?\s*(?:>=|==|~=)', text):
+                  name = m.group(1).lower().replace('_', '-')
+                  if not name.startswith('genkit') and name not in deps:
+                      deps.append(name)
+              return deps
+
+          dep_lines: list[str] = []
+          target_pkgs = list(failed_pkgs)
+          if target_pkgs and 'genkit' not in target_pkgs:
+              target_pkgs.append('genkit')
+          for pkg in target_pkgs:
+              for dep in declared_deps(pkg):
+                  if dep in downgraded:
+                      lo, hi = downgraded[dep]
+                      dep_lines.append(f'- packages/{pkg}/pyproject.toml: {dep} {lo} (tested) vs {hi} (uv.lock)')
+          if not dep_lines:
+              for pkg_toml in sorted(pathlib.Path('packages').glob('*/pyproject.toml')):
+                  pkg = pkg_toml.parent.name
+                  for dep in declared_deps(pkg):
+                      if dep in downgraded:
+                          lo, hi = downgraded[dep]
+                          dep_lines.append(f'- packages/{pkg}/pyproject.toml: {dep} {lo} (tested) vs {hi} (uv.lock)')
+
+          verify_targets = ' '.join(f'packages/{p}/tests' for p in failed_pkgs) or 'packages/'
+          shown_failures = [f'- {ln}' for ln in failures[:10]]
+          if len(failures) > 10:
+              shown_failures.append(f'- ... and {len(failures) - 10} more')
+          if not shown_failures:
+              shown_failures = ['- (see pytest output above)']
+
+          prompt = '\n'.join([
+              'Fix the `tests-minimum-deps` CI failure on this branch.',
+              '',
+              'Regular tests pass on uv.lock, but tests failed when direct dependencies',
+              'were resolved to their oldest declared `>=` versions in pyproject.toml.',
+              '',
+              'Failing tests:',
+              *shown_failures,
+              '',
+              'Downgraded dependencies in the failing package(s):',
+              *(dep_lines or ['- (no direct package deps changed; see uv.lock diff in the Resolve step)']),
+              '',
+              'What to do:',
+              '1. Inspect the failing test(s) and traceback. First check whether a small',
+              '   backwards-compatible code change can keep the current minimum version',
+              '   working; prefer that over raising the minimum when it is clean.',
+              '2. If the newer API/behavior is genuinely required, find the lowest',
+              '   release that supports it:',
+              '   - Check the dependency\'s release notes/changelog for the missing API',
+              '     or fix (and probe candidate versions if the cutoff isn\'t clear).',
+              '   - Do NOT blindly jump to the uv.lock version for shared deps',
+              '     (pydantic, anyio, httpx, fastapi, opentelemetry-*). For leaf',
+              '     provider SDKs (openai, anthropic, google-genai, ollama), finding the',
+              '     exact cutoff is preferred, or bumping to uv.lock if unclear.',
+              '3. Update the `>=` minimum in the pyproject.toml above (keep any `<`',
+              '   upper bound intact; see docs/dependencies.md for bounds policy).',
+              '4. Verify locally and refresh the lockfile:',
+              f'     just test-min-deps {verify_targets}',
+              '     uv lock && just check',
+              '5. Confirm uv.lock is not downgraded, then summarize what changed and why.',
+          ])
+
+          print('\n' + '=' * 72)
+          print('TESTS FAILED ON OLDEST SUPPORTED DEPENDENCIES')
+          print('Copy-paste everything between the lines below into your coding agent:')
+          print('-' * 72)
+          print(prompt)
+          print('-' * 72)
+          print('=' * 72)
+
+          summary_path = os.environ.get('GITHUB_STEP_SUMMARY')
+          if summary_path:
+              with open(summary_path, 'a', encoding='utf-8') as f:
+                  f.write('### `tests-minimum-deps` failed\n\nCopy-paste into your coding agent:\n\n```text\n')
+                  f.write(prompt)
+                  f.write('\n```\n')
+          PY
+            echo "::error title=tests-minimum-deps failed::Tests failed on oldest declared '>=' dependency versions. Copy-paste the prompt at the bottom of the Run tests log into your coding agent."
+          fi
+          exit "$status"
 
   build:
     name: Build Distributions

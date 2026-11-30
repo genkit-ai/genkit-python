@@ -24,6 +24,7 @@ import signal
 import socket
 import sys
 import threading
+import uuid
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn, TypeVar, cast, overload
@@ -43,7 +44,26 @@ from genkit._ai._background_model import (
     check_operation,
     define_background_model,
 )
-from genkit._ai._embedding import Embedder, EmbedderFn, EmbedderInfo, EmbedderRef, EmbedderRefConfigT, define_embedder
+from genkit._ai._embedding import (
+    CtxFirstEmbedderFn,
+    Embedder,
+    EmbedderFn,
+    EmbedderInfo,
+    EmbedderRef,
+    EmbedderRefConfigT,
+    define_embedder,
+)
+from genkit._ai._evaluator import (
+    BatchEvaluator,
+    BatchEvaluatorFn,
+    Evaluator,
+    EvaluatorFn,
+    EvaluatorRef,
+    define_batch_evaluator,
+    define_evaluator,
+    suppress_evaluator_warning,
+    warn_evaluators_deprecated,
+)
 from genkit._ai._formats._builtin import built_in_formats
 from genkit._ai._formats._types import Formatter
 from genkit._ai._generate import (
@@ -57,6 +77,7 @@ from genkit._ai._generate import (
     start_generate_stream,
 )
 from genkit._ai._model import (
+    CtxFirstModelFn,
     Message,
     Model,
     ModelArg,
@@ -83,14 +104,22 @@ from genkit._ai._prompt import (
     to_generate_options,
 )
 from genkit._ai._tools import define_interrupt
-from genkit._core._action import Action, ActionKind, FlowContext, get_current_context
+from genkit._core._action import (
+    Action,
+    ActionKind,
+    CtxDefaultInputFn,
+    DefaultInputCtxFn,
+    DefaultInputFn,
+    FlowContext,
+    get_current_context,
+)
 from genkit._core._background import missing_operation_error
 from genkit._core._channel import run_loop
 from genkit._core._config_check import layer_call_config
 from genkit._core._dap import DapFn, DynamicActionProvider
 from genkit._core._environment import is_dev_environment
 from genkit._core._error import ErrorReason, GenkitError, PublicError
-from genkit._core._flow import Flow
+from genkit._core._flow import DefaultedFlow, Flow
 from genkit._core._logger import (
     REFLECTION_THREAD_NAME,
     configure_logging,
@@ -105,7 +134,6 @@ from genkit._core._model import (
     EmbedRequest,
     ModelConfigDict,
     ModelRef,
-    ModelRefConfigT,
     ModelRequest,
     Part,
     ToolChoice,
@@ -124,10 +152,13 @@ from genkit._core._registry import Registry, define_dynamic_action_provider as d
 from genkit._core._telemetry._attrs import metadata_key
 from genkit._core._telemetry._http import mark_already_sourced, maybe_inject_dev_instrumentation
 from genkit._core._telemetry._instrumentation import run_in_new_span
-from genkit._core._tool import Tool, ToolContext
+from genkit._core._tool import DefaultedTool, Tool, ToolContext
 from genkit._core._typing import (
+    BaseDataPoint,
     Embedding,
     EmbedResponse,
+    EvaluatorRequest,
+    EvaluatorResponse,
     ModelInfo,
     Role,
 )
@@ -141,6 +172,7 @@ logger = get_logger(__name__)
 InputT = TypeVar('InputT')
 OutputT = TypeVar('OutputT')
 ChunkT = TypeVar('ChunkT')
+ModelRefConfigT = TypeVar('ModelRefConfigT', bound=BaseModel)
 
 R = TypeVar('R')
 T = TypeVar('T')
@@ -321,9 +353,23 @@ class Genkit:
     @overload
     def flow(
         self,
+        func: DefaultInputCtxFn[FlowContext[ChunkT], InputT, OutputT],
+        /,
+    ) -> DefaultedFlow[InputT, OutputT, ChunkT]: ...
+
+    @overload
+    def flow(
+        self,
         func: Callable[[InputT, FlowContext[ChunkT]], Awaitable[OutputT]],
         /,
     ) -> Flow[InputT, OutputT, ChunkT]: ...
+
+    @overload
+    def flow(
+        self,
+        func: CtxDefaultInputFn[FlowContext[ChunkT], InputT, OutputT],
+        /,
+    ) -> DefaultedFlow[InputT, OutputT, ChunkT]: ...
 
     @overload
     def flow(
@@ -349,6 +395,13 @@ class Genkit:
     @overload
     def flow(
         self,
+        func: DefaultInputFn[InputT, OutputT],
+        /,
+    ) -> DefaultedFlow[InputT, OutputT]: ...
+
+    @overload
+    def flow(
+        self,
         func: Callable[[InputT], Awaitable[OutputT]],
         /,
     ) -> Flow[InputT, OutputT]: ...
@@ -359,13 +412,6 @@ class Genkit:
         func: Callable[[], Awaitable[OutputT]],
         /,
     ) -> Flow[None, OutputT]: ...
-
-    @overload
-    def flow(
-        self,
-        func: Callable[..., Awaitable[OutputT]],
-        /,
-    ) -> Flow[Any, OutputT, Any]: ...
 
     def flow(
         self,
@@ -495,9 +541,23 @@ class Genkit:
     @overload
     def tool(
         self,
+        func: DefaultInputCtxFn[ToolContext[ChunkT], InputT, OutputT],
+        /,
+    ) -> DefaultedTool[InputT, OutputT, ChunkT]: ...
+
+    @overload
+    def tool(
+        self,
         func: Callable[[InputT, ToolContext[ChunkT]], Awaitable[OutputT]],
         /,
     ) -> Tool[InputT, OutputT, ChunkT]: ...
+
+    @overload
+    def tool(
+        self,
+        func: CtxDefaultInputFn[ToolContext[ChunkT], InputT, OutputT],
+        /,
+    ) -> DefaultedTool[InputT, OutputT, ChunkT]: ...
 
     @overload
     def tool(
@@ -518,7 +578,14 @@ class Genkit:
         self,
         func: Callable[[ToolContext[ChunkT]], Awaitable[OutputT]],
         /,
-    ) -> Tool[Any, OutputT, ChunkT]: ...
+    ) -> Tool[None, OutputT, ChunkT]: ...
+
+    @overload
+    def tool(
+        self,
+        func: DefaultInputFn[InputT, OutputT],
+        /,
+    ) -> DefaultedTool[InputT, OutputT]: ...
 
     @overload
     def tool(
@@ -648,10 +715,113 @@ class Genkit:
             input_schema=input_schema,
         )
 
+    def define_evaluator(
+        self,
+        name: str,
+        fn: EvaluatorFn[Any],
+        *,
+        display_name: str,
+        definition: str,
+        is_billed: bool = False,
+        config_schema: type[BaseModel] | dict[str, object] | None = None,
+        metadata: dict[str, object] | None = None,
+        description: str | None = None,
+    ) -> Evaluator:
+        """Register an evaluator that scores one dataset row at a time.
+
+        Example:
+            ```python
+            # 1. Score whether the answer mentions the expected dish
+            async def mentions_dish(row: BaseDataPoint, options: object | None) -> EvaluatorResponse:
+                hit = row.reference.lower() in str(row.output).lower()
+                return EvaluatorResponse(test_case_id=row.test_case_id or '', evaluation=[Score(score=hit)])
+
+
+            # 2. Register it under a name
+            ai.define_evaluator(
+                'mentions_dish',
+                mentions_dish,
+                display_name='Mentions dish',
+                definition='Whether the answer names the expected dish.',
+            )
+
+            # 3. Run it over a dataset
+            rows = await ai.evaluate(evaluator='mentions_dish', dataset=dataset)
+            # => [EvaluatorResponse(test_case_id='...', evaluation=[Score(score=True)]), ...]
+            ```
+        """
+        return define_evaluator(
+            self._registry,
+            name=name,
+            display_name=display_name,
+            definition=definition,
+            fn=fn,
+            is_billed=is_billed,
+            config_schema=config_schema,
+            metadata=metadata,
+            description=description,
+        )
+
+    def define_batch_evaluator(
+        self,
+        name: str,
+        fn: BatchEvaluatorFn,
+        *,
+        display_name: str,
+        definition: str,
+        is_billed: bool = False,
+        config_schema: type[BaseModel] | dict[str, object] | None = None,
+        metadata: dict[str, object] | None = None,
+        description: str | None = None,
+    ) -> BatchEvaluator:
+        """Register a batch evaluator.
+
+        The function takes one ``EvaluatorRequest`` and returns ``list[EvaluatorResponse]``.
+        Read options from ``req.options``. A second parameter raises ``TypeError`` when defined.
+        """
+        return define_batch_evaluator(
+            self._registry,
+            name=name,
+            display_name=display_name,
+            definition=definition,
+            fn=fn,
+            is_billed=is_billed,
+            config_schema=config_schema,
+            metadata=metadata,
+            description=description,
+        )
+
+    # define_model and define_embedder: the first overload takes the request
+    # and an optional context after it, so `lambda req: ...` infers req as the
+    # request. The second takes the context first. See CtxFirstModelFn.
+    @overload
     def define_model(
         self,
         name: str,
         fn: ModelFn,
+        *,
+        config_schema: type[BaseModel] | dict[str, object] | None = None,
+        metadata: dict[str, object] | None = None,
+        info: ModelInfo | None = None,
+        description: str | None = None,
+    ) -> Model: ...
+
+    @overload
+    def define_model(
+        self,
+        name: str,
+        fn: CtxFirstModelFn,
+        *,
+        config_schema: type[BaseModel] | dict[str, object] | None = None,
+        metadata: dict[str, object] | None = None,
+        info: ModelInfo | None = None,
+        description: str | None = None,
+    ) -> Model: ...
+
+    def define_model(
+        self,
+        name: str,
+        fn: ModelFn | CtxFirstModelFn,
         *,
         config_schema: type[BaseModel] | dict[str, object] | None = None,
         metadata: dict[str, object] | None = None,
@@ -686,10 +856,34 @@ class Genkit:
             description=description,
         )
 
+    @overload
     def define_embedder(
         self,
         name: str,
         fn: EmbedderFn,
+        *,
+        info: EmbedderInfo | None = None,
+        metadata: dict[str, object] | None = None,
+        description: str | None = None,
+        config_schema: type[BaseModel] | dict[str, object] | None = None,
+    ) -> Embedder: ...
+
+    @overload
+    def define_embedder(
+        self,
+        name: str,
+        fn: CtxFirstEmbedderFn,
+        *,
+        info: EmbedderInfo | None = None,
+        metadata: dict[str, object] | None = None,
+        description: str | None = None,
+        config_schema: type[BaseModel] | dict[str, object] | None = None,
+    ) -> Embedder: ...
+
+    def define_embedder(
+        self,
+        name: str,
+        fn: EmbedderFn | CtxFirstEmbedderFn,
         *,
         info: EmbedderInfo | None = None,
         metadata: dict[str, object] | None = None,
@@ -766,6 +960,34 @@ class Genkit:
         self._registry.register_value(kind, name, value, allow_overwrite=True)
 
     # Overload 1: Both input_schema and output_schema typed -> Prompt[InputT, OutputT]
+    # No config: any ref, including one picked between providers.
+    @overload
+    def define_prompt(
+        self,
+        name: str | None = None,
+        *,
+        variant: str | None = None,
+        model: ModelRef[Any] | Action | str | None = None,
+        config: None = None,
+        description: str | None = None,
+        system: str | list[Part] | None = None,
+        prompt: str | list[Part] | None = None,
+        messages: str | list[Message] | None = None,
+        output_format: str | None = None,
+        output_content_type: str | None = None,
+        output_instructions: bool | str | None = None,
+        output_constrained: bool | None = None,
+        max_turns: int | None = None,
+        return_tool_requests: bool | None = None,
+        metadata: dict[str, object] | None = None,
+        tools: Sequence[str | Tool] | None = None,
+        tool_choice: ToolChoice | None = None,
+        use: Sequence[Middleware] | None = None,
+        docs: list[Document] | None = None,
+        input_schema: type[InputT],
+        output_schema: type[OutputT],
+    ) -> Prompt[InputT, OutputT]: ...
+
     @overload
     def define_prompt(
         self,
@@ -800,7 +1022,7 @@ class Genkit:
         *,
         variant: str | None = None,
         model: ModelRef[ModelRefConfigT] | Action | str | None = None,
-        config: ModelRefConfigT | Mapping[str, Any] | None = None,
+        config: ModelRefConfigT | Mapping[str, Any] | None,
         description: str | None = None,
         system: str | list[Part] | None = None,
         prompt: str | list[Part] | None = None,
@@ -821,6 +1043,34 @@ class Genkit:
     ) -> Prompt[InputT, OutputT]: ...
 
     # Overload 2: Only input_schema typed -> Prompt[InputT, Any]
+    # No config: any ref, including one picked between providers.
+    @overload
+    def define_prompt(
+        self,
+        name: str | None = None,
+        *,
+        variant: str | None = None,
+        model: ModelRef[Any] | Action | str | None = None,
+        config: None = None,
+        description: str | None = None,
+        system: str | list[Part] | None = None,
+        prompt: str | list[Part] | None = None,
+        messages: str | list[Message] | None = None,
+        output_format: str | None = None,
+        output_content_type: str | None = None,
+        output_instructions: bool | str | None = None,
+        output_constrained: bool | None = None,
+        max_turns: int | None = None,
+        return_tool_requests: bool | None = None,
+        metadata: dict[str, object] | None = None,
+        tools: Sequence[str | Tool] | None = None,
+        tool_choice: ToolChoice | None = None,
+        use: Sequence[Middleware] | None = None,
+        docs: list[Document] | None = None,
+        input_schema: type[InputT],
+        output_schema: dict[str, object] | str | None = None,
+    ) -> Prompt[InputT, Any]: ...
+
     @overload
     def define_prompt(
         self,
@@ -855,7 +1105,7 @@ class Genkit:
         *,
         variant: str | None = None,
         model: ModelRef[ModelRefConfigT] | Action | str | None = None,
-        config: ModelRefConfigT | Mapping[str, Any] | None = None,
+        config: ModelRefConfigT | Mapping[str, Any] | None,
         description: str | None = None,
         system: str | list[Part] | None = None,
         prompt: str | list[Part] | None = None,
@@ -876,6 +1126,34 @@ class Genkit:
     ) -> Prompt[InputT, Any]: ...
 
     # Overload 3: Only output_schema typed -> Prompt[Any, OutputT]
+    # No config: any ref, including one picked between providers.
+    @overload
+    def define_prompt(
+        self,
+        name: str | None = None,
+        *,
+        variant: str | None = None,
+        model: ModelRef[Any] | Action | str | None = None,
+        config: None = None,
+        description: str | None = None,
+        system: str | list[Part] | None = None,
+        prompt: str | list[Part] | None = None,
+        messages: str | list[Message] | None = None,
+        output_format: str | None = None,
+        output_content_type: str | None = None,
+        output_instructions: bool | str | None = None,
+        output_constrained: bool | None = None,
+        max_turns: int | None = None,
+        return_tool_requests: bool | None = None,
+        metadata: dict[str, object] | None = None,
+        tools: Sequence[str | Tool] | None = None,
+        tool_choice: ToolChoice | None = None,
+        use: Sequence[Middleware] | None = None,
+        docs: list[Document] | None = None,
+        input_schema: dict[str, object] | str | None = None,
+        output_schema: type[OutputT],
+    ) -> Prompt[Any, OutputT]: ...
+
     @overload
     def define_prompt(
         self,
@@ -910,7 +1188,7 @@ class Genkit:
         *,
         variant: str | None = None,
         model: ModelRef[ModelRefConfigT] | Action | str | None = None,
-        config: ModelRefConfigT | Mapping[str, Any] | None = None,
+        config: ModelRefConfigT | Mapping[str, Any] | None,
         description: str | None = None,
         system: str | list[Part] | None = None,
         prompt: str | list[Part] | None = None,
@@ -931,6 +1209,34 @@ class Genkit:
     ) -> Prompt[Any, OutputT]: ...
 
     # Overload 4: Neither typed -> Prompt[Any, Any]
+    # No config: any ref, including one picked between providers.
+    @overload
+    def define_prompt(
+        self,
+        name: str | None = None,
+        *,
+        variant: str | None = None,
+        model: ModelRef[Any] | Action | str | None = None,
+        config: None = None,
+        description: str | None = None,
+        system: str | list[Part] | None = None,
+        prompt: str | list[Part] | None = None,
+        messages: str | list[Message] | None = None,
+        output_format: str | None = None,
+        output_content_type: str | None = None,
+        output_instructions: bool | str | None = None,
+        output_constrained: bool | None = None,
+        max_turns: int | None = None,
+        return_tool_requests: bool | None = None,
+        metadata: dict[str, object] | None = None,
+        tools: Sequence[str | Tool] | None = None,
+        tool_choice: ToolChoice | None = None,
+        use: Sequence[Middleware] | None = None,
+        docs: list[Document] | None = None,
+        input_schema: type | dict[str, object] | str | None = None,
+        output_schema: type | dict[str, object] | str | None = None,
+    ) -> Prompt[Any, Any]: ...
+
     @overload
     def define_prompt(
         self,
@@ -965,7 +1271,7 @@ class Genkit:
         *,
         variant: str | None = None,
         model: ModelRef[ModelRefConfigT] | Action | str | None = None,
-        config: ModelRefConfigT | Mapping[str, Any] | None = None,
+        config: ModelRefConfigT | Mapping[str, Any] | None,
         description: str | None = None,
         system: str | list[Part] | None = None,
         prompt: str | list[Part] | None = None,
@@ -990,7 +1296,7 @@ class Genkit:
         name: str | None = None,
         *,
         variant: str | None = None,
-        model: str | ModelRef[BaseModel] | Action | None = None,
+        model: str | ModelRef[Any] | Action | None = None,
         config: Mapping[str, Any] | BaseModel | ModelConfigDict | None = None,
         description: str | None = None,
         system: str | list[Part] | None = None,
@@ -1446,7 +1752,7 @@ class Genkit:
     async def _embedder_and_options(
         self,
         *,
-        embedder: str | EmbedderRef[BaseModel] | None,
+        embedder: str | EmbedderRef[Any] | None,
         config: object,
     ) -> tuple[Action[EmbedRequest, EmbedResponse, Never], dict[str, Any]]:
         """Resolve the embedder, check the call config, and layer the options.
@@ -1465,10 +1771,11 @@ class Genkit:
                 reason=ErrorReason.ACTION_NOT_FOUND,
             )
         ref = embedder if isinstance(embedder, EmbedderRef) else None
+        ref_schema = cast('type[BaseModel] | None', ref.config_schema) if ref else None
         schema = call_config_class(
             name=name,
             kind='embedder',
-            ref_schema=ref.config_schema if ref else None,
+            ref_schema=ref_schema,
             action_schema=python_config_schema(action.config_schema),
         )
         check_call_config(config=config, schema=schema, model=name)
@@ -1481,6 +1788,33 @@ class Genkit:
         return action, options
 
     # Overload: config=ModelConfigDict, output_schema=type[T] -> ModelResponse[T]
+    # No config: any ref, including one picked between providers.
+    @overload
+    async def generate(
+        self,
+        *,
+        model: ModelRef[Any] | Action | str | None = None,
+        prompt: str | list[Part] | None = None,
+        system: str | list[Part] | None = None,
+        messages: list[Message] | None = None,
+        tools: Sequence[str | Tool] | None = None,
+        return_tool_requests: bool | None = None,
+        tool_choice: ToolChoice | None = None,
+        resume_respond: Part | list[Part] | None = None,
+        resume_restart: Part | list[Part] | None = None,
+        resume_metadata: dict[str, Any] | None = None,
+        config: None = None,
+        max_turns: int | None = None,
+        context: dict[str, object] | None = None,
+        output_schema: type[OutputT],
+        output_format: str | None = None,
+        output_content_type: str | None = None,
+        output_instructions: bool | str | None = None,
+        output_constrained: bool | None = None,
+        use: Sequence[Middleware] | None = None,
+        docs: list[Document] | None = None,
+    ) -> ModelResponse[OutputT]: ...
+
     @overload
     async def generate(
         self,
@@ -1522,7 +1856,7 @@ class Genkit:
         resume_respond: Part | list[Part] | None = None,
         resume_restart: Part | list[Part] | None = None,
         resume_metadata: dict[str, Any] | None = None,
-        config: ModelRefConfigT | Mapping[str, Any] | None = None,
+        config: ModelRefConfigT | Mapping[str, Any] | None,
         max_turns: int | None = None,
         context: dict[str, object] | None = None,
         output_schema: type[OutputT],
@@ -1535,6 +1869,33 @@ class Genkit:
     ) -> ModelResponse[OutputT]: ...
 
     # Overload: config=ModelConfigDict, no output_schema -> ModelResponse[Any]
+    # No config: any ref, including one picked between providers.
+    @overload
+    async def generate(
+        self,
+        *,
+        model: ModelRef[Any] | Action | str | None = None,
+        prompt: str | list[Part] | None = None,
+        system: str | list[Part] | None = None,
+        messages: list[Message] | None = None,
+        tools: Sequence[str | Tool] | None = None,
+        return_tool_requests: bool | None = None,
+        tool_choice: ToolChoice | None = None,
+        resume_respond: Part | list[Part] | None = None,
+        resume_restart: Part | list[Part] | None = None,
+        resume_metadata: dict[str, Any] | None = None,
+        config: None = None,
+        max_turns: int | None = None,
+        context: dict[str, object] | None = None,
+        output_schema: type[Any] | dict[str, Any] | str | None = None,
+        output_format: str | None = None,
+        output_content_type: str | None = None,
+        output_instructions: bool | str | None = None,
+        output_constrained: bool | None = None,
+        use: Sequence[Middleware] | None = None,
+        docs: list[Document] | None = None,
+    ) -> ModelResponse[Any]: ...
+
     @overload
     async def generate(
         self,
@@ -1552,7 +1913,7 @@ class Genkit:
         config: ModelConfigDict,
         max_turns: int | None = None,
         context: dict[str, object] | None = None,
-        output_schema: type | dict | None = None,
+        output_schema: type[Any] | dict[str, Any] | str | None = None,
         output_format: str | None = None,
         output_content_type: str | None = None,
         output_instructions: bool | str | None = None,
@@ -1576,10 +1937,10 @@ class Genkit:
         resume_respond: Part | list[Part] | None = None,
         resume_restart: Part | list[Part] | None = None,
         resume_metadata: dict[str, Any] | None = None,
-        config: ModelRefConfigT | Mapping[str, Any] | None = None,
+        config: ModelRefConfigT | Mapping[str, Any] | None,
         max_turns: int | None = None,
         context: dict[str, object] | None = None,
-        output_schema: type | dict | None = None,
+        output_schema: type[Any] | dict[str, Any] | str | None = None,
         output_format: str | None = None,
         output_content_type: str | None = None,
         output_instructions: bool | str | None = None,
@@ -1591,7 +1952,7 @@ class Genkit:
     async def generate(
         self,
         *,
-        model: str | ModelRef[BaseModel] | Action | None = None,
+        model: str | ModelRef[Any] | Action | None = None,
         prompt: str | list[Part] | None = None,
         system: str | list[Part] | None = None,
         messages: list[Message] | None = None,
@@ -1604,7 +1965,7 @@ class Genkit:
         config: BaseModel | ModelConfigDict | Mapping[str, Any] | None = None,
         max_turns: int | None = None,
         context: dict[str, object] | None = None,
-        output_schema: type | dict | None = None,
+        output_schema: type[Any] | dict[str, Any] | str | None = None,
         output_format: str | None = None,
         output_content_type: str | None = None,
         output_instructions: bool | str | None = None,
@@ -1682,6 +2043,33 @@ class Genkit:
         )
 
     # Overload: config=ModelConfigDict, output_schema=type[T] -> ModelStreamResponse[T]
+    # No config: any ref, including one picked between providers.
+    @overload
+    def generate_stream(
+        self,
+        *,
+        model: ModelRef[Any] | Action | str | None = None,
+        prompt: str | list[Part] | None = None,
+        system: str | list[Part] | None = None,
+        messages: list[Message] | None = None,
+        tools: Sequence[str | Tool] | None = None,
+        return_tool_requests: bool | None = None,
+        tool_choice: ToolChoice | None = None,
+        resume_respond: Part | list[Part] | None = None,
+        resume_restart: Part | list[Part] | None = None,
+        resume_metadata: dict[str, Any] | None = None,
+        config: None = None,
+        max_turns: int | None = None,
+        context: dict[str, object] | None = None,
+        output_schema: type[OutputT],
+        output_format: str | None = None,
+        output_content_type: str | None = None,
+        output_instructions: bool | str | None = None,
+        output_constrained: bool | None = None,
+        use: Sequence[Middleware] | None = None,
+        docs: list[Document] | None = None,
+    ) -> ModelStreamResponse[OutputT]: ...
+
     @overload
     def generate_stream(
         self,
@@ -1723,7 +2111,7 @@ class Genkit:
         resume_respond: Part | list[Part] | None = None,
         resume_restart: Part | list[Part] | None = None,
         resume_metadata: dict[str, Any] | None = None,
-        config: ModelRefConfigT | Mapping[str, Any] | None = None,
+        config: ModelRefConfigT | Mapping[str, Any] | None,
         max_turns: int | None = None,
         context: dict[str, object] | None = None,
         output_schema: type[OutputT],
@@ -1736,6 +2124,33 @@ class Genkit:
     ) -> ModelStreamResponse[OutputT]: ...
 
     # Overload: config=ModelConfigDict, no output_schema -> ModelStreamResponse[Any]
+    # No config: any ref, including one picked between providers.
+    @overload
+    def generate_stream(
+        self,
+        *,
+        model: ModelRef[Any] | Action | str | None = None,
+        prompt: str | list[Part] | None = None,
+        system: str | list[Part] | None = None,
+        messages: list[Message] | None = None,
+        tools: Sequence[str | Tool] | None = None,
+        return_tool_requests: bool | None = None,
+        tool_choice: ToolChoice | None = None,
+        resume_respond: Part | list[Part] | None = None,
+        resume_restart: Part | list[Part] | None = None,
+        resume_metadata: dict[str, Any] | None = None,
+        config: None = None,
+        max_turns: int | None = None,
+        context: dict[str, object] | None = None,
+        output_schema: type[Any] | dict[str, Any] | str | None = None,
+        output_format: str | None = None,
+        output_content_type: str | None = None,
+        output_instructions: bool | str | None = None,
+        output_constrained: bool | None = None,
+        use: Sequence[Middleware] | None = None,
+        docs: list[Document] | None = None,
+    ) -> ModelStreamResponse[Any]: ...
+
     @overload
     def generate_stream(
         self,
@@ -1753,7 +2168,7 @@ class Genkit:
         config: ModelConfigDict,
         max_turns: int | None = None,
         context: dict[str, object] | None = None,
-        output_schema: type | dict | None = None,
+        output_schema: type[Any] | dict[str, Any] | str | None = None,
         output_format: str | None = None,
         output_content_type: str | None = None,
         output_instructions: bool | str | None = None,
@@ -1777,10 +2192,10 @@ class Genkit:
         resume_respond: Part | list[Part] | None = None,
         resume_restart: Part | list[Part] | None = None,
         resume_metadata: dict[str, Any] | None = None,
-        config: ModelRefConfigT | Mapping[str, Any] | None = None,
+        config: ModelRefConfigT | Mapping[str, Any] | None,
         max_turns: int | None = None,
         context: dict[str, object] | None = None,
-        output_schema: type | dict | None = None,
+        output_schema: type[Any] | dict[str, Any] | str | None = None,
         output_format: str | None = None,
         output_content_type: str | None = None,
         output_instructions: bool | str | None = None,
@@ -1792,7 +2207,7 @@ class Genkit:
     def generate_stream(
         self,
         *,
-        model: str | ModelRef[BaseModel] | Action | None = None,
+        model: str | ModelRef[Any] | Action | None = None,
         prompt: str | list[Part] | None = None,
         system: str | list[Part] | None = None,
         messages: list[Message] | None = None,
@@ -1805,7 +2220,7 @@ class Genkit:
         config: BaseModel | ModelConfigDict | Mapping[str, Any] | None = None,
         max_turns: int | None = None,
         context: dict[str, object] | None = None,
-        output_schema: type | dict | None = None,
+        output_schema: type[Any] | dict[str, Any] | str | None = None,
         output_format: str | None = None,
         output_content_type: str | None = None,
         output_instructions: bool | str | None = None,
@@ -1889,7 +2304,7 @@ class Genkit:
     async def _generate(
         self,
         *,
-        model: str | ModelRef[BaseModel] | Action | None = None,
+        model: str | ModelRef[Any] | Action | None = None,
         prompt: str | list[Part] | None = None,
         system: str | list[Part] | None = None,
         messages: list[Message] | None = None,
@@ -1902,7 +2317,7 @@ class Genkit:
         config: BaseModel | ModelConfigDict | Mapping[str, Any] | None = None,
         max_turns: int | None = None,
         context: dict[str, object] | None = None,
-        output_schema: type | dict | None = None,
+        output_schema: type[Any] | dict[str, Any] | str | None = None,
         output_format: str | None = None,
         output_content_type: str | None = None,
         output_instructions: bool | str | None = None,
@@ -1977,13 +2392,37 @@ class Genkit:
             caller_stopped=caller_stopped,
         )
 
+    # No config: any ref, including one picked between providers.
+    @overload
+    async def embed(
+        self,
+        *,
+        embedder: str | EmbedderRef[Any],
+        content: str | Document,
+        metadata: dict[str, object] | None = None,
+        config: None = None,
+        context: dict[str, Any] | None = None,
+    ) -> list[Embedding]: ...
+
+    # A config is pinned to the ref's config class.
+    @overload
     async def embed(
         self,
         *,
         embedder: str | EmbedderRef[EmbedderRefConfigT],
         content: str | Document,
         metadata: dict[str, object] | None = None,
-        config: EmbedderRefConfigT | Mapping[str, Any] | None = None,
+        config: EmbedderRefConfigT | Mapping[str, Any] | None,
+        context: dict[str, Any] | None = None,
+    ) -> list[Embedding]: ...
+
+    async def embed(
+        self,
+        *,
+        embedder: str | EmbedderRef[Any],
+        content: str | Document,
+        metadata: dict[str, object] | None = None,
+        config: BaseModel | Mapping[str, Any] | None = None,
         context: dict[str, Any] | None = None,
     ) -> list[Embedding]:
         """Generate vector embeddings for a single document or string.
@@ -2031,19 +2470,48 @@ class Genkit:
         ).response
         return response.embeddings
 
+    # No config: any ref, including one picked between providers.
+    @overload
+    async def embed_many(
+        self,
+        *,
+        embedder: str | EmbedderRef[Any],
+        content: Sequence[str | Document],
+        metadata: dict[str, object] | None = None,
+        config: None = None,
+        context: dict[str, Any] | None = None,
+    ) -> list[Embedding]: ...
+
+    # A config is pinned to the ref's config class.
+    @overload
     async def embed_many(
         self,
         *,
         embedder: str | EmbedderRef[EmbedderRefConfigT],
-        content: list[str] | list[Document],
+        content: Sequence[str | Document],
         metadata: dict[str, object] | None = None,
-        config: EmbedderRefConfigT | Mapping[str, Any] | None = None,
+        config: EmbedderRefConfigT | Mapping[str, Any] | None,
+        context: dict[str, Any] | None = None,
+    ) -> list[Embedding]: ...
+
+    async def embed_many(
+        self,
+        *,
+        embedder: str | EmbedderRef[Any],
+        content: Sequence[str | Document],
+        metadata: dict[str, object] | None = None,
+        config: BaseModel | Mapping[str, Any] | None = None,
         context: dict[str, Any] | None = None,
     ) -> list[Embedding]:
         """Generate vector embeddings for multiple documents in a single batch call.
 
+        ``content`` is any sequence (list, tuple, ...) of strings or
+        ``Document``s; one embedding comes back per item, in order. A bare
+        ``str`` raises ``TypeError``; use ``embed`` for one item.
         ``config``, ``metadata`` and ``context`` work the same as on ``embed``.
         """
+        if isinstance(content, str):
+            raise TypeError('embed_many() takes a sequence of strings or Documents, not a str; use embed() for one.')
         if metadata is not None and any(isinstance(item, Document) for item in content):
             raise TypeError(_DOCUMENT_METADATA_CONFLICT)
 
@@ -2058,6 +2526,72 @@ class Genkit:
             await embed_action.run(EmbedRequest(input=documents, options=final_options), context=context)  # type: ignore[arg-type]
         ).response
         return response.embeddings
+
+    async def evaluate(
+        self,
+        *,
+        evaluator: str | EvaluatorRef,
+        dataset: list[BaseDataPoint],
+        config: dict[str, object] | None = None,
+        eval_run_id: str | None = None,
+    ) -> list[EvaluatorResponse]:
+        """Evaluate a dataset using the specified evaluator.
+
+        Returns a list of rows. A per-row evaluator gives one row per
+        datapoint, in dataset order. A batch evaluator gives the rows its
+        function returned, as returned. Each row's ``evaluation`` is a list of
+        scores.
+
+        ``config`` is merged over the ``EvaluatorRef``'s config (the call
+        wins per key) and handed to the evaluator as its second argument. When
+        neither sets anything, the evaluator gets ``None``. An evaluator name
+        that isn't registered raises ``GenkitError`` with ``NOT_FOUND``.
+
+        Example:
+            from genkit.evaluator import BaseDataPoint
+
+            results = await ai.evaluate(
+                evaluator='my_eval',
+                dataset=[BaseDataPoint(input='What is 2+2?', output='4')],
+            )
+            for row in results:
+                for score in row.evaluation:
+                    print(row.test_case_id, score.score)
+        """
+        warn_evaluators_deprecated()
+        if isinstance(evaluator, EvaluatorRef):
+            evaluator_name = evaluator.name
+            ref_config = evaluator.config
+        else:
+            evaluator_name = evaluator
+            ref_config = None
+
+        # same rule as _embedder_options: None when nothing was set, matching
+        # what the CLI / Dev UI send, so `options is None` is the one check.
+        final_options: dict[str, object] | None = None
+        if ref_config is not None or config is not None:
+            final_options = {**(ref_config or {}), **(config or {})}
+
+        eval_action = await self._registry.resolve_evaluator(evaluator_name)
+        if eval_action is None:
+            raise GenkitError(
+                status='NOT_FOUND',
+                message=f"Evaluator '{evaluator_name}' not found.",
+                reason=ErrorReason.ACTION_NOT_FOUND,
+            )
+
+        if not eval_run_id:
+            eval_run_id = str(uuid.uuid4())
+
+        with suppress_evaluator_warning():
+            response = await eval_action.run(
+                EvaluatorRequest(
+                    dataset=dataset,
+                    options=final_options,
+                    eval_run_id=eval_run_id,
+                ),
+            )
+        return response.response.root
 
     @staticmethod
     def current_context() -> dict[str, Any] | None:
@@ -2209,6 +2743,21 @@ class Genkit:
         """
         return await cancel_operation(self._registry, operation, context=context, config=config)
 
+    # No config: any ref, including one picked between providers.
+    @overload
+    async def generate_operation(
+        self,
+        *,
+        model: ModelRef[Any] | BackgroundModel | str | None = None,
+        prompt: str | list[Part] | None = None,
+        system: str | list[Part] | None = None,
+        messages: list[Message] | None = None,
+        config: None = None,
+        context: dict[str, object] | None = None,
+        use: Sequence[Middleware] | None = None,
+        docs: list[Document] | None = None,
+    ) -> Operation[ModelResponse]: ...
+
     @overload
     async def generate_operation(
         self,
@@ -2231,7 +2780,7 @@ class Genkit:
         prompt: str | list[Part] | None = None,
         system: str | list[Part] | None = None,
         messages: list[Message] | None = None,
-        config: ModelRefConfigT | Mapping[str, Any] | None = None,
+        config: ModelRefConfigT | Mapping[str, Any] | None,
         context: dict[str, object] | None = None,
         use: Sequence[Middleware] | None = None,
         docs: list[Document] | None = None,

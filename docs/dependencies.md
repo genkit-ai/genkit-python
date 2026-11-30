@@ -49,6 +49,11 @@ Don't bump floors just because a newer version is out. Only bump on purpose when
 Don't run `uv lock --upgrade` in feature PRs—it moves every uncapped dep at once and hides what broke.
 
 - **Weekly minor/patch PR (`py-minor-and-patch`):** one grouped Dependabot PR after a 7-day cooldown. CI enforces that this PR only touches `uv.lock` (never `packages/*/pyproject.toml`), so if checks are green you can merge immediately. If red, fix our code rather than adding a cap.
+- **Weekly major PRs:** one PR per dep so a broken major doesn't block the rest. Lockstep families (`opentelemetry-major`, `aws-major`) stay grouped so they can resolve.
+  - **Floor-only dep:** users already resolve the new major. Green: merge. Red: users are already broken—fix immediately.
+  - **Capped dep:** widens the cap (`<3` -> `<4`). Check `packages/*/pyproject.toml`, skim the changelog for behavior mocked tests miss (exceptions, transport, defaults), merge, and release so users get the wider range.
+  - **Contract dep (`pydantic`, `dotpromptz`):** widening affects user code. Merge deliberately with a release note.
+  - **Red capped PR:** leave it open as the migration ticket; the cap protects users meanwhile.
 - **Security alerts:** Dependabot security PRs bypass cooldown and grouping. To clear a batch manually:
 
   ```bash

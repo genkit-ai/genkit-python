@@ -25,7 +25,7 @@ from unittest.mock import AsyncMock, MagicMock, PropertyMock
 import httpx
 import pytest
 from genkit_openai._models._model import OpenAIModel, _usage_from_completion
-from genkit_openai._models._model_info import GPT_4_MODEL_SUPPORTS, SUPPORTED_OPENAI_MODELS
+from genkit_openai._models._model_info import SUPPORTED_OPENAI_MODELS
 from genkit_openai._models._utils import strip_markdown_fences
 from genkit_openai._typing import OpenAIConfig, ReasoningEffort
 from openai import APIError, AsyncOpenAI
@@ -64,16 +64,6 @@ def test_gpt_6_astra_json_mode_uses_json_object() -> None:
         output=OutputConfig(format='json'),
     )
     assert model._get_response_format(request) == {'type': 'json_object'}
-
-
-def test_gpt_4_json_request_uses_text() -> None:
-    """gpt-4 does not list json output, so a schema-less JSON request sends text."""
-    model = OpenAIModel(model='gpt-4', client=MagicMock(), supports=GPT_4_MODEL_SUPPORTS)
-    request = ModelRequest(
-        messages=[Message(role=Role.USER, content=[Part.from_text('Hi')])],
-        output=OutputConfig(format='json'),
-    )
-    assert model._get_response_format(request) == {'type': 'text'}
 
 
 def test_openai_model_text_only_supports_json_request_sends_text() -> None:
@@ -163,6 +153,7 @@ async def test_get_openai_config_peels_genkit_keys_and_passes_the_rest() -> None
     ('model_name', 'reasoning_effort'),
     [
         ('gpt-6-astra', None),
+        ('chat-latest', None),
         ('ft:o1-mini:my-org:custom', None),
         ('my-o1-mini-deployment', None),
         ('my-deployment', ReasoningEffort.HIGH),
@@ -183,6 +174,24 @@ async def test_get_openai_config_uses_max_completion_tokens_for_reasoning_models
     assert body['max_completion_tokens'] == 32
     assert 'max_tokens' not in body
     assert 'max_output_tokens' not in body
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'model_name', ['ft:gpt-4o-mini-2024-07-18:acme:o3-style:x1', 'openai/ft:gpt-4.1:acme:gpt-5-ish:x1']
+)
+async def test_fine_tune_token_field_follows_its_base_model_not_its_suffix(model_name: str) -> None:
+    """A fine-tune of a non-reasoning model keeps max_tokens even when its suffix names a reasoning model."""
+    model = OpenAIModel(model=model_name, client=MagicMock())
+    request = ModelRequest(
+        messages=[Message(role=Role.USER, content=[Part.from_text('hi')])],
+        config=OpenAIConfig(max_output_tokens=32),
+    )
+
+    body = await model._get_openai_request_config(request)
+
+    assert body['max_tokens'] == 32
+    assert 'max_completion_tokens' not in body
 
 
 @pytest.mark.asyncio
@@ -1850,3 +1859,79 @@ async def test_generate_classifies_a_stream_cut_mid_read(
     assert chunks == ['Grilled']
     assert exc_info.value.status == status
     assert exc_info.value.__cause__ is drop
+
+
+@pytest.mark.asyncio
+async def test__generate_stream_keeps_parallel_tool_calls_apart_without_an_index(
+    sample_request: ModelRequest, make_chunk: Callable[..., ChatCompletionChunk]
+) -> None:
+    """Endpoints that omit `index` (Gemini) still yield one tool request per call."""
+    mock_client = MagicMock()
+    mock_client.chat.completions.create = _mock_stream([
+        _delta_chunk(
+            make_chunk,
+            tool_calls=[
+                {'id': 'call_a', 'type': 'function', 'function': {'name': 'get_weather', 'arguments': '{"city": '}}
+            ],
+        ),
+        _delta_chunk(make_chunk, tool_calls=[{'function': {'arguments': '"Paris"}'}}]),
+        _delta_chunk(
+            make_chunk,
+            tool_calls=[
+                {'id': 'call_b', 'type': 'function', 'function': {'name': 'get_time', 'arguments': '{"tz": "UTC"}'}}
+            ],
+        ),
+    ])
+
+    model = OpenAIModel(model='gemini-2.5-flash', client=mock_client)
+
+    response = await model._generate_stream(sample_request, lambda chunk: None)
+
+    assert response.message is not None
+    requests = [p.tool_request for p in response.message.content if p.tool_request is not None]
+    assert [(r.ref, r.name, r.input) for r in requests] == [
+        ('call_a', 'get_weather', {'city': 'Paris'}),
+        ('call_b', 'get_time', {'tz': 'UTC'}),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('interleaved', [False, True], ids=['consecutive', 'interleaved'])
+async def test__generate_stream_treats_a_repeated_id_without_an_index_as_the_same_call(
+    sample_request: ModelRequest, make_chunk: Callable[..., ChatCompletionChunk], interleaved: bool
+) -> None:
+    """A fragment that repeats a call id continues that call."""
+    mock_client = MagicMock()
+    chunks = [
+        _delta_chunk(
+            make_chunk,
+            tool_calls=[
+                {'id': 'call_a', 'type': 'function', 'function': {'name': 'get_weather', 'arguments': '{"city": '}}
+            ],
+        ),
+        _delta_chunk(
+            make_chunk,
+            tool_calls=[{'id': 'call_a', 'type': 'function', 'function': {'arguments': '"Paris"}'}}],
+        ),
+    ]
+    expected = [('call_a', 'get_weather', {'city': 'Paris'})]
+    if interleaved:
+        chunks.insert(
+            1,
+            _delta_chunk(
+                make_chunk,
+                tool_calls=[
+                    {'id': 'call_b', 'type': 'function', 'function': {'name': 'get_time', 'arguments': '{"tz": "UTC"}'}}
+                ],
+            ),
+        )
+        expected.append(('call_b', 'get_time', {'tz': 'UTC'}))
+    mock_client.chat.completions.create = _mock_stream(chunks)
+
+    model = OpenAIModel(model='gemini-2.5-flash', client=mock_client)
+
+    response = await model._generate_stream(sample_request, lambda chunk: None)
+
+    assert response.message is not None
+    requests = [p.tool_request for p in response.message.content if p.tool_request is not None]
+    assert [(r.ref, r.name, r.input) for r in requests] == expected

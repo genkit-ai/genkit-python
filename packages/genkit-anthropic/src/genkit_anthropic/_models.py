@@ -705,15 +705,18 @@ class AnthropicModel:
             return cast(AnthropicMessage, await stream.get_final_message())
 
     def _extract_system(self, messages: list[Message]) -> str | None:
-        """Extract system prompt from messages."""
+        """Extract system prompt from messages.
+
+        Text from every system message is kept, in order, joined by blank lines.
+        System messages with no text are skipped.
+        """
+        system_texts = []
         for msg in messages:
             if msg.role == Role.SYSTEM:
-                texts = []
-                for part in msg.content:
-                    if part.text is not None:
-                        texts.append(part.text)
-                return ''.join(texts) if texts else None
-        return None
+                text = ''.join(part.text for part in msg.content if part.text is not None)
+                if text:
+                    system_texts.append(text)
+        return '\n\n'.join(system_texts) if system_texts else None
 
     def _to_anthropic_messages(self, messages: list[Message]) -> list[dict[str, Any]]:
         """Convert Genkit messages to Anthropic format.
@@ -753,7 +756,9 @@ class AnthropicModel:
             An Anthropic content block dict, or None if unrecognized.
         """
         reasoning = part.reasoning
-        if reasoning:
+        # Claude can sign a thinking block with empty text, and a tool-use turn
+        # must start with it, so signed empty reasoning is kept.
+        if reasoning is not None:
             # Claude only accepts thinking it signed. Unsigned reasoning, such as
             # history from a model that signs nothing, is dropped, the same as on
             # Bedrock's Claude path.

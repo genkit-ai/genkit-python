@@ -1,21 +1,22 @@
 # Copyright 2026 Google LLC
 # SPDX-License-Identifier: Apache-2.0
 
-"""Every action takes at most one input; the context goes to the parameter annotated ActionRunContext."""
+"""Every action takes at most one input; the context goes to the parameter annotated ActionContext."""
 
 import sys
 import types
 from collections.abc import Awaitable, Callable
-from typing import Optional, cast
+from typing import Any, Optional, cast
 
 import pytest
 from pydantic import TypeAdapter
 
-from genkit import Document, FlowContext, Genkit, GenkitError, Message, ModelResponse, Operation, Part
+from genkit import Document, Genkit, GenkitError, Message, ModelResponse, Operation, Part
 from genkit._ai._background_model import CheckModelOpFn, StartModelOpFn
-from genkit._core._action import Action, ActionKind, ActionRunContext
+from genkit._core._action import Action, ActionContext, ActionKind
 from genkit._core._typing import Role
-from genkit.model import ModelRequest
+from genkit.embedder import Embedder
+from genkit.model import Model, ModelRequest
 from genkit.plugin_api import Plugin
 
 _REPLY = ModelResponse(message=Message(role=Role.MODEL, content=[Part.from_text('Smoked Salmon Tartine')]))
@@ -26,7 +27,7 @@ async def test_model_with_context_first_gets_request_and_context() -> None:
     """A model fn `(ctx, request)` gets each by annotation, not by position."""
     seen: list[object] = []
 
-    async def chef(ctx: ActionRunContext, request: ModelRequest) -> ModelResponse:
+    async def chef(ctx: ActionContext, request: ModelRequest) -> ModelResponse:
         seen.extend([type(request), ctx.context])
         return _REPLY
 
@@ -39,12 +40,12 @@ async def test_model_with_context_first_gets_request_and_context() -> None:
 
 @pytest.mark.asyncio
 async def test_action_with_optional_context_union_gets_context() -> None:
-    """`ctx: ActionRunContext | None` and `Optional[ActionRunContext]` both mark the context."""
+    """`ctx: ActionContext | None` and `Optional[ActionContext]` both mark the context."""
 
-    async def by_pipe(order: str, ctx: ActionRunContext | None = None) -> str:
+    async def by_pipe(order: str, ctx: ActionContext | None = None) -> str:
         return f'{order} for table {ctx.context["table"] if ctx else "?"}'
 
-    async def by_optional(ctx: Optional[ActionRunContext], order: str) -> str:  # noqa: UP045 - the old spelling is the case under test
+    async def by_optional(ctx: Optional[ActionContext], order: str) -> str:  # noqa: UP045 - the old spelling is the case under test
         return f'{order} for table {ctx.context["table"] if ctx else "?"}'
 
     for fn in (by_pipe, by_optional):
@@ -59,16 +60,18 @@ async def test_action_with_postponed_context_annotations_gets_context() -> None:
     seen: list[object] = []
 
     # Postponed annotations are stored as these strings.
-    async def plain(order: str, ctx: 'ActionRunContext') -> None:
+    async def plain(order: str, ctx: 'ActionContext') -> None:
         seen.append(type(ctx))
 
-    async def parameterized(ctx: 'ActionRunContext[str]', order: str) -> None:
+    async def parameterized(ctx: 'ActionContext[str]', order: str) -> None:
         seen.append(type(ctx))
 
     for fn in (plain, parameterized):
         await Action(ActionKind.CUSTOM, fn.__name__, fn).run('soup')
 
-    assert seen == [FlowContext, FlowContext]
+    from genkit.plugin_api import ActionContext
+
+    assert seen == [ActionContext, ActionContext]
 
 
 # A user module that imports its context type only for type checkers, so the
@@ -97,7 +100,7 @@ async def test_action_with_unresolvable_context_subclass_union_gets_context() ->
     """An unresolvable `'ToolContext | None'` still marks the context, by class name."""
     module_globals: dict[str, object] = {}
     exec(_TYPE_CHECKING_CONTEXT_MODULE, module_globals)  # noqa: S102 - builds a module with postponed annotations
-    plate = cast(Callable[[str, ActionRunContext], Awaitable[str]], module_globals['plate'])
+    plate = cast(Callable[[str, ActionContext], Awaitable[str]], module_globals['plate'])
 
     result = await Action(ActionKind.CUSTOM, 'plate', plate).run('soup', context={'table': 4})
 
@@ -109,7 +112,7 @@ async def test_action_with_agent_context_string_annotation_gets_context() -> Non
     """An unresolvable `'AgentContext'` annotation marks the context parameter rather than a second input."""
     module_globals: dict[str, object] = {}
     exec(_TYPE_CHECKING_CONTEXT_MODULE, module_globals)  # noqa: S102 - builds a module with postponed annotations
-    serve = cast(Callable[[str, ActionRunContext], Awaitable[str]], module_globals['serve'])
+    serve = cast(Callable[[str, ActionContext], Awaitable[str]], module_globals['serve'])
 
     action = Action(ActionKind.CUSTOM, 'serve', serve)
     result = await action.run('soup', context={'table': 4})
@@ -126,7 +129,7 @@ async def test_action_with_type_checking_only_context_runs_without_future_import
     module_globals: dict[str, object] = {}
     source = _TYPE_CHECKING_CONTEXT_MODULE.replace('from __future__ import annotations\n', '')
     exec(source, module_globals)  # noqa: S102 - builds a module whose annotations are evaluated lazily
-    plate = cast(Callable[[str, ActionRunContext], Awaitable[str]], module_globals['plate'])
+    plate = cast(Callable[[str, ActionContext], Awaitable[str]], module_globals['plate'])
 
     result = await Action(ActionKind.CUSTOM, 'plate', plate).run('soup', context={'table': 4})
 
@@ -137,7 +140,7 @@ async def test_action_with_type_checking_only_context_runs_without_future_import
 async def test_action_with_defaulted_input_after_context_uses_default() -> None:
     """Running without an input leaves a defaulted input out, even when it comes after the context."""
 
-    async def special(ctx: ActionRunContext, dish: str = 'risotto') -> str:
+    async def special(ctx: ActionContext, dish: str = 'risotto') -> str:
         return dish
 
     assert (await Action(ActionKind.CUSTOM, 'special', special).run()).response == 'risotto'
@@ -147,7 +150,7 @@ async def test_action_with_defaulted_input_after_context_uses_default() -> None:
 async def test_custom_action_allows_unannotated_input() -> None:
     """Only tools and flows require an input annotation; other actions accept anything."""
 
-    async def echo(order, ctx: ActionRunContext) -> object:  # noqa: ANN001
+    async def echo(order, ctx: ActionContext) -> object:  # noqa: ANN001
         return order
 
     action = Action(ActionKind.CUSTOM, 'echo', echo)
@@ -178,13 +181,13 @@ def test_action_with_unannotated_second_parameter_raises_type_error() -> None:
         (ActionKind.TOOL, 'ToolContext'),
         (ActionKind.TOOL_V2, 'ToolContext'),
         (ActionKind.AGENT, 'AgentContext'),
-        (ActionKind.EMBEDDER, 'FlowContext'),
+        (ActionKind.EMBEDDER, 'EmbedContext'),
         (ActionKind.EVALUATOR, 'FlowContext'),
-        (ActionKind.CUSTOM, 'FlowContext'),
+        (ActionKind.CUSTOM, 'ActionContext'),
     ],
 )
 def test_signature_error_names_public_context_for_kind(kind: ActionKind, expected: str) -> None:
-    """The fix-it hint names the public context for each kind, never the internal ActionRunContext."""
+    """The fix-it hint names the public context for each kind, never ActionRunContext."""
 
     async def handler(order: str, extra: str) -> str:
         return order
@@ -198,11 +201,83 @@ def test_signature_error_names_public_context_for_kind(kind: ActionKind, expecte
 def test_action_with_positional_only_parameter_raises_type_error() -> None:
     """A positional-only parameter can't be passed by name, so it raises at definition."""
 
-    async def chef(request: ModelRequest, /, ctx: ActionRunContext) -> ModelResponse:
+    async def chef(request: ModelRequest, /, ctx: ActionContext) -> ModelResponse:
         return _REPLY
 
     with pytest.raises(TypeError, match="model 'chef' parameter 'request' is positional-only"):
         Action(ActionKind.MODEL, 'chef', chef)
+
+
+def test_action_with_keyword_only_parameter_raises_type_error() -> None:
+    """Every action kind takes regular parameters, so a keyword-only one raises at definition."""
+
+    async def chef(request: ModelRequest, *, ctx: ActionContext) -> ModelResponse:
+        del request, ctx
+        return _REPLY
+
+    async def index_menu(doc: str, *, ctx: ActionContext | None = None) -> str:
+        del ctx
+        return doc
+
+    with pytest.raises(TypeError, match="model 'chef' parameter 'ctx' is keyword-only"):
+        Action(ActionKind.MODEL, 'chef', chef)
+    with pytest.raises(TypeError, match="embedder 'menu' parameter 'ctx' is keyword-only"):
+        Action(ActionKind.EMBEDDER, 'menu', index_menu)
+    with pytest.raises(TypeError, match="custom 'menu' parameter 'ctx' is keyword-only"):
+        Action(ActionKind.CUSTOM, 'menu', index_menu)
+
+
+async def _wrapper(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401 - a decorator's wrapper without functools.wraps
+    del args, kwargs
+
+
+async def _plate_with_extras(dish: str, **extras: Any) -> Any:  # noqa: ANN401 - the shape under test
+    del extras
+    return dish
+
+
+async def _start_ok(request: ModelRequest) -> Operation:
+    return Operation(id='op-1')
+
+
+async def _check_ok(op: Operation) -> Operation:
+    return op
+
+
+# Every entry point whose handler Genkit calls by name, as (expected owner, build).
+_BY_NAME_ENTRY_POINTS: list[tuple[str, Callable[[Genkit, Callable[..., Any]], object]]] = [
+    ("flow 'h'", lambda ai, fn: ai.flow('h')(fn)),
+    ("tool 'h'", lambda ai, fn: ai.tool('h')(fn)),
+    ("model 'h'", lambda ai, fn: ai.define_model(name='h', fn=fn)),
+    ("model 'h'", lambda ai, fn: Model('h', fn)),
+    ("embedder 'h'", lambda ai, fn: ai.define_embedder(name='h', fn=fn)),
+    ("embedder 'h'", lambda ai, fn: Embedder('h', fn)),
+    ("background model 'h'", lambda ai, fn: ai.define_background_model(name='h', start=fn, check=_check_ok)),
+    ('h', lambda ai, fn: ai.define_background_model(name='h', start=_start_ok, check=fn)),
+    ('h', lambda ai, fn: ai.define_background_model(name='h', start=_start_ok, check=_check_ok, cancel=fn)),
+    (
+        "evaluator 'h'",
+        lambda ai, fn: ai.define_batch_evaluator(name='h', fn=fn, display_name='H', definition='scores rows'),
+    ),
+    ("custom 'h'", lambda ai, fn: Action(ActionKind.CUSTOM, 'h', fn)),
+]
+
+
+@pytest.mark.parametrize(('owner', 'build'), _BY_NAME_ENTRY_POINTS)
+def test_variadic_only_handler_raises_at_definition(owner: str, build: Callable[..., object]) -> None:
+    """A ``(*args, **kwargs)`` wrapper raises at definition and names functools.wraps."""
+    with pytest.raises(TypeError, match=r'takes \*args, but Genkit passes only the input and context') as exc:
+        build(Genkit(), _wrapper)
+    assert owner in str(exc.value)
+    assert 'functools.wraps' in str(exc.value)
+
+
+@pytest.mark.parametrize(('owner', 'build'), _BY_NAME_ENTRY_POINTS)
+def test_extra_kwargs_next_to_the_input_raise_at_definition(owner: str, build: Callable[..., object]) -> None:
+    """``(dish, **extras)`` raises too: ``extras`` would never receive anything."""
+    with pytest.raises(TypeError, match=r'takes \*\*extras, but Genkit passes only the input and context') as exc:
+        build(Genkit(), _plate_with_extras)
+    assert owner in str(exc.value)
 
 
 @pytest.mark.asyncio
@@ -211,11 +286,11 @@ async def test_background_model_with_context_first_start_gets_both() -> None:
     ai = Genkit()
     seen: list[object] = []
 
-    async def start(ctx: ActionRunContext, request: ModelRequest) -> Operation:
+    async def start(ctx: ActionContext, request: ModelRequest) -> Operation:
         seen.extend([type(request), ctx.context])
         return Operation(id='render-1', done=False)
 
-    async def check(op: Operation, ctx: ActionRunContext) -> Operation:
+    async def check(op: Operation, ctx: ActionContext) -> Operation:
         return op
 
     # StartModelOpFn types (request, ctx) positionally; the runtime takes either order.
@@ -233,10 +308,10 @@ async def test_background_model_with_context_first_check_gets_operation() -> Non
     ai = Genkit()
     seen: list[object] = []
 
-    async def start(request: ModelRequest, ctx: ActionRunContext) -> Operation:
+    async def start(request: ModelRequest, ctx: ActionContext) -> Operation:
         return Operation(id='render-1', done=False)
 
-    async def check(ctx: ActionRunContext, op: Operation) -> Operation:
+    async def check(ctx: ActionContext, op: Operation) -> Operation:
         seen.extend([op.id, ctx.context])
         return op
 
@@ -252,10 +327,10 @@ def test_background_model_actions_lists_start_check_and_cancel() -> None:
     """`actions` is every action a background model registers; cancel only when given."""
     ai = Genkit()
 
-    async def start(request: ModelRequest, ctx: ActionRunContext) -> Operation:
+    async def start(request: ModelRequest, ctx: ActionContext) -> Operation:
         return Operation(id='render-1')
 
-    async def check(op: Operation, ctx: ActionRunContext) -> Operation:
+    async def check(op: Operation, ctx: ActionContext) -> Operation:
         return op
 
     video = ai.define_background_model(name='menu-video', start=start, check=check, cancel=check)
@@ -268,7 +343,7 @@ def test_background_model_actions_lists_start_check_and_cancel() -> None:
 def test_action_params_names_input_and_context() -> None:
     """`Action.params` exposes which parameter gets the input and which gets the context."""
 
-    async def chef(ctx: ActionRunContext, request: ModelRequest) -> ModelResponse:
+    async def chef(ctx: ActionContext, request: ModelRequest) -> ModelResponse:
         return _REPLY
 
     params = Action(ActionKind.MODEL, 'chef', chef).params

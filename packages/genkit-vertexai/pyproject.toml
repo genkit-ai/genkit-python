@@ -44,10 +44,10 @@ classifiers = [
   "License :: OSI Approved :: Apache Software License",
 ]
 dependencies = [
-  "genkit>=0.14.0,<2",
+  "genkit>=0.14.0,<0.15",
   "google-auth[requests]>=2.14.1",
 ]
-description = "Vertex AI and Model Garden on Genkit"
+description = "Deprecated, removed in the next release. Use genkit-anthropic[google-cloud] for Claude and genkit-openai[google-cloud] for other Model Garden models."
 keywords = [
   "genkit",
   "vertex-ai",

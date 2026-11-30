@@ -43,15 +43,16 @@ class GoogleCloud:
 
     Pass a ``GoogleCloud(...)`` instance as ``backend=`` to supported plugins
     such as ``OpenAICompatible(backend=GoogleCloud(...))`` or
-    ``Anthropic(backend=GoogleCloud(...))``. One instance can be shared across
-    multiple plugins in the same app. Requests authenticate with application
-    default credentials and bill the Google Cloud project, so no provider API
-    key is needed.
+    ``Anthropic(backend=GoogleCloud(...))``. Plugins re-export this class so
+    one instance can be shared across multiple plugins in the same app without
+    import collisions. Requests authenticate with application default
+    credentials and bill the Google Cloud project, so no provider API key is
+    needed.
 
     Example:
         ```python
-        from genkit import Genkit, GoogleCloud
-        from genkit_openai import OpenAICompatible
+        from genkit import Genkit
+        from genkit_openai import GoogleCloud, OpenAICompatible
 
         gcp = GoogleCloud(project='bistro-prod')
         garden = OpenAICompatible(backend=gcp)

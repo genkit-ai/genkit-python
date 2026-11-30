@@ -27,9 +27,10 @@ import pytest
 
 import genkit
 import genkit.plugin_api
-from genkit import GenkitError, GoogleCloud
+from genkit import GenkitError
 from genkit.plugin_api import (
     GoogleAdcToken,
+    GoogleCloud,
     load_google_adc,
     require_google_auth,
     resolve_google_cloud_location,
@@ -85,18 +86,18 @@ def fake_google_auth(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
 
 
 def test_google_cloud_export_boundary() -> None:
-    """GoogleCloud is exported at top-level genkit; plugin ADC helpers live in genkit.plugin_api."""
-    assert 'GoogleCloud' in genkit.__all__
-    assert 'GoogleCloud' not in genkit.plugin_api.__all__
-    for helper in (
+    """GoogleCloud and the ADC helpers live in genkit.plugin_api, not top-level genkit."""
+    for name in (
+        'GoogleCloud',
         'GoogleAdcToken',
         'load_google_adc',
         'require_google_auth',
         'resolve_google_cloud_location',
         'resolve_google_cloud_project',
     ):
-        assert helper in genkit.plugin_api.__all__
-        assert helper not in genkit.__all__
+        assert name in genkit.plugin_api.__all__
+        assert name not in genkit.__all__
+        assert not hasattr(genkit, name)
 
 
 def test_google_cloud_is_frozen_and_keyword_only() -> None:

@@ -27,6 +27,7 @@ from genkit._core._environment import is_dev_environment
 from genkit._core._error import StatusName, provider_error
 from genkit._core._google_cloud import (
     GoogleAdcToken,
+    GoogleCloud,
     load_google_adc,
     require_google_auth,
     resolve_google_cloud_location,
@@ -51,6 +52,7 @@ __all__ = [
     # Provider failures
     'provider_error',
     # Google Cloud backend helpers
+    'GoogleCloud',
     'GoogleAdcToken',
     'load_google_adc',
     'require_google_auth',

@@ -28,6 +28,7 @@ from genkit._core._action import Action, ActionResponse
 from genkit._core._schema import to_json_schema
 from genkit._core._typing import ActionMetadata, Embedding, EmbedResponse
 from genkit.embedder import (
+    EmbedContext,
     Embedder,
     EmbedderInfo,
     EmbedderRef,
@@ -360,6 +361,39 @@ async def test_embed_many(mock_genkit_instance: tuple[Genkit, MockGenkitRegistry
     embed_action = await registry.resolve_action('embedder', 'multi-embedder')
     called_request = embed_action.run.call_args[0][0]
     assert called_request.input == [Document.from_text('text1'), Document.from_text('text2')]
+
+
+@pytest.mark.asyncio
+async def test_embed_many_accepts_a_tuple_of_documents(mock_genkit_instance: tuple[Genkit, MockGenkitRegistry]) -> None:
+    """content takes any sequence; a tuple of Documents reaches the embedder in order."""
+    genkit_instance, registry = mock_genkit_instance
+
+    async def fake_embedder_fn(request: EmbedRequest) -> EmbedResponse:
+        return EmbedResponse(embeddings=[Embedding(embedding=[1.0]), Embedding(embedding=[2.0])])
+
+    registry.register_action(
+        name='menu-embedder',
+        kind='embedder',
+        fn=fake_embedder_fn,
+        metadata=Embedder('menu-embedder', fake_embedder_fn).metadata,
+        description='Embeds menu items',
+    )
+
+    menu = (Document.from_text('Smoked salmon'), Document.from_text('Tartine'))
+    response = await genkit_instance.embed_many(embedder='menu-embedder', content=menu)
+
+    assert [e.embedding for e in response] == [[1.0], [2.0]]
+    embed_action = await registry.resolve_action('embedder', 'menu-embedder')
+    assert embed_action.run.call_args[0][0].input == list(menu)
+
+
+@pytest.mark.asyncio
+async def test_embed_many_rejects_a_bare_string(mock_genkit_instance: tuple[Genkit, MockGenkitRegistry]) -> None:
+    """A str is a Sequence[str] to the checker; embed_many raises instead of embedding each character."""
+    genkit_instance, _ = mock_genkit_instance
+
+    with pytest.raises(TypeError, match='use embed'):
+        await genkit_instance.embed_many(embedder='menu-embedder', content='Smoked salmon')
 
 
 @pytest.mark.asyncio
@@ -831,7 +865,7 @@ async def test_embed_and_embed_many_pass_context_to_embedder() -> None:
     ai = Genkit()
     seen: list[dict[str, Any]] = []
 
-    async def menu_embedder(request: EmbedRequest, ctx: FlowContext[Any]) -> EmbedResponse:
+    async def menu_embedder(request: EmbedRequest, ctx: EmbedContext) -> EmbedResponse:
         seen.append(ctx.context)
         return EmbedResponse(embeddings=[Embedding(embedding=[0.1]) for _ in request.input])
 
@@ -843,3 +877,43 @@ async def test_embed_and_embed_many_pass_context_to_embedder() -> None:
     await ai.embed(embedder='menu', content='no context')
 
     assert seen == [tenant, tenant, {}]
+
+
+@pytest.mark.asyncio
+async def test_embedder_annotated_with_flow_context_still_runs() -> None:
+    """ctx: FlowContext is still accepted at runtime; Genkit passes an EmbedContext."""
+    ai = Genkit()
+    seen: list[object] = []
+
+    async def menu_embedder(request: EmbedRequest, ctx: FlowContext[Any]) -> EmbedResponse:
+        seen.append(ctx)
+        return EmbedResponse(embeddings=[Embedding(embedding=[0.1]) for _ in request.input])
+
+    ai.define_embedder('menu', cast(Any, menu_embedder))
+    await ai.embed(embedder='menu', content='Smoked Salmon Tartine', context={'table': 4})
+
+    ctx = seen[0]
+    assert type(ctx) is EmbedContext
+    assert ctx.context == {'table': 4}
+
+
+@pytest.mark.asyncio
+async def test_unannotated_embedder_with_config_schema_gets_typed_options() -> None:
+    """Every call path (ai.embed, Dev UI, CLI) hands an unannotated embedder its options as config_schema."""
+
+    class MenuEmbedConfig(BaseModel):
+        dimensions: int = 8
+
+    seen: list[object] = []
+
+    async def menu_embedder(request) -> EmbedResponse:  # noqa: ANN001  # pyright: ignore[reportMissingParameterType]
+        seen.append(request.options)
+        return EmbedResponse(embeddings=[Embedding(embedding=[0.1]) for _ in request.input])
+
+    ai = Genkit()
+    embedder = ai.define_embedder('menu', menu_embedder, config_schema=MenuEmbedConfig)
+
+    await ai.embed(embedder='menu', content='tartine', config={'dimensions': 4})
+    await embedder.run(cast(Any, {'input': [{'content': [{'text': 'tartine'}]}], 'options': {'dimensions': 6}}))
+
+    assert seen == [MenuEmbedConfig(dimensions=4), MenuEmbedConfig(dimensions=6)]

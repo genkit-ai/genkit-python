@@ -27,6 +27,8 @@ from genkit_google_genai._constants import (
     multi_regional_base_url,
     vertex_api_host,
 )
+from genkit_google_genai._evaluators._evaluation import EvaluatorFactory
+from genkit_google_genai._google import _plugin_client as _google_plugin_client
 from genkit_google_genai._models import _gemini as gemini_module
 from genkit_google_genai._models._gemini import GeminiConfig, GeminiModel
 from google import genai
@@ -168,8 +170,8 @@ class TestVertexAIPluginProject:
     def test_regional_resolves_project_from_adc(self) -> None:
         """A regional plugin resolves the project via ADC when none is configured.
 
-        The plugin resolves it up front, so the SDK never does the blocking
-        ADC lookup on the event loop.
+        Evaluator registration in init() needs a concrete project, so leaving
+        it unresolved would fail a deployment that relies purely on ADC.
         """
         with patch.dict(os.environ, {}, clear=True):
             with patch('genkit_google_genai._google.genai.client.Client'):
@@ -219,6 +221,29 @@ class TestVertexAIPluginProject:
                     plugin = VertexAI(location='us')
         assert plugin._project == 'adc-p'
         assert plugin._client_kwargs['project'] == 'adc-p'
+
+    def test_api_key_multi_region_resolves_project_from_adc(self) -> None:
+        """Express mode on a multi-region still picks up the ADC project, since the rep endpoint needs one."""
+        with patch.dict(os.environ, {}, clear=True):
+            with patch('genkit_google_genai._google.google_auth_default', return_value=(None, 'adc-p')) as adc:
+                plugin = VertexAI(api_key='k', location='eu')
+                client = _google_plugin_client(plugin._client_kwargs)
+        adc.assert_called_once()
+        assert plugin._client_kwargs['project'] == 'adc-p'
+        assert client._api_client.project == 'adc-p'
+        assert client._api_client.api_key == 'k'
+
+    @pytest.mark.asyncio
+    async def test_api_key_multi_region_without_project_is_express_mode_error(self) -> None:
+        """Express mode on a multi-region with no ADC project fails FAILED_PRECONDITION at call time."""
+        with patch.dict(os.environ, {}, clear=True):
+            with patch('genkit_google_genai._google.google_auth_default', return_value=(None, None)):
+                plugin = VertexAI(api_key='k', location='eu')
+                with pytest.raises(GenkitError) as raised:
+                    plugin._runtime_client()
+        assert raised.value.status == 'FAILED_PRECONDITION'
+        assert 'express mode' in raised.value.message
+        assert 'k' not in raised.value.message.split()
 
     @pytest.mark.asyncio
     async def test_multi_region_without_project_fails_at_call_time(self) -> None:
@@ -304,6 +329,27 @@ class TestRealClientHonorsPinnedBaseUrl:
         assert client._api_client._http_options.base_url == US_REP_URL
         assert client._api_client.project == 'p'
         assert client._api_client.location == 'us'
+
+
+class TestEvaluatorApiHost:
+    """Tests for evaluator endpoint host selection."""
+
+    def test_regional_host(self) -> None:
+        """Regional locations use the {location}-aiplatform pattern."""
+        factory = EvaluatorFactory(project='p', location='us-central1')
+        assert factory._api_host() == 'us-central1-aiplatform.googleapis.com'
+
+    def test_global_rejected(self) -> None:
+        """The evaluation service is regional; 'global' is rejected."""
+        factory = EvaluatorFactory(project='p', location='global')
+        with pytest.raises(GenkitError, match='does not support'):
+            factory._api_host()
+
+    def test_multi_region_rejected(self) -> None:
+        """The evaluation service is regional; multi-regions are rejected."""
+        factory = EvaluatorFactory(project='p', location='eu')
+        with pytest.raises(GenkitError, match='does not support'):
+            factory._api_host()
 
 
 class TestGeminiConfigLocation:
@@ -440,7 +486,7 @@ class TestResolveRequestClient:
         model = _vertex_model()
         model._client_kwargs = dict(model._client_kwargs, project=None)
         with patch('genkit_google_genai._models._gemini.google_auth_default', return_value=(None, None)):
-            with pytest.raises(GenkitError, match='project is required'):
+            with pytest.raises(GenkitError, match=r'VertexAI\(project=\.\.\.\)'):
                 await model._resolve_request_client(_text_request({'location': 'eu'}))
 
     @pytest.mark.asyncio
@@ -453,7 +499,7 @@ class TestResolveRequestClient:
         with patch(
             'genkit_google_genai._models._gemini.google_auth_default', side_effect=DefaultCredentialsError('no adc')
         ):
-            with pytest.raises(GenkitError, match='project is required'):
+            with pytest.raises(GenkitError, match=r'VertexAI\(project=\.\.\.\)'):
                 await model._resolve_request_client(_text_request({'location': 'eu'}))
 
     @pytest.mark.asyncio

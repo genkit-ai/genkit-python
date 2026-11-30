@@ -67,7 +67,7 @@ class _OpenAIServer:
             return httpx.Response(200, json={'created': 0, 'data': [{'b64_json': 'aW1n'}]})
         if path.endswith('/audio/speech'):
             return httpx.Response(200, content=b'mp3-bytes', headers={'content-type': 'audio/mpeg'})
-        if path.endswith('/audio/transcriptions'):
+        if path.endswith(('/audio/transcriptions', '/audio/translations')):
             return httpx.Response(200, text='heard you', headers={'content-type': 'text/plain'})
         body = json.loads(request.content)
         if body.get('stream'):
@@ -320,6 +320,37 @@ async def test_generate_openai_stt_sends_prompt_from_config_or_message(ai: Genki
     [from_config, from_message] = server.requests
     assert b'name="prompt"\r\n\r\nNames: Genkit, Gemini' in from_config.content
     assert b'name="prompt"\r\n\r\nSpeaker: Alice' in from_message.content
+
+
+@pytest.mark.asyncio
+async def test_generate_openai_stt_omits_blank_prompt(ai: Genkit, server: _OpenAIServer) -> None:
+    """A whitespace-only prompt is not sent, so diarization models don't reject the request."""
+    await ai.generate(
+        model='openai/gpt-4o-transcribe-diarize',
+        prompt=[Part.from_text(' '), Part.from_media(_AUDIO, content_type='audio/mpeg')],
+    )
+    await ai.generate(
+        model='openai/gpt-4o-transcribe',
+        prompt=[Part.from_media(_AUDIO, content_type='audio/mpeg')],
+        config={'prompt': '  '},
+    )
+    await ai.generate(
+        model='openai/gpt-4o-transcribe',
+        prompt=[Part.from_text(' Names: Genkit '), Part.from_media(_AUDIO, content_type='audio/mpeg')],
+        config={'prompt': '\n'},
+    )
+    await ai.generate(
+        model='openai/whisper-1',
+        prompt=[Part.from_text(' '), Part.from_media(_AUDIO, content_type='audio/mpeg')],
+        config={'translate': True},
+    )
+
+    [blank_message, blank_config, real_prompt, blank_translation] = server.requests
+    assert b'name="prompt"' not in blank_message.content
+    assert b'name="prompt"' not in blank_config.content
+    assert b'name="prompt"\r\n\r\n Names: Genkit \r\n' in real_prompt.content
+    assert blank_translation.url.path.endswith('/audio/translations')
+    assert b'name="prompt"' not in blank_translation.content
 
 
 @pytest.mark.parametrize(
@@ -731,3 +762,53 @@ async def test_openai_client_options_reach_the_client(server: _OpenAIServer) -> 
     await ai.generate(model='openai/gpt-4o', prompt='hi')
 
     assert server.requests[-1].headers['x-team'] == 'search'
+
+
+# Model override and structured output
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'model',
+    [
+        'gpt-4',
+        'o4-mini',
+        'gpt-oss-120b',
+        'gpt-4o-2024-08-06',
+        'ft:gpt-4o-mini-2024-07-18:acme::abc123',
+        'my-chat-model',
+    ],
+)
+async def test_config_model_override_sends_retired_and_uncataloged_ids(
+    ai: Genkit, server: _OpenAIServer, model: str
+) -> None:
+    """config={'model': id} sends the request for an id outside the active catalog."""
+    response = await ai.generate(model=f'openai/{model}', prompt='hi', config={'model': model})
+
+    assert response.finish_reason == FinishReason.STOP
+    assert response.text == 'hi back'
+    assert server.bodies()[-1]['model'] == model
+
+
+_PERSON = {'title': 'Person', 'type': 'object', 'properties': {'name': {'type': 'string'}}, 'required': ['name']}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('model', ['gpt-4o-2024-08-06', 'gpt-5-2025-08-07', 'o4-mini-2025-04-16'])
+async def test_dated_snapshot_keeps_json_format_instructions(ai: Genkit, server: _OpenAIServer, model: str) -> None:
+    """A dated snapshot sends the schema in the prompt and in response_format, so a weaker host still gets it."""
+    await ai.generate(model=f'openai/{model}', prompt='hi', output_schema=_PERSON)
+
+    body = server.bodies()[-1]
+    assert body['response_format']['type'] == 'json_schema'
+    assert 'Output should be in JSON format' in json.dumps(body['messages'])
+
+
+@pytest.mark.asyncio
+async def test_catalog_alias_relies_on_response_format_only(ai: Genkit, server: _OpenAIServer) -> None:
+    """A catalog alias with constrained=ALL leaves the JSON format instructions out of the prompt."""
+    await ai.generate(model='openai/gpt-5', prompt='hi', output_schema=_PERSON)
+
+    body = server.bodies()[-1]
+    assert body['response_format']['type'] == 'json_schema'
+    assert 'Output should be in JSON format' not in json.dumps(body['messages'])

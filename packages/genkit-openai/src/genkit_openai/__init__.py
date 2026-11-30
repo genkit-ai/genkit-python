@@ -27,6 +27,9 @@ vLLM) under the name you give it, with no OpenAI catalog.
 ``OpenAICompatible(backend=GoogleCloud())`` serves Model Garden's
 OpenAI-compatible models (Llama, Mistral and others) under ``modelgarden/``
 by default, or any ``name=`` you pick (``uv add 'genkit-openai[google-cloud]'``).
+``OpenAICompatible(backend=AmazonBedrock())`` serves Amazon Bedrock's
+OpenAI-compatible models under ``bedrock/`` by default, or any ``name=`` you
+pick (``uv add 'genkit-openai[amazon-bedrock]'``).
 
 Example:
     ```python
@@ -65,9 +68,10 @@ See Also:
     - OpenAI documentation: https://platform.openai.com/docs/
 """
 
+from ._amazon_bedrock import AmazonBedrock
 from ._compatible import OpenAICompatible
 from ._google_cloud import GoogleCloud
 from ._openai_plugin import Mistral, OpenAI
 from ._typing import OpenAIConfig
 
-__all__ = ['GoogleCloud', 'Mistral', 'OpenAI', 'OpenAICompatible', 'OpenAIConfig']
+__all__ = ['AmazonBedrock', 'GoogleCloud', 'Mistral', 'OpenAI', 'OpenAICompatible', 'OpenAIConfig']

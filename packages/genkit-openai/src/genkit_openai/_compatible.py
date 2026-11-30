@@ -25,6 +25,7 @@ from genkit import GenkitError, ModelResponse, get_logger
 from genkit.embedder import EmbedContext, Embedder, EmbedderInfo, EmbedderSupports, EmbedRequest, EmbedResponse
 from genkit.model import Model, ModelContext, ModelInfo, ModelRef, ModelRequest
 from genkit.plugin_api import Action, ActionKind, Plugin, loop_local_client
+from genkit_openai._amazon_bedrock import BEDROCK_NAME, AmazonBedrock, AmazonBedrockServer
 from genkit_openai._google_cloud import MODEL_GARDEN_NAME, GoogleCloud, GoogleCloudServer
 from genkit_openai._models._handler import OpenAIModelHandler
 from genkit_openai._models._mistral import is_mistral
@@ -140,7 +141,7 @@ class OpenAICompatible(Plugin):
     def __init__(
         self,
         *,
-        backend: GoogleCloud,
+        backend: GoogleCloud | AmazonBedrock,
         name: str | None = None,
         base_url: str | None = None,
         client_options: Mapping[str, Any] | None = None,
@@ -152,39 +153,41 @@ class OpenAICompatible(Plugin):
         base_url: str | None = None,
         api_key: ApiKey | None = None,
         client_options: Mapping[str, Any] | None = None,
-        backend: GoogleCloud | None = None,
+        backend: GoogleCloud | AmazonBedrock | None = None,
     ) -> None:
-        """Point the plugin at one OpenAI-compatible server, or at Model Garden.
+        """Point the plugin at one OpenAI-compatible server, Google Cloud, or Amazon Bedrock.
 
         Args:
             name: The namespace for this server's models and embedders, e.g.
                 ``'openrouter'`` gives ``openrouter/<id>``. Required without a
-                backend. With ``backend=GoogleCloud(...)`` it defaults to
-                ``'modelgarden'``; pass another name to use a different
-                namespace (for example, to run two regions or projects side by
-                side).
+                backend. Defaults to ``'modelgarden'`` with ``GoogleCloud(...)``
+                and ``'bedrock'`` with ``AmazonBedrock(...)``; pass another name
+                to use a different namespace (for example, to run two regions
+                side by side).
             base_url: The server's API base URL up to and including ``/v1``,
                 e.g. ``https://openrouter.ai/api/v1``; the SDK appends
-                ``/chat/completions``. Required without a backend. With
-                ``backend=GoogleCloud(...)`` it overrides the Model Garden endpoint.
+                ``/chat/completions``. Required without a backend. With a cloud
+                backend it overrides the derived endpoint.
             api_key: The server's key, or an async function that returns one
                 before each request (for a token that expires). ``None`` sends
                 no real key, for local servers. ``OPENAI_API_KEY`` is never
-                read. Not used with ``backend=GoogleCloud(...)``.
+                read. Not used with a cloud backend.
             client_options: Other ``AsyncOpenAI`` settings, such as
                 ``timeout``, ``max_retries``, ``default_headers``, or
                 ``http_client``.
-            backend: ``GoogleCloud(project=..., location=...)`` serves Model
-                Garden's OpenAI-compatible models with application default
-                credentials. Needs the ``google-cloud`` extra.
+            backend: ``GoogleCloud(...)`` serves Model Garden's OpenAI-compatible
+                models (needs the ``google-cloud`` extra); ``AmazonBedrock(...)``
+                serves Amazon Bedrock's OpenAI-compatible models (needs the
+                ``amazon-bedrock`` extra).
 
         Raises:
             ValueError: ``name`` or ``base_url`` missing without a backend, a
-                ``name`` that is empty or contains ``/``, or ``api_key`` with
-                ``GoogleCloud``.
-            TypeError: ``backend`` isn't a ``GoogleCloud``, or a
-                ``client_options`` key ``AsyncOpenAI`` doesn't take.
-            ImportError: ``backend=GoogleCloud(...)`` without the ``google-cloud`` extra.
+                ``name`` that is empty or contains ``/``, or ``api_key`` with a
+                cloud backend.
+            TypeError: ``backend`` isn't ``GoogleCloud``, ``AmazonBedrock``, or
+                ``None``, or a ``client_options`` key ``AsyncOpenAI`` doesn't
+                take or that the backend reserves.
+            ImportError: A cloud backend without its optional extra installed.
         """
         if backend is None:
             resolved_name = _validate_name(name)
@@ -196,14 +199,21 @@ class OpenAICompatible(Plugin):
             options.setdefault('api_key', _NO_KEY)
             self._server: _Server = _BaseUrlServer(options)
             self.name = resolved_name
-        else:
-            if not isinstance(backend, GoogleCloud):
-                raise TypeError(
-                    f'OpenAICompatible backend must be GoogleCloud(...) or None, got {type(backend).__name__}'
-                )
+        elif isinstance(backend, GoogleCloud):
             resolved_name = _validate_name(MODEL_GARDEN_NAME if name is None else name)
             self._server = GoogleCloudServer(backend, api_key=api_key, base_url=base_url, client_options=client_options)
             self.name = resolved_name
+        elif isinstance(backend, AmazonBedrock):
+            resolved_name = _validate_name(BEDROCK_NAME if name is None else name)
+            self._server = AmazonBedrockServer(
+                backend, api_key=api_key, base_url=base_url, client_options=client_options
+            )
+            self.name = resolved_name
+        else:
+            raise TypeError(
+                f'OpenAICompatible backend must be GoogleCloud(...), AmazonBedrock(...), or None, '
+                f'got {type(backend).__name__}'
+            )
         self._list_actions_cache: list[Action] | None = None
 
     def model(self, name: str, *, config: OpenAIConfig | None = None) -> ModelRef[OpenAIConfig]:

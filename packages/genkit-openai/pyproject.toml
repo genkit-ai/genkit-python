@@ -58,6 +58,8 @@ version = "0.14.0"
 [project.optional-dependencies]
 # OpenAICompatible(backend=GoogleCloud()): google-auth for application default credentials.
 google-cloud = ["google-auth[requests]>=2.14.1"]
+# OpenAICompatible(backend=AmazonBedrock()): boto3 and botocore for AWS SigV4 signing.
+amazon-bedrock = ["boto3>=1.37.24", "botocore>=1.37.24"]
 
 [project.urls]
 "Bug Tracker"   = "https://github.com/genkit-ai/genkit-python/issues"

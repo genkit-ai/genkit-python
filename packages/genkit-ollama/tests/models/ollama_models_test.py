@@ -34,10 +34,15 @@ from genkit.model import GenerationUsage, ModelConfig, ModelContext, ModelReques
 @pytest.mark.parametrize('streaming', [False, True])
 @pytest.mark.parametrize(
     ('done_reason', 'expected'),
-    [('stop', FinishReason.STOP), ('length', FinishReason.LENGTH), (None, None), ('unknown', None)],
+    [
+        ('stop', FinishReason.STOP),
+        ('length', FinishReason.LENGTH),
+        (None, FinishReason.UNKNOWN),
+        ('unknown', FinishReason.UNKNOWN),
+    ],
 )
 @pytest.mark.asyncio
-async def test_generate_finish_reason(streaming: bool, done_reason: str | None, expected: FinishReason | None) -> None:
+async def test_generate_finish_reason(streaming: bool, done_reason: str | None, expected: FinishReason) -> None:
     """Preserve the Ollama completion reason in the final model response."""
     final = ollama_api.ChatResponse(
         done=True,

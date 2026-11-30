@@ -409,7 +409,11 @@ class OllamaModel:
                 role=Role.MODEL,
                 content=content,
             ),
-            finish_reason=_FINISH_REASONS.get(api_response.done_reason or '') if api_response else None,
+            finish_reason=(
+                _FINISH_REASONS.get(api_response.done_reason or '', FinishReason.UNKNOWN)
+                if api_response
+                else FinishReason.UNKNOWN
+            ),
             usage=self.get_usage_info(
                 basic_generation_usage=basic_generation_usage,
                 api_response=api_response,

@@ -87,7 +87,7 @@ class OllamaEmbedder:
         """
         if client is None:
             client = self._get_client()
-        input_raw = ['\n'.join(part.text for part in doc.content if part.text is not None) for doc in request.input]
+        input_raw = [doc.text for doc in request.input]
         try:
             response = await client.embed(
                 model=self.model,

@@ -83,7 +83,7 @@ class TestOllamaEmbedderEmbed(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response, EmbedResponse(embeddings=[Embedding(embedding=[0.0]), Embedding(embedding=[1.0])]))
         self.mock_ollama_client_instance.embed.assert_awaited_once_with(
             model='test-embed-model',
-            input=['doc1_part1\ndoc1_part2', 'doc2_part1'],
+            input=['doc1_part1doc1_part2', 'doc2_part1'],
         )
 
     async def test_embed_empty_input(self) -> None:

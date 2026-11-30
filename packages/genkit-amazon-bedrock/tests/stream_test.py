@@ -336,7 +336,7 @@ async def test_reasoning_without_text_or_signature_is_dropped() -> None:
     ctx, _ = streaming_ctx()
 
     response = await consume_converse_stream(
-        events(text_delta(0, 'answer'), message_stop('end_turn')),
+        events(reasoning_delta(0, {'text': ''}), text_delta(1, 'answer'), message_stop('end_turn')),
         text_request(),
         ctx,
     )

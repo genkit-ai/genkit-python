@@ -36,6 +36,7 @@ from anthropic import (
     APIStatusError,
     APITimeoutError,
     AsyncAnthropic,
+    AsyncAnthropicBedrock,
     AsyncAnthropicVertex,
 )
 from anthropic.types import Message as AnthropicMessage
@@ -61,7 +62,7 @@ DEFAULT_MAX_OUTPUT_TOKENS = 4096
 TASK_BUDGET_BETA = 'task-budgets-2026-03-13'
 
 # Every SDK client AnthropicModel sends through; they share messages and beta.messages.
-ClaudeClient: TypeAlias = AsyncAnthropic | AsyncAnthropicVertex
+ClaudeClient: TypeAlias = AsyncAnthropic | AsyncAnthropicVertex | AsyncAnthropicBedrock
 
 
 class _ModelDumpable(Protocol):
@@ -602,8 +603,20 @@ class AnthropicModel:
 
         active_client = cast(Any, client or self.client)
         messages_client = active_client.beta.messages if use_beta else active_client.messages
+        stream_params = params
+        if use_beta and not hasattr(messages_client, 'stream'):
+            # AsyncAnthropicBedrock.beta.messages exposes create() only, not stream().
+            # Its _prepare_options() turns the anthropic-beta header into the body's
+            # anthropic_beta field on messages.stream().
+            stream_params = dict(params)
+            betas = stream_params.pop('betas', None)
+            if betas:
+                headers = dict(stream_params.get('extra_headers') or {})
+                headers['anthropic-beta'] = ','.join(str(beta) for beta in betas)
+                stream_params['extra_headers'] = headers
+            messages_client = active_client.messages
 
-        async with messages_client.stream(**params) as stream:
+        async with messages_client.stream(**stream_params) as stream:
             async for chunk in stream:
                 if chunk.type == 'content_block_start' and hasattr(chunk, 'content_block'):
                     block = chunk.content_block

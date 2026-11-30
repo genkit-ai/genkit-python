@@ -172,6 +172,10 @@ wheels = [
 ]
 
 [package.optional-dependencies]
+bedrock = [
+    { name = "boto3" },
+    { name = "botocore" },
+]
 vertex = [
     { name = "google-auth", extra = ["requests"] },
 ]
@@ -1736,6 +1740,9 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
+amazon-bedrock = [
+    { name = "anthropic", extra = ["bedrock"] },
+]
 google-cloud = [
     { name = "anthropic", extra = ["vertex"] },
 ]
@@ -1743,10 +1750,11 @@ google-cloud = [
 [package.metadata]
 requires-dist = [
     { name = "anthropic", specifier = ">=0.96.0,<1" },
+    { name = "anthropic", extras = ["bedrock"], marker = "extra == 'amazon-bedrock'", specifier = ">=0.96.0,<1" },
     { name = "anthropic", extras = ["vertex"], marker = "extra == 'google-cloud'", specifier = ">=0.96.0,<1" },
     { name = "genkit", editable = "packages/genkit" },
 ]
-provides-extras = ["google-cloud"]
+provides-extras = ["google-cloud", "amazon-bedrock"]
 
 [[package]]
 name = "genkit-django"

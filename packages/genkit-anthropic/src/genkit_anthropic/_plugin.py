@@ -26,6 +26,7 @@ from genkit.plugin_api import (
     ActionKind,
     Plugin,
 )
+from genkit_anthropic._amazon_bedrock import AmazonBedrock, AmazonBedrockBackend
 from genkit_anthropic._anthropic_api import AnthropicApiBackend
 from genkit_anthropic._backend import Backend
 from genkit_anthropic._config import AnthropicConfig
@@ -40,7 +41,7 @@ ANTHROPIC_PLUGIN_NAME = 'anthropic'
 
 
 def _backend_for(
-    config: GoogleCloud | None,
+    config: GoogleCloud | AmazonBedrock | None,
     *,
     api_key: str | None,
     base_url: str | None,
@@ -48,20 +49,24 @@ def _backend_for(
 ) -> Backend[ClaudeClient]:
     """Turn the public ``backend=`` value into the backend that serves the models.
 
-    ``GoogleCloud`` is the public choice; ``GoogleCloudBackend`` implements it.
-    This is the only place a backend is picked; past it, the plugin treats
-    every backend the same.
+    ``GoogleCloud`` and ``AmazonBedrock`` are the public choices; their
+    ``*Backend`` classes implement them. This is the only place a backend is
+    picked; past it, the plugin treats every backend the same.
 
     Every backend takes the same arguments and rejects the ones it can't use.
 
     Raises:
-        TypeError: ``backend`` isn't ``None`` or a ``GoogleCloud``.
+        TypeError: ``backend`` isn't ``None``, ``GoogleCloud``, or ``AmazonBedrock``.
     """
     if config is None:
         return AnthropicApiBackend(api_key=api_key, base_url=base_url, client_options=client_options)
-    if not isinstance(config, GoogleCloud):
-        raise TypeError(f'Anthropic backend must be GoogleCloud(...) or None, got {type(config).__name__}')
-    return GoogleCloudBackend(config, api_key=api_key, base_url=base_url, client_options=client_options)
+    if isinstance(config, GoogleCloud):
+        return GoogleCloudBackend(config, api_key=api_key, base_url=base_url, client_options=client_options)
+    if isinstance(config, AmazonBedrock):
+        return AmazonBedrockBackend(config, api_key=api_key, base_url=base_url, client_options=client_options)
+    raise TypeError(
+        f'Anthropic backend must be GoogleCloud(...), AmazonBedrock(...), or None, got {type(config).__name__}'
+    )
 
 
 # Only this plugin's namespace. A vertexai/ paste is a different name —
@@ -126,7 +131,7 @@ class Anthropic(Plugin):
         base_url: str | None = None,
         api_version: Literal['stable', 'beta'] | None = None,
         client_options: Mapping[str, Any] | None = None,
-        backend: GoogleCloud | None = None,
+        backend: GoogleCloud | AmazonBedrock | None = None,
     ) -> None:
         """Initializes Anthropic plugin with given configuration.
 
@@ -140,38 +145,41 @@ class Anthropic(Plugin):
             # 2. Claude on Google Cloud, billed to your project (application default credentials)
             Anthropic(backend=GoogleCloud(project='bistro-prod'))
 
-            # 3. Refs, config and .prompt files don't change between the two
-            await ai.generate(model=Anthropic.claude('claude-sonnet-5-5'), prompt='Suggest a dish.')
+            # 3. Claude on Amazon Bedrock, billed to your AWS account
+            Anthropic(backend=AmazonBedrock(region='us-east-1'))
             ```
 
         Args:
             api_key: Anthropic API key. Defaults to ``ANTHROPIC_API_KEY``. Not
-                used with ``backend=GoogleCloud(...)``.
+                used with ``backend=GoogleCloud(...)`` or ``backend=AmazonBedrock(...)``.
             base_url: Anthropic API origin with no ``/v1`` suffix, e.g.
                 ``https://claude-proxy.example.com``; the SDK appends
                 ``/v1/messages``. Defaults to ``ANTHROPIC_BASE_URL``, then the
                 public API. A value ending in ``/v1`` raises. With
-                ``backend=GoogleCloud(...)`` it overrides the Google Cloud endpoint.
+                ``backend=GoogleCloud(...)`` or ``backend=AmazonBedrock(...)``
+                it overrides the cloud endpoint.
             api_version: Default API surface unless overridden by per-request
                 config. An explicit config ``apiVersion`` always takes
                 precedence. Defaults to stable.
             client_options: Other SDK client settings, such as ``timeout``,
                 ``max_retries``, ``default_headers``, or ``http_client``
-                (``AsyncAnthropic``, or ``AsyncAnthropicVertex`` with
-                ``backend=GoogleCloud(...)``).
+                (``AsyncAnthropic``, ``AsyncAnthropicVertex`` with
+                ``backend=GoogleCloud(...)``, or ``AsyncAnthropicBedrock`` with
+                ``backend=AmazonBedrock(...)``).
             backend: Where the models are served. ``None`` (the default) is the
-                Anthropic API; ``GoogleCloud(project=..., location=...)``
-                serves them from Google Cloud with application default
-                credentials. Needs the ``google-cloud`` extra.
+                Anthropic API; ``GoogleCloud(...)`` serves them from Google
+                Cloud (needs the ``google-cloud`` extra); ``AmazonBedrock(...)``
+                serves them from Amazon Bedrock Runtime (needs the
+                ``amazon-bedrock`` extra).
 
         Raises:
             ValueError: If ``api_version`` is not ``'stable'``, ``'beta'``, or
                 ``None``, the base URL ends in ``/v1``, or ``api_key`` is
-                passed with ``backend=GoogleCloud(...)``.
-            TypeError: If ``backend`` isn't a ``GoogleCloud``, or
-                ``client_options`` has a key the SDK client doesn't take or
-                repeats ``api_key`` or ``base_url``.
-            ImportError: ``backend=GoogleCloud(...)`` without the ``google-cloud`` extra.
+                passed with a cloud backend.
+            TypeError: If ``backend`` isn't ``GoogleCloud``, ``AmazonBedrock``,
+                or ``None``, or ``client_options`` has a key the SDK client
+                doesn't take or repeats ``api_key`` or ``base_url``.
+            ImportError: A cloud backend without its optional extra installed.
         """
         if api_version not in (None, 'stable', 'beta'):
             raise ValueError("api_version must be 'stable', 'beta', or None")
@@ -264,6 +272,8 @@ class Anthropic(Plugin):
             model_ids = await self._backend.list_model_ids()
         except Exception as e:
             logger.warning('Failed to list Anthropic models, using static model list', error=str(e))
+            if not self._backend.include_static_catalog:
+                return []
             return [self._create_model_action(model_id) for model_id in SUPPORTED_ANTHROPIC_MODELS]
 
         seen: set[str] = set()
@@ -272,10 +282,11 @@ class Anthropic(Plugin):
             if model_id and model_id not in seen:
                 seen.add(model_id)
                 ordered_ids.append(model_id)
-        for model_id in SUPPORTED_ANTHROPIC_MODELS:
-            if model_id not in seen:
-                seen.add(model_id)
-                ordered_ids.append(model_id)
+        if self._backend.include_static_catalog:
+            for model_id in SUPPORTED_ANTHROPIC_MODELS:
+                if model_id not in seen:
+                    seen.add(model_id)
+                    ordered_ids.append(model_id)
 
         actions = [self._create_model_action(model_id) for model_id in ordered_ids]
         self._list_actions_cache = actions

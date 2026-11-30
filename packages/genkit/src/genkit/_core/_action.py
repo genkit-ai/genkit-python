@@ -26,7 +26,8 @@ import re
 import sys
 import time
 import types
-from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
 from dataclasses import dataclass
 from typing import (
@@ -72,6 +73,7 @@ from genkit._core._model import (
     ModelRequest,
     ModelResponse,
     ModelResponseChunk,
+    augment_with_context,
     config_type_path,
     declared_config_type,
     reject_config_api_key,
@@ -84,7 +86,7 @@ from genkit._core._telemetry._instrumentation import (
     run_in_new_span,
     to_json_attr,
 )
-from genkit._core._typing import ActionMetadata, EmbedResponse
+from genkit._core._typing import ActionMetadata, EmbedResponse, GenerationUsage
 
 # =============================================================================
 # Span attribute types and tracing helpers
@@ -346,6 +348,7 @@ def parse_plugin_name_from_action_name(name: str) -> str | None:
 #   async def ping(ctx: FlowContext) -> str: ...                      # no input
 #
 # Rules for the function:
+#   - Input and context are regular parameters: no '/', no '*', no *args or **kwargs.
 #   - The context is the parameter annotated ActionContext or a subclass
 #     (FlowContext, ToolContext, ModelContext, AgentContext).
 #   - Any other parameter is the input, so there's only one. Put more fields
@@ -448,27 +451,32 @@ def find_input_and_context(
 ) -> ActionParams:
     """Find ``fn``'s input and run-context parameters, or raise a TypeError saying how to fix it.
 
-    ``hints`` is ``resolve_type_hints(fn)``. ``*args`` and ``**kwargs`` are ignored.
+    ``hints`` is ``resolve_type_hints(fn)``.
     """
     owner = describe_action(kind, name)
     context_class = _public_context_name(context_kind if context_kind is not None else kind)
 
-    params = [
-        p
-        for p in signature_of(fn).parameters.values()
-        if p.kind not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
-    ]
+    params = list(signature_of(fn).parameters.values())
 
     for p in params:
+        # Genkit passes only the input and context, by name, so *args and
+        # **kwargs would never receive anything. A decorator without
+        # functools.wraps is the usual source: the fn would run with no input.
+        if p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
+            star = '*' if p.kind is inspect.Parameter.VAR_POSITIONAL else '**'
+            raise TypeError(
+                f'{owner} takes {star}{p.name}, but Genkit passes only the input and context. '
+                'Remove it, or if a decorator added it, apply functools.wraps in the decorator.'
+            )
         if p.kind is inspect.Parameter.POSITIONAL_ONLY:
             raise TypeError(
                 f"{owner} parameter '{p.name}' is positional-only, but Genkit passes the input "
                 "and context by name. Remove the '/' from the signature."
             )
-        # Genkit could pass it by name, but the flow and tool overloads only
-        # model one input and one context as regular parameters, so a
-        # keyword-only one fails the type check at the decorator. Raise here
-        # too, so runtime agrees.
+        # Every action kind takes at most one input and one context as regular
+        # parameters. A required `*, ctx` fails the handler overloads, and a
+        # defaulted one (`*, ctx: FlowContext | None = None`) still matches
+        # `Callable[[InputT], ...]` statically, so reject both here.
         if p.kind is inspect.Parameter.KEYWORD_ONLY:
             raise TypeError(
                 f"{owner} parameter '{p.name}' is keyword-only. Take the input and context as "
@@ -937,6 +945,39 @@ _inside_action: ContextVar[bool] = ContextVar('inside_action', default=False)
 # flow the tool calls has to reach generate's tool loop as an Interrupt, so only
 # an action with no tool above it turns one into an error.
 _inside_tool: ContextVar[bool] = ContextVar('inside_tool', default=False)
+
+# Every model action reports its usage here when it returns, so generate can
+# total the calls made under it however they were reached: the turn loop, a
+# Retry calling next() again, a Fallback calling the backup model directly, or
+# a nested generate inside a tool.
+_usage_sink: ContextVar[Callable[[GenerationUsage], None] | None] = ContextVar('genkit_usage_sink', default=None)
+
+
+@contextmanager
+def collect_model_usage(add: Callable[[GenerationUsage], None]) -> Iterator[None]:
+    """Send the usage of every model call made inside this block to ``add``.
+
+    An enclosing collector (the generate whose tool started this one) still
+    gets each usage too.
+    """
+    outer = _usage_sink.get()
+
+    def sink(usage: GenerationUsage) -> None:
+        add(usage)
+        if outer is not None:
+            outer(usage)
+
+    token = _usage_sink.set(sink)
+    try:
+        yield
+    finally:
+        _usage_sink.reset(token)
+
+
+def _report_model_usage(response: object) -> None:
+    sink = _usage_sink.get()
+    if sink is not None and isinstance(response, ModelResponse) and response.usage is not None:
+        sink(response.usage)
 
 
 def _request_error(error: GenkitError) -> GenkitError:
@@ -1412,6 +1453,17 @@ class Action(Generic[InputT, OutputT, ChunkT, InitT]):
                 reject_config_api_key(_request_config(input))
             input = self._layer_config_defaults(input)
             input = self._validate_input(input)
+            # docs= become a context part on the last user message here, in
+            # the model action, after every wrap_model has run. A middleware
+            # that clears request.docs keeps them from the model, and a model
+            # called directly (Fallback's backup, a judge) still gets them.
+            # No-op when the message already carries a rendered context part.
+            if (
+                self._kind in (ActionKind.MODEL, ActionKind.BACKGROUND_MODEL)
+                and isinstance(input, ModelRequest)
+                and input.docs
+            ):
+                input = cast(InputT, augment_with_context(input))
         init = self._validate_init(init)
 
         if context is None:
@@ -1434,12 +1486,15 @@ class Action(Generic[InputT, OutputT, ChunkT, InitT]):
         )
 
         try:
-            return await self._run_with_telemetry(
+            result = await self._run_with_telemetry(
                 input,
                 action_ctx,
                 on_trace_start,
                 telemetry_labels,
             )
+            if self._kind == ActionKind.MODEL:
+                _report_model_usage(result.response)
+            return result
 
         finally:
             _inside_action.reset(inside_token)

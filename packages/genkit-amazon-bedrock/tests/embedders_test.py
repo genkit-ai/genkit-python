@@ -685,6 +685,83 @@ async def test_cancelling_the_caller_stops_the_rest_of_the_batch() -> None:
     assert transport.started == started_when_cancelled
 
 
+class HangingTransport:
+    """Never answers, and counts the calls that started and were cancelled."""
+
+    def __init__(self) -> None:
+        self.started = 0
+        self.cancelled = 0
+        self.saturated = asyncio.Event()
+
+    async def invoke_model(self, **kwargs: Any) -> dict[str, Any]:
+        self.started += 1
+        if self.started >= EMBED_CONCURRENCY_LIMIT:
+            self.saturated.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            self.cancelled += 1
+            raise
+        raise AssertionError('unreachable')
+
+
+@pytest.mark.asyncio
+async def test_cancelling_the_caller_cancels_the_calls_in_flight() -> None:
+    transport = HangingTransport()
+    embedder = BedrockEmbedder(model_id=TITAN_TEXT, transport=transport)
+    documents = [text_doc(f'doc {i}') for i in range(50)]
+    task = asyncio.create_task(embedder.embed(EmbedRequest(input=documents)))
+    await asyncio.wait_for(transport.saturated.wait(), timeout=5)
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert transport.started == EMBED_CONCURRENCY_LIMIT
+    assert transport.cancelled == EMBED_CONCURRENCY_LIMIT
+
+
+@pytest.mark.asyncio
+async def test_a_caller_timeout_raises_timeout_and_starts_no_more_calls() -> None:
+    transport = HangingTransport()
+    documents = [text_doc(f'doc {i}') for i in range(50)]
+
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(embed(TITAN_TEXT, transport, documents), timeout=0.05)
+
+    assert transport.started == EMBED_CONCURRENCY_LIMIT
+    assert transport.cancelled == EMBED_CONCURRENCY_LIMIT
+
+
+@pytest.mark.asyncio
+async def test_an_error_raised_while_cancelling_does_not_hide_the_real_failure() -> None:
+    class CleanupFailingTransport:
+        async def invoke_model(self, **kwargs: Any) -> dict[str, Any]:
+            text = json.loads(kwargs['body'])['inputText']
+            if text == 'bad':
+                raise ClientError({'Error': {'Code': 'ValidationException', 'Message': text}}, 'InvokeModel')
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                raise RuntimeError('cleanup failed') from None
+            raise AssertionError('unreachable')
+
+    with pytest.raises(GenkitError, match='document 1'):
+        await embed(TITAN_TEXT, CleanupFailingTransport(), [text_doc('hangs'), text_doc('bad')])
+
+
+@pytest.mark.asyncio
+async def test_a_call_that_raises_cancelled_error_is_not_returned_as_a_vector() -> None:
+    class SelfCancellingTransport:
+        async def invoke_model(self, **kwargs: Any) -> dict[str, Any]:
+            if json.loads(kwargs['body'])['inputText'] == 'cancels':
+                raise asyncio.CancelledError
+            return titan_response([1.0])
+
+    with pytest.raises(asyncio.CancelledError):
+        await embed(TITAN_TEXT, SelfCancellingTransport(), [text_doc('ok'), text_doc('cancels')])
+
+
 def test_the_semaphore_is_built_per_call_not_per_module() -> None:
     # A module-level semaphore binds to the first loop that has to wait on it,
     # and the Dev UI reflection server runs a second one. This needs more

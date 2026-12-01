@@ -18,7 +18,6 @@
 
 import asyncio
 import functools
-import inspect
 import sys
 import weakref
 from collections.abc import Callable
@@ -47,11 +46,6 @@ _ACTIVE_CANCEL_QUEUE: list[tuple['_UnchainedWaiter', Any]] | None = None
 # cancel counts for tasks cancelled via `await_unchained` so `cancelling()` and
 # `uncancel()` behave consistently across Python 3.10 and 3.11+.
 _PY310_CANCELLING: weakref.WeakKeyDictionary[asyncio.Task[Any], int] = weakref.WeakKeyDictionary()
-
-
-def is_async_callable(func: object) -> bool:
-    """Return True for ``async def`` functions and instances whose ``__call__`` is ``async def``."""
-    return inspect.iscoroutinefunction(func) or inspect.iscoroutinefunction(type(func).__call__)
 
 
 def uncancel(task: asyncio.Task[Any] | None) -> int:

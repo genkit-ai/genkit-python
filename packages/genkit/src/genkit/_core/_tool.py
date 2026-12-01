@@ -35,9 +35,9 @@ from genkit._core._action import (
     DefaultInputCtxFn,
     DefaultInputFn,
     get_func_description,
+    is_async_callable,
     resolve_type_hints,
 )
-from genkit._core._compat import is_async_callable
 from genkit._core._error import ErrorReason, GenkitError
 from genkit._core._model import (
     MultipartToolResponse,

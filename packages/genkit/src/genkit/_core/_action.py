@@ -50,7 +50,7 @@ from pydantic.errors import PydanticInvalidForJsonSchema, PydanticSchemaGenerati
 from typing_extensions import Never, Self, TypeVar
 
 from genkit._core._channel import Channel, CloseableQueue, StoppableStream, _stop_scope
-from genkit._core._compat import StrEnum, is_async_callable
+from genkit._core._compat import StrEnum
 from genkit._core._config_check import (
     check_config_json_schema,
     check_config_values,
@@ -657,6 +657,11 @@ def json_schema_for(
 # function in a file with `from __future__ import annotations`. These helpers
 # keep such a name as a string instead of failing, so the rest still resolves.
 # -----------------------------------------------------------------------------
+
+
+def is_async_callable(fn: object) -> bool:
+    """Return True for ``async def`` functions and instances whose ``__call__`` is ``async def``."""
+    return inspect.iscoroutinefunction(fn) or inspect.iscoroutinefunction(type(fn).__call__)
 
 
 def signature_of(fn: Callable[..., object]) -> inspect.Signature:

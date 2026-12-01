@@ -35,9 +35,9 @@ from genkit._core._action import (
     ActionContext,
     ActionKind,
     get_current_context,
+    is_async_callable,
     set_action_name,
 )
-from genkit._core._compat import is_async_callable
 from genkit._core._error import ErrorReason, GenkitError, StatusName
 from genkit._core._operation import Operation
 from genkit._core._schema import fixed_json_schema

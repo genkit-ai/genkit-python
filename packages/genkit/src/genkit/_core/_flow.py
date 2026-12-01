@@ -36,8 +36,8 @@ from genkit._core._action import (
     OutputT,
     get_func_description,
     input_has_default,
+    is_async_callable,
 )
-from genkit._core._compat import is_async_callable
 from genkit._core._registry import Registry
 
 _FlowInputT = TypeVar('_FlowInputT')

@@ -30,6 +30,7 @@ from pydantic.alias_generators import to_camel
 from typing_extensions import Never
 
 from genkit._core._action import Action, ActionContext, ActionKind
+from genkit._core._compat import is_async_callable
 from genkit._core._logger import get_logger
 from genkit._core._registry import Registry
 from genkit._core._schema import to_json_schema
@@ -163,7 +164,7 @@ class Evaluator(Action[EvaluatorRequest, EvalResponse, Never]):
         metadata: dict[str, object] | None = None,
         description: str | None = None,
     ) -> None:
-        if not inspect.iscoroutinefunction(fn):
+        if not is_async_callable(fn):
             raise TypeError(f"Action handlers must be async functions. Got sync function for '{name}'.")
 
         evaluator_meta = _evaluator_metadata(name, display_name, definition, is_billed, config_schema, metadata)
@@ -273,7 +274,7 @@ class BatchEvaluator(Action[EvaluatorRequest, EvalResponse, Never]):
         metadata: dict[str, object] | None = None,
         description: str | None = None,
     ) -> None:
-        if not inspect.iscoroutinefunction(fn):
+        if not is_async_callable(fn):
             raise TypeError(f"Action handlers must be async functions. Got sync function for '{name}'.")
 
         evaluator_meta = _evaluator_metadata(name, display_name, definition, is_billed, config_schema, metadata)

@@ -188,3 +188,33 @@ async def test_bare_action_from_resolve_still_works() -> None:
 
     assert check is video.check_action
     assert ai._registry.registered_action(ActionKind.BACKGROUND_MODEL, 'routing/bistro-video') is None
+
+
+@pytest.mark.asyncio
+async def test_background_model_accepts_async_callable_instances() -> None:
+    """BackgroundModel start and check handlers accept async callable instances and reject sync ones."""
+
+    class AsyncStart:
+        async def __call__(self, request: ModelRequest, ctx: ModelContext) -> Operation:
+            return Operation(id='job-1', done=False)
+
+    class AsyncCheck:
+        async def __call__(self, op: Operation, ctx: ModelContext) -> Operation:
+            return Operation(
+                id=op.id,
+                done=True,
+                output=ModelResponse(message=Message(role=Role.MODEL, content=[Part.from_text('done')])),
+            )
+
+    class SyncStart:
+        def __call__(self, request: ModelRequest, ctx: ModelContext) -> Operation:
+            return Operation(id='job-1', done=False)
+
+    model = BackgroundModel('callable-video', start=AsyncStart(), check=AsyncCheck())
+    started = await model.start(ModelRequest(messages=[Message(role=Role.USER, content=[Part.from_text('go')])]))
+    assert started.id == 'job-1'
+    checked = await model.check(started)
+    assert checked.done is True
+
+    with pytest.raises(TypeError, match='Action handlers must be async functions'):
+        BackgroundModel('sync-video', start=SyncStart(), check=AsyncCheck())  # type: ignore[arg-type]

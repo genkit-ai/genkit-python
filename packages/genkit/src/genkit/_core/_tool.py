@@ -18,7 +18,6 @@
 
 from __future__ import annotations
 
-import inspect
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from types import UnionType
@@ -38,6 +37,7 @@ from genkit._core._action import (
     get_func_description,
     resolve_type_hints,
 )
+from genkit._core._compat import is_async_callable
 from genkit._core._error import ErrorReason, GenkitError
 from genkit._core._model import (
     MultipartToolResponse,
@@ -401,8 +401,7 @@ class Tool(Action[InputT, OutputT, ChunkT, None]):
             ephemeral = Tool(lookup_price, name='lookup_price')
             res = await ai.generate(prompt='Price of SKU-1?', tools=[ephemeral])
         """
-        # A callable instance with `async def __call__` is async too.
-        if not (inspect.iscoroutinefunction(func) or inspect.iscoroutinefunction(type(func).__call__)):
+        if not is_async_callable(func):
             raise TypeError(f'Tool function must be async. Got sync function: {getattr(func, "__name__", repr(func))}')
         tool_name = name if name is not None else getattr(func, '__name__', None)
         if tool_name is None:

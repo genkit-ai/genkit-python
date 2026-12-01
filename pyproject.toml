@@ -72,7 +72,7 @@ lint = [
   "pyright>=1.1.392,<2",
   "pysentry-rs>=0.3.14,<1",
   "ruff>=0.9,<1",
-  "setuptools>=75.0.0,<82", # Required by liccheck (provides pkg_resources, removed in setuptools 82+)
+  "setuptools>=75.0.0,<85", # Required by liccheck (provides pkg_resources, removed in setuptools 82+)
   "strenum>=0.4.15,<1",     # pyright targets 3.10, so it resolves genkit's `< 3.11` StrEnum import.
   "ty>=0.0.1,<1",
   # ty checks samples/, so their third-party imports must resolve here.

@@ -43,7 +43,7 @@ classifiers = [
   "Typing :: Typed",
   "License :: OSI Approved :: Apache Software License",
 ]
-dependencies = ["genkit>=0.14.0,<2", "anthropic>=0.96.0,<1"]
+dependencies = ["genkit>=0.14.0,<2", "anthropic>=0.98.0,<1"]
 description = "Claude on Genkit"
 keywords = [
   "genkit",
@@ -58,9 +58,9 @@ version = "0.14.0"
 
 [project.optional-dependencies]
 # Anthropic(backend=GoogleCloud()): google-auth for application default credentials.
-google-cloud = ["anthropic[vertex]>=0.96.0,<1"]
+google-cloud = ["anthropic[vertex]>=0.98.0,<1"]
 # Anthropic(backend=AmazonBedrock()): boto3 and botocore for AWS SigV4 signing.
-amazon-bedrock = ["anthropic[bedrock]>=0.96.0,<1"]
+amazon-bedrock = ["anthropic[bedrock]>=0.98.0,<1"]
 
 [project.urls]
 "Bug Tracker"   = "https://github.com/genkit-ai/genkit-python/issues"

@@ -54,6 +54,19 @@ fmt:
 test:
     uv run --directory "{{ py_dir }}" pytest .
 
+# Run tests at oldest declared pyproject.toml floors (restores uv.lock on exit).
+test-min-deps *ARGS:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd "{{ py_dir }}"
+    lock_backup="$(mktemp)"
+    cp uv.lock "$lock_backup"
+    restore() { mv "$lock_backup" uv.lock && uv sync --frozen --quiet; }
+    trap restore EXIT
+    uv lock --resolution lowest-direct
+    uv sync --frozen
+    uv run --no-sync pytest {{ ARGS }}
+
 # Run tests across multiple Python versions (3.10–3.14) with nox.
 test-nox:
     uv run --directory "{{ py_dir }}" nox

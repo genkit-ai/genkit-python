@@ -110,19 +110,29 @@ def _client_kwargs(
     base_url: str | None,
     client_options: Mapping[str, Any] | None,
     plugin: str = 'OpenAI',
+    reserved: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     """Merge the typed settings into ``client_options`` for ``AsyncOpenAI``.
 
+    Args:
+        api_key: Typed ``api_key`` argument; None means unset.
+        base_url: Typed ``base_url`` argument; None means unset.
+        client_options: Caller's ``client_options`` mapping.
+        plugin: Plugin name for error messages.
+        reserved: Constructor keys the backend owns itself, so callers can't set them.
+
     Raises:
-        TypeError: A ``client_options`` key ``AsyncOpenAI`` doesn't take, or
-            ``api_key``/``base_url`` given both as an argument and in ``client_options``.
+        TypeError: A ``client_options`` key ``AsyncOpenAI`` doesn't take (or that
+            the backend reserves), or ``api_key``/``base_url`` given both as an
+            argument and in ``client_options``.
     """
+    allowed = _CLIENT_OPTION_KEYS - reserved
     options = dict(client_options or {})
     for key in options:
-        if key not in _CLIENT_OPTION_KEYS:
+        if key not in allowed:
             raise TypeError(
                 f'{plugin} got an unexpected client_options key {key!r}; '
-                f'AsyncOpenAI accepts {", ".join(sorted(k for k in _CLIENT_OPTION_KEYS if not k.startswith("_")))}'
+                f'AsyncOpenAI accepts {", ".join(sorted(k for k in allowed if not k.startswith("_")))}'
             )
     for name, value in (('api_key', api_key), ('base_url', base_url)):
         if value is None:

@@ -1577,8 +1577,8 @@ google-cloud = [
 
 [package.metadata]
 requires-dist = [
-    { name = "boto3", marker = "extra == 'amazon-bedrock'", specifier = ">=1.37.24" },
-    { name = "botocore", marker = "extra == 'amazon-bedrock'", specifier = ">=1.37.24" },
+    { name = "boto3", marker = "extra == 'amazon-bedrock'", specifier = ">=1.37.24,<2" },
+    { name = "botocore", marker = "extra == 'amazon-bedrock'", specifier = ">=1.37.24,<2" },
     { name = "genkit", editable = "packages/genkit" },
     { name = "google-auth", extras = ["requests"], marker = "extra == 'google-cloud'", specifier = ">=2.14.1" },
     { name = "openai", specifier = ">=1.106.0,<3" },

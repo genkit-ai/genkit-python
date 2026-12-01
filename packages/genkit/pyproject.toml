@@ -39,7 +39,7 @@ classifiers = [
   "License :: OSI Approved :: Apache Software License",
 ]
 dependencies = [
-  "pydantic>=2.11",
+  "pydantic>=2.11,<3",
   "jsonschema>=4.23.0",
   "partial-json-parser>=0.2.1.1.post5",
   "json5>=0.10.0",
@@ -88,8 +88,8 @@ middleware            = ["genkit-middleware>=0.14.0,<2"]
 otel                  = ["genkit-otel>=0.14.0,<2"]
 ollama                = ["genkit-ollama>=0.14.0,<2"]
 openai                = ["genkit-openai>=0.14.0,<2"]
-vertex-ai             = ["genkit-vertexai[anthropic,openai]>=0.14.0,<2"]
-vertexai              = ["genkit-vertexai[anthropic,openai]>=0.14.0,<2"]
+vertex-ai             = ["genkit-vertexai[anthropic,openai]>=0.14.0,<0.15"]
+vertexai              = ["genkit-vertexai[anthropic,openai]>=0.14.0,<0.15"]
 
 [project.urls]
 "Bug Tracker"   = "https://github.com/genkit-ai/genkit-python/issues"

@@ -28,7 +28,9 @@ from pytest_mock import MockerFixture
 from genkit import Message, Part, Role
 from genkit.model import ModelContext, ModelRequest
 
-SIG = b'opaque-signature'
+# Encodes with '+' and '/' in standard base64 ('+//+b3BhcXVlLXNpZ25hdHVyZQ=='),
+# so round-trip tests exercise the standard alphabet (not just alphanumeric bytes).
+SIG = b'\xfb\xff\xfeopaque-signature'
 
 
 @pytest.mark.asyncio

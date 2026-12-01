@@ -21,7 +21,7 @@ import enum
 import inspect
 import os
 import re
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, Literal, TypeAlias, cast
 
 from openai import APIError, AsyncOpenAI
@@ -94,32 +94,169 @@ from genkit_openai._typing import OpenAIConfig
 # tenant key runs under the tenant's own account, so these are not copied.
 _PLUGIN_ACCOUNT_HEADERS = frozenset({'openai-organization', 'openai-project'})
 
+# The embeddings endpoint accepts at most 2048 inputs per request.
+_MAX_EMBED_INPUTS = 2048
+
 _CLIENT_OPTION_KEYS = frozenset(inspect.signature(AsyncOpenAI.__init__).parameters) - {'self'}
 
 
+# A static key, or an async function the SDK awaits before each request (e.g. a refreshed token).
+ApiKey: TypeAlias = str | Callable[[], Awaitable[str]]
+
+
 def _client_kwargs(
-    *, api_key: str | None, base_url: str | None, client_options: Mapping[str, Any] | None
+    *,
+    api_key: ApiKey | None,
+    base_url: str | None,
+    client_options: Mapping[str, Any] | None,
+    plugin: str = 'OpenAI',
+    reserved: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     """Merge the typed settings into ``client_options`` for ``AsyncOpenAI``.
 
+    Args:
+        api_key: Typed ``api_key`` argument; None means unset.
+        base_url: Typed ``base_url`` argument; None means unset.
+        client_options: Caller's ``client_options`` mapping.
+        plugin: Plugin name for error messages.
+        reserved: Constructor keys the backend owns itself, so callers can't set them.
+
     Raises:
-        TypeError: A ``client_options`` key ``AsyncOpenAI`` doesn't take, or
-            ``api_key``/``base_url`` given both as an argument and in ``client_options``.
+        TypeError: A ``client_options`` key ``AsyncOpenAI`` doesn't take (or that
+            the backend reserves), or ``api_key``/``base_url`` given both as an
+            argument and in ``client_options``.
     """
+    allowed = _CLIENT_OPTION_KEYS - reserved
     options = dict(client_options or {})
     for key in options:
-        if key not in _CLIENT_OPTION_KEYS:
+        if key not in allowed:
             raise TypeError(
-                f'OpenAI got an unexpected client_options key {key!r}; '
-                f'AsyncOpenAI accepts {", ".join(sorted(k for k in _CLIENT_OPTION_KEYS if not k.startswith("_")))}'
+                f'{plugin} got an unexpected client_options key {key!r}; '
+                f'AsyncOpenAI accepts {", ".join(sorted(k for k in allowed if not k.startswith("_")))}'
             )
     for name, value in (('api_key', api_key), ('base_url', base_url)):
         if value is None:
             continue
         if name in options:
-            raise TypeError(f'OpenAI got {name} both as an argument and in client_options; pass it once')
+            raise TypeError(f'{plugin} got {name} both as an argument and in client_options; pass it once')
         options[name] = value
     return options
+
+
+def _build_compatible_client(options: Mapping[str, Any]) -> AsyncOpenAI:
+    """Build an ``AsyncOpenAI`` client without inheriting ambient OpenAI org/project env vars.
+
+    ``AsyncOpenAI`` reads ``OPENAI_ORG_ID`` and ``OPENAI_PROJECT_ID`` whenever
+    ``organization`` or ``project`` isn't passed, and sends ``OpenAI-Organization``
+    and ``OpenAI-Project`` headers. Clearing them unless explicitly passed keeps
+    OpenAI account headers off third-party and Google Cloud endpoints.
+    """
+    client = AsyncOpenAI(**options)
+    if options.get('organization') is None:
+        client.organization = None
+    if options.get('project') is None:
+        client.project = None
+    return client
+
+
+def _split_tenant_headers(default_headers: Mapping[str, str] | None) -> tuple[dict[str, str], bool]:
+    """Split ``default_headers`` into tenant-safe headers and whether ``Authorization`` is pinned."""
+    plugin_headers: dict[str, str] = dict(default_headers or {})
+    tenant_headers = {k: v for k, v in plugin_headers.items() if k.lower() not in _PLUGIN_ACCOUNT_HEADERS}
+    pins_authorization = any(k.lower() == 'authorization' for k in plugin_headers)
+    return tenant_headers, pins_authorization
+
+
+def _with_tenant_key(
+    client: AsyncOpenAI,
+    key: str,
+    *,
+    tenant_headers: Mapping[str, str],
+    pins_authorization: bool,
+    plugin: str = 'OpenAI',
+) -> AsyncOpenAI:
+    """Return a copy of ``client`` that authenticates as the tenant and nothing else.
+
+    The tenant's key picks its own organization and project, so the plugin's
+    ``organization``, ``project`` (including ``OPENAI_ORG_ID`` and
+    ``OPENAI_PROJECT_ID``) and the matching ``default_headers`` are left off.
+    ``base_url``, timeouts, retries and other headers carry over.
+    """
+    if pins_authorization:
+        raise GenkitError(
+            status='FAILED_PRECONDITION',
+            message=(
+                f"{plugin}(client_options={{'default_headers': ...}}) pins an Authorization header, which would "
+                'replace the context.secrets key. Drop that header to serve per-request keys.'
+            ),
+        )
+    tenant = client.with_options(api_key=key, set_default_headers=tenant_headers)
+    tenant.organization = None
+    tenant.project = None
+    return tenant
+
+
+async def embed_texts(client: AsyncOpenAI, model: str, request: EmbedRequest, *, mistral: bool) -> EmbedResponse:
+    """Call the embeddings endpoint for ``request`` and convert the reply.
+
+    Shared by ``OpenAI`` and ``OpenAICompatible``.
+
+    Args:
+        client: The client the call goes through, already carrying its key.
+        model: The id the server knows the embedder by.
+        request: The Genkit embed request.
+        mistral: Send Mistral's field names (``output_dimension``).
+
+    Raises:
+        GenkitError: INVALID_ARGUMENT for a non-int ``dimensions``, or the
+            mapped provider error.
+    """
+    texts = [''.join(part.text for part in doc.content if part.text) for doc in request.input]
+
+    # Get optional parameters (omit when None; OpenAI create() uses Omit, not None)
+    dimensions: int | None = None
+    encoding_format: Literal['float'] | None = None
+    dim_val = request.options.get('dimensions')
+    if dim_val is not None:
+        # bool is an int subclass, so True would otherwise pass as 1.
+        if not isinstance(dim_val, int) or isinstance(dim_val, bool):
+            raise GenkitError(
+                status='INVALID_ARGUMENT',
+                message=f'dimensions must be an int, got {dim_val!r}',
+            )
+        dimensions = dim_val
+    # 'base64' is deliberately not forwarded: the SDK sends base64 either
+    # way and only decodes the response when it was not asked explicitly.
+    if request.options.get('encodingFormat') == 'float':
+        encoding_format = 'float'
+
+    # Only set options go out; the SDK's sentinel for an unset one
+    # differs across the openai versions this package supports.
+    create_kwargs: dict[str, Any] = {}
+    if dimensions is not None:
+        if mistral:
+            # Mistral names it output_dimension and rejects dimensions.
+            # The SDK has no output_dimension kwarg, so it rides in extra_body.
+            create_kwargs['extra_body'] = {'output_dimension': dimensions}
+        else:
+            create_kwargs['dimensions'] = dimensions
+    if encoding_format is not None:
+        create_kwargs['encoding_format'] = encoding_format
+    # The embeddings endpoint rejects requests with more than
+    # _MAX_EMBED_INPUTS inputs, so large batches go out in chunks.
+    data: list[Any] = []
+    try:
+        for start in range(0, len(texts), _MAX_EMBED_INPUTS):
+            response = await client.embeddings.create(
+                model=model,
+                input=texts[start : start + _MAX_EMBED_INPUTS],
+                **create_kwargs,
+            )
+            data.extend(response.data)
+    except APIError as e:
+        reraise_openai_error(e)
+
+    return EmbedResponse(embeddings=[Embedding(embedding=item.embedding) for item in data])
 
 
 def _missing_key_error(env: str) -> GenkitError:
@@ -452,9 +589,7 @@ class OpenAI(Plugin):
         # OpenAI plugin and a Mistral one don't clash.
         self.name = MISTRAL_NAMESPACE if self._targets_mistral() else 'openai'
         self._plugin_api_key: str | None = options.get('api_key')
-        plugin_headers: dict[str, str] = dict(options.get('default_headers') or {})
-        self._tenant_headers = {k: v for k, v in plugin_headers.items() if k.lower() not in _PLUGIN_ACCOUNT_HEADERS}
-        self._pins_authorization = any(k.lower() == 'authorization' for k in plugin_headers)
+        self._tenant_headers, self._pins_authorization = _split_tenant_headers(options.get('default_headers'))
         self._list_actions_cache: list[Action] | None = None
         # Supports read from Mistral's /models capabilities, so a listed model
         # resolves with the info it was listed with.
@@ -639,18 +774,13 @@ class OpenAI(Plugin):
         project when the tenant is a member. ``base_url``, timeouts, retries
         and other headers carry over.
         """
-        if self._pins_authorization:
-            raise GenkitError(
-                status='FAILED_PRECONDITION',
-                message=(
-                    "OpenAI(client_options={'default_headers': ...}) pins an Authorization header, which would replace "
-                    'the context.secrets key. Drop that header to serve per-request keys.'
-                ),
-            )
-        tenant = client.with_options(api_key=key, set_default_headers=self._tenant_headers)
-        tenant.organization = None
-        tenant.project = None
-        return tenant
+        return _with_tenant_key(
+            client,
+            key,
+            tenant_headers=self._tenant_headers,
+            pins_authorization=self._pins_authorization,
+            plugin='OpenAI',
+        )
 
     def _embed_client(self, context: dict[str, Any]) -> AsyncOpenAI:
         """Same key order as models: ``context.secrets``, then the plugin key.
@@ -744,52 +874,8 @@ class OpenAI(Plugin):
 
         async def embed_fn(request: EmbedRequest, ctx: EmbedContext) -> EmbedResponse:
             """Embedder function that calls OpenAI embeddings API."""
-            # Extract text from document content
-            texts = []
-            for doc in request.input:
-                doc_text = ''.join(  # type: ignore[arg-type]
-                    part.text for part in doc.content if part.text is not None and part.text
-                )
-                texts.append(doc_text)
-
-            # Get optional parameters (omit when None; OpenAI create() uses Omit, not None)
-            dimensions: int | None = None
-            encoding_format: Literal['float'] | None = None
-            dim_val = request.options.get('dimensions')
-            if dim_val is not None:
-                # bool is an int subclass, so True would otherwise pass as 1.
-                if not isinstance(dim_val, int) or isinstance(dim_val, bool):
-                    raise GenkitError(
-                        status='INVALID_ARGUMENT',
-                        message=f'dimensions must be an int, got {dim_val!r}',
-                    )
-                dimensions = dim_val
-            # 'base64' is deliberately not forwarded: the SDK sends base64 either
-            # way and only decodes the response when it was not asked explicitly.
-            if request.options.get('encodingFormat') == 'float':
-                encoding_format = 'float'
-
-            # Only set options go out; the SDK's sentinel for an unset one
-            # differs across the openai versions this package supports.
             client = self._embed_client(ctx.context)
-            create_kwargs: dict[str, Any] = {}
-            if dimensions is not None:
-                if self._uses_mistral_names(client):
-                    # Mistral names it output_dimension and rejects dimensions.
-                    # The SDK has no output_dimension kwarg, so it rides in extra_body.
-                    create_kwargs['extra_body'] = {'output_dimension': dimensions}
-                else:
-                    create_kwargs['dimensions'] = dimensions
-            if encoding_format is not None:
-                create_kwargs['encoding_format'] = encoding_format
-            try:
-                response = await client.embeddings.create(model=name, input=texts, **create_kwargs)
-            except APIError as e:
-                reraise_openai_error(e)
-
-            # Convert OpenAI response to Genkit format
-            embeddings = [Embedding(embedding=item.embedding) for item in response.data]
-            return EmbedResponse(embeddings=embeddings)
+            return await embed_texts(client, name, request, mistral=self._uses_mistral_names(client))
 
         return Embedder(
             self._action_name(name),

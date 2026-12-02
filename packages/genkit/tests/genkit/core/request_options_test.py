@@ -115,3 +115,38 @@ def test_untyped_options_json_schema_is_an_object(
         'title': 'Options',
         'type': 'object',
     }
+
+
+class CrmEmbedRequest(EmbedRequest[CrmEmbedConfig]):
+    """A plain subclass of a parametrized request."""
+
+
+class MenuModelRequest(ModelRequest[MenuModelConfig]):
+    """A plain subclass of a parametrized model request."""
+
+
+def test_declared_config_type_follows_subclass_of_parametrized_request() -> None:
+    assert declared_config_type(CrmEmbedRequest) is CrmEmbedConfig
+    assert declared_config_type(MenuModelRequest) is MenuModelConfig
+
+
+def test_declared_config_type_subclass_of_bare_request_is_none() -> None:
+    class BareEmbed(EmbedRequest):  # type: ignore[type-arg]
+        pass
+
+    class AnyEmbed(EmbedRequest[Any]):
+        pass
+
+    assert declared_config_type(BareEmbed) is None
+    assert declared_config_type(AnyEmbed) is None
+
+
+def test_subclass_options_json_schema_references_the_class() -> None:
+    schema = TypeAdapter(CrmEmbedRequest).json_schema()
+
+    assert schema['properties']['options'] == {'$ref': '#/$defs/CrmEmbedConfig'}
+
+
+def test_subclass_rejects_foreign_options_instance() -> None:
+    with pytest.raises(ValidationError, match='options must be'):
+        CrmEmbedRequest(input=[], options=MenuModelConfig())

@@ -341,14 +341,15 @@ def declared_config_type(cls: type) -> type[BaseModel] | None:
 
     None when unparametrized or ``Any``.
     """
-    meta = getattr(cls, '__pydantic_generic_metadata__', None)
-    if not meta:
-        return None
-    args = meta.get('args') or ()
-    if not args:
-        return None
-    arg = args[0]
-    return arg if _is_model_class(arg) else None
+    # A plain subclass (``class MyReq(EmbedRequest[Cfg])``) has no args of its
+    # own; its parametrized base carries them, so take the first in the MRO.
+    for klass in getattr(cls, '__mro__', (cls,)):
+        meta = getattr(klass, '__pydantic_generic_metadata__', None)
+        args = (meta or {}).get('args') or ()
+        if args:
+            arg = args[0]
+            return arg if _is_model_class(arg) else None
+    return None
 
 
 def check_config_type_arg(*, request: str, field: str, typevar_values: object) -> None:

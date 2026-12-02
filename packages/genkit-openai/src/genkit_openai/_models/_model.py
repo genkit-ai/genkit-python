@@ -17,6 +17,7 @@
 """OpenAI Compatible Models for Genkit."""
 
 import json
+import re
 from collections.abc import Callable
 from typing import Any, cast
 
@@ -82,6 +83,22 @@ def _uses_max_completion_tokens(model: str | None) -> bool:
         return True
     reasoning_prefixes = ('o1', 'o3', 'o4', 'gpt-5', 'gpt-6')
     return model_id.startswith(reasoning_prefixes) or any(f'-{prefix}' in model_id for prefix in reasoning_prefixes)
+
+
+# Chat Completions models that take function tools only with reasoning_effort='none'
+# (a dated snapshot, -YYYY-MM-DD, counts as the same model).
+_TOOLS_NEED_NO_REASONING = re.compile(
+    r'(gpt-5\.6-(sol|terra|luna)|gpt-6-(sol|luna)|gpt-6\.1-terra)(-\d{4}-\d{2}-\d{2})?'
+)
+_TOOLS_NEED_NO_REASONING_MESSAGE = (
+    "{model} accepts function tools on Chat Completions only with reasoning_effort='none'. "
+    "Set config={{'reasoning_effort': 'none'}} when you pass tools."
+)
+
+
+def _tools_need_no_reasoning(model: str | None) -> bool:
+    """Whether ``model`` rejects function tools unless ``reasoning_effort='none'``."""
+    return bool(model) and _TOOLS_NEED_NO_REASONING.fullmatch(_base_id(str(model).lower())) is not None
 
 
 def _openai_create_kwargs(*, config: OpenAIConfig, model: str | None = None) -> dict[str, Any]:
@@ -404,6 +421,7 @@ class OpenAIModel:
         *,
         supports: ModelSupports | None = None,
         mistral: bool | None = None,
+        openai: bool = False,
     ) -> None:
         """Initializes the OpenAIModel instance with the specified model and OpenAI client parameters.
 
@@ -416,11 +434,14 @@ class OpenAIModel:
                 ``json_object`` so a fine-tune keeps working.
             mistral: Send Mistral's field names (see ``_mistral.py``).
                 ``None`` decides from the client's host.
+            openai: The endpoint is OpenAI's own, whose model rules apply. Other
+                OpenAI-compatible hosts may serve the same ids under different rules.
         """
         self._model = model
         self._openai_client = client
         self._supports = supports
         self._mistral = is_mistral(client) if mistral is None else mistral
+        self._openai = openai and not self._mistral
 
     @property
     def name(self) -> str:
@@ -654,7 +675,20 @@ class OpenAIModel:
             if config.version:
                 openai_config['model'] = config.version
             effective_model = config.model or config.version or self._model
+            if request.tools and self._openai and _tools_need_no_reasoning(effective_model):
+                # extra goes out as extra_body, which replaces the top-level field.
+                effort = (config.extra or {}).get('reasoning_effort', config.reasoning_effort)
+                if str(getattr(effort, 'value', effort)) != 'none':
+                    raise GenkitError(
+                        status='INVALID_ARGUMENT',
+                        message=_TOOLS_NEED_NO_REASONING_MESSAGE.format(model=effective_model),
+                    )
             openai_config.update(_openai_create_kwargs(config=config, model=effective_model))
+        elif request.tools and self._openai and _tools_need_no_reasoning(self._model):
+            raise GenkitError(
+                status='INVALID_ARGUMENT',
+                message=_TOOLS_NEED_NO_REASONING_MESSAGE.format(model=self._model),
+            )
         if self._mistral:
             openai_config = mistral_chat_body(openai_config, top_k=top_k)
         return openai_config

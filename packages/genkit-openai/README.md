@@ -61,7 +61,8 @@ For a server that isn't OpenAI, use `OpenAICompatible` below.
 
 On Chat Completions, some reasoning models, such as `gpt-6-sol`, accept
 function tools only with `reasoning_effort='none'` and do not default to it.
-Set it when you pass tools:
+Set it when you pass tools; without it, `OpenAI` fails before the request with
+`INVALID_ARGUMENT` (an OpenAI-compatible host is not checked):
 
 ```python
 res = await ai.generate(

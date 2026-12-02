@@ -140,12 +140,19 @@ def describe_value(value: object) -> str:
     return f'{cls.__module__}.{cls.__qualname__}'
 
 
+def _json_default(obj: object) -> object:
+    """Dump BaseModel instances nested in containers; anything else is a TypeError."""
+    if isinstance(obj, BaseModel):
+        return obj.model_dump(mode='json', by_alias=True, exclude_none=True)
+    raise TypeError(f'Object of type {type(obj).__name__} is not JSON serializable')
+
+
 def to_json_attr(value: object) -> str:
     """Serialize an arbitrary object for an input/output span attribute."""
     if isinstance(value, BaseModel):
         return value.model_dump_json(by_alias=True, exclude_none=True)
     try:
-        return json.dumps(value)
+        return json.dumps(value, default=_json_default)
     except (TypeError, ValueError):
         return str(value)
 

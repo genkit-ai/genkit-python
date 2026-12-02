@@ -7,9 +7,11 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Awaitable, Callable, Mapping
 
 import pytest
+from pydantic import BaseModel, Field
 
 from genkit._core._action import Action
 from genkit._core._telemetry import _instrumentation as core_instrumentation
@@ -425,3 +427,21 @@ class RecordedSpanBackend:
         next: Callable[[SpanContext], Awaitable[object]],
     ) -> object:
         return await next(RecordedSpan('backend'))
+
+
+class _Reservation(BaseModel):
+    party_size: int = Field(alias='partySize')
+    notes: str | None = None
+
+
+def test_to_json_attr_serializes_models_nested_in_containers() -> None:
+    value = {'bookings': [_Reservation(partySize=2)], 'by_id': {'a': _Reservation(partySize=4, notes='x')}}
+
+    assert json.loads(core_instrumentation.to_json_attr(value)) == {
+        'bookings': [{'partySize': 2}],
+        'by_id': {'a': {'partySize': 4, 'notes': 'x'}},
+    }
+
+
+def test_to_json_attr_falls_back_to_str_for_unserializable_objects() -> None:
+    assert core_instrumentation.to_json_attr({'a': object}) == str({'a': object})

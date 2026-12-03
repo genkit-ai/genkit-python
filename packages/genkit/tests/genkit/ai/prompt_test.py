@@ -1661,7 +1661,7 @@ async def test_prompt_inline_tool_object_runs(where: str) -> None:
     assert ran == ['check_stock']
     assert res.text == 'done'
     # Registered on the call's child registry only.
-    assert await ai._registry.resolve_action(ActionKind.TOOL, 'check_stock') is None
+    assert await ai._registry.resolve_action(ActionKind.TOOL_V2, 'check_stock') is None
 
 
 @pytest.mark.asyncio

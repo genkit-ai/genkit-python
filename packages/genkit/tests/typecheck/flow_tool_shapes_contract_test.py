@@ -36,7 +36,7 @@ import pytest
 from pydantic import BaseModel
 from typing_extensions import assert_type
 
-from genkit import Flow, FlowContext, Genkit, GenkitError, Tool, ToolContext
+from genkit import Flow, FlowContext, Genkit, GenkitError, MultipartToolResponse, Tool, ToolContext
 from genkit._ai._tools import define_tool
 from genkit._core._flow import DefaultedFlow, define_flow
 from genkit._core._registry import Registry
@@ -428,12 +428,12 @@ async def test_defaulted_tool_calls() -> None:
         return res_id or 'bar seat'
 
     # 1. Omit the input to use the default, or pass a str
-    assert await check_allergens() == 'pad thai: peanuts'
-    assert await check_allergens('larb') == 'larb: peanuts'
+    assert await check_allergens() == MultipartToolResponse(output='pad thai: peanuts')
+    assert await check_allergens('larb') == MultipartToolResponse(output='larb: peanuts')
 
     # 2. Omitting the input uses the default; an explicit None is a value, same as flows
-    assert await find_table() == 'R-100'
-    assert await find_table(None) == 'bar seat'
+    assert await find_table() == MultipartToolResponse(output='R-100')
+    assert await find_table(None) == MultipartToolResponse(output='bar seat')
 
     # 3. None isn't a str
     with pytest.raises(GenkitError):
@@ -472,14 +472,14 @@ async def test_defaulted_flows_fit_flow_annotations() -> None:
     async def call_flow_no_input(f: Flow[str, str]) -> str:
         return await f()  # pyright: ignore[reportCallIssue]  # pyrefly: ignore[no-matching-overload]  # ty: ignore[invalid-argument-type]
 
-    async def call_tool_no_input(t: Tool[str, str]) -> str:
+    async def call_tool_no_input(t: Tool[str, str]) -> MultipartToolResponse[str]:
         return await t()  # pyright: ignore[reportCallIssue]  # pyrefly: ignore[no-matching-overload]  # ty: ignore[invalid-argument-type]
 
     # 3. Through a Flow[str, str] / Tool[str, str] parameter, passing str works and omitting input fails the type check
     assert await by_cuisine('thai') == 'thai: risotto'
-    assert await allergens('larb') == 'larb: peanuts'
+    assert await allergens('larb') == MultipartToolResponse(output='larb: peanuts')
     assert await call_flow_no_input(todays_special) == 'italian: risotto'
-    assert await call_tool_no_input(check_allergens) == 'pad thai: peanuts'
+    assert await call_tool_no_input(check_allergens) == MultipartToolResponse(output='pad thai: peanuts')
 
 
 @pytest.mark.asyncio
@@ -496,8 +496,8 @@ async def test_defaulted_tool_survives_copy_and_lookup() -> None:
     deep = copy.deepcopy(check_allergens)
     assert isinstance(shallow, DefaultedTool)
     assert isinstance(deep, DefaultedTool)
-    assert await shallow() == 'pad thai: peanuts'
-    assert await deep() == 'pad thai: peanuts'
+    assert await shallow() == MultipartToolResponse(output='pad thai: peanuts')
+    assert await deep() == MultipartToolResponse(output='pad thai: peanuts')
 
     # 2. Tool.from_action returns the same object
     assert Tool.from_action(check_allergens) is check_allergens

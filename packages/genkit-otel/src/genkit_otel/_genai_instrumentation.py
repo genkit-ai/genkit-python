@@ -189,7 +189,7 @@ class GenAiInstrumentation(Instrumentation):
         kind = metadata.action_type
         if kind == 'model':
             return await self._run_model_span(metadata, next)
-        # generate runs 'tool'; the Dev UI runs the 'tool.v2' envelope.
+        # Tools run as 'tool.v2' (and legacy 'tool' actions registered by other code).
         if kind in ('tool', 'tool.v2') and self.emit_tool_spans:
             return await self._run_tool_span(metadata, next)
         return await self._run_generic_span(metadata, next)

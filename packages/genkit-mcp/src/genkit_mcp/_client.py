@@ -167,7 +167,7 @@ class McpClient:
 
         Every call lists from the server, so the answer is what the server serves
         now whether or not this client is registered, and ``tool.name`` is the
-        namespaced name a model is shown. ``tool.model_output_schema`` is the
+        namespaced name a model is shown. ``tool.output_schema`` is the
         schema the server declared, if any.
 
         The list can go straight into ``generate`` as ``tools=``, and each tool

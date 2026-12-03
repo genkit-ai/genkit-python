@@ -18,14 +18,23 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
 from typing import Any, TypeVar, overload
 
 from pydantic import BaseModel
 
 from genkit._ai._tools import define_tool
-from genkit._core._action import CtxDefaultInputFn, DefaultInputCtxFn, DefaultInputFn, FlowContext
+from genkit._core._action import (
+    CtxDefaultInputCoroFn,
+    CtxDefaultInputFn,
+    DefaultInputCoroFn,
+    DefaultInputCtxCoroFn,
+    DefaultInputCtxFn,
+    DefaultInputFn,
+    FlowContext,
+)
 from genkit._core._flow import DefaultedFlow, Flow, define_flow
+from genkit._core._model import MultipartToolResponse
 from genkit._core._registry import Registry
 from genkit._core._tool import DefaultedTool, Tool, ToolContext
 
@@ -101,7 +110,7 @@ class _FlowDecorator:
 
 
 class _ToolDecorator:
-    """Decorator class for tool registration, typed so ``await tool(...)`` returns the function's own type."""
+    """Decorator for tool registration where ``await tool(...)`` returns ``MultipartToolResponse[OutputT]``."""
 
     def __init__(
         self,
@@ -116,11 +125,23 @@ class _ToolDecorator:
         self._input_schema = input_schema
 
     # Same order as define_tool's overloads: context-only before input-only,
-    # since a ``ctx`` function also fits ``[InputT]``.
+    # since a ``ctx`` function also fits ``[InputT]``, and
+    # ``MultipartToolResponse[OutputT]`` before plain ``OutputT`` so a
+    # multipart handler does not double-wrap.
+    @overload
+    def __call__(
+        self, func: Callable[[ToolContext[ChunkT], object], Coroutine[Any, Any, MultipartToolResponse[OutputT]]]
+    ) -> Tool[Any, OutputT, ChunkT]: ...
+
     @overload
     def __call__(
         self, func: Callable[[ToolContext[ChunkT], object], Awaitable[OutputT]]
     ) -> Tool[Any, OutputT, ChunkT]: ...
+
+    @overload
+    def __call__(
+        self, func: DefaultInputCtxCoroFn[ToolContext[ChunkT], InputT, MultipartToolResponse[OutputT]]
+    ) -> DefaultedTool[InputT, OutputT, ChunkT]: ...
 
     @overload
     def __call__(
@@ -129,8 +150,18 @@ class _ToolDecorator:
 
     @overload
     def __call__(
+        self, func: Callable[[InputT, ToolContext[ChunkT]], Coroutine[Any, Any, MultipartToolResponse[OutputT]]]
+    ) -> Tool[InputT, OutputT, ChunkT]: ...
+
+    @overload
+    def __call__(
         self, func: Callable[[InputT, ToolContext[ChunkT]], Awaitable[OutputT]]
     ) -> Tool[InputT, OutputT, ChunkT]: ...
+
+    @overload
+    def __call__(
+        self, func: CtxDefaultInputCoroFn[ToolContext[ChunkT], InputT, MultipartToolResponse[OutputT]]
+    ) -> DefaultedTool[InputT, OutputT, ChunkT]: ...
 
     @overload
     def __call__(
@@ -139,20 +170,50 @@ class _ToolDecorator:
 
     @overload
     def __call__(
+        self, func: Callable[[ToolContext[ChunkT], InputT], Coroutine[Any, Any, MultipartToolResponse[OutputT]]]
+    ) -> Tool[InputT, OutputT, ChunkT]: ...
+
+    @overload
+    def __call__(
         self, func: Callable[[ToolContext[ChunkT], InputT], Awaitable[OutputT]]
     ) -> Tool[InputT, OutputT, ChunkT]: ...
+
+    @overload
+    def __call__(
+        self, func: Callable[[object], Coroutine[Any, Any, MultipartToolResponse[OutputT]]]
+    ) -> Tool[Any, OutputT]: ...
 
     @overload
     def __call__(self, func: Callable[[object], Awaitable[OutputT]]) -> Tool[Any, OutputT]: ...
 
     @overload
+    def __call__(
+        self, func: Callable[[ToolContext[ChunkT]], Coroutine[Any, Any, MultipartToolResponse[OutputT]]]
+    ) -> Tool[None, OutputT, ChunkT]: ...
+
+    @overload
     def __call__(self, func: Callable[[ToolContext[ChunkT]], Awaitable[OutputT]]) -> Tool[None, OutputT, ChunkT]: ...
+
+    @overload
+    def __call__(
+        self, func: DefaultInputCoroFn[InputT, MultipartToolResponse[OutputT]]
+    ) -> DefaultedTool[InputT, OutputT]: ...
 
     @overload
     def __call__(self, func: DefaultInputFn[InputT, OutputT]) -> DefaultedTool[InputT, OutputT]: ...
 
     @overload
+    def __call__(
+        self, func: Callable[[InputT], Coroutine[Any, Any, MultipartToolResponse[OutputT]]]
+    ) -> Tool[InputT, OutputT]: ...
+
+    @overload
     def __call__(self, func: Callable[[InputT], Awaitable[OutputT]]) -> Tool[InputT, OutputT]: ...
+
+    @overload
+    def __call__(
+        self, func: Callable[[], Coroutine[Any, Any, MultipartToolResponse[OutputT]]]
+    ) -> Tool[None, OutputT]: ...
 
     @overload
     def __call__(self, func: Callable[[], Awaitable[OutputT]]) -> Tool[None, OutputT]: ...

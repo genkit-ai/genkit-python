@@ -166,7 +166,7 @@ class ActionRunner:
                     init=init,
                 )
                 result = (
-                    output.response.model_dump(by_alias=True, exclude_none=True)
+                    output.response.model_dump(by_alias=True, exclude_none=True, mode='json')
                     if isinstance(output.response, BaseModel)
                     else output.response
                 )

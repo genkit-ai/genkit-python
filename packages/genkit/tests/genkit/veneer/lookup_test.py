@@ -10,7 +10,7 @@ from collections.abc import Awaitable, Callable
 
 import pytest
 
-from genkit import FinishReason, Genkit, Message, ModelResponse, Operation, Part, Role, Tool
+from genkit import FinishReason, Genkit, Message, ModelResponse, MultipartToolResponse, Operation, Part, Role, Tool
 from genkit._core._typing import MiddlewareRef
 from genkit.middleware import Middleware, MiddlewareContext, ModelHookParams
 from genkit.model import GenerateActionOptions, Model, ModelContext, ModelRequest
@@ -120,7 +120,7 @@ async def test_lookup_tool_returns_a_callable_tool_with_the_same_definition() ->
 
     assert isinstance(found, Tool)
     assert found.definition() == menu_price.definition()
-    assert await found('ramen') == 14.5
+    assert await found('ramen') == MultipartToolResponse(output=14.5)
 
 
 @pytest.mark.asyncio
@@ -157,10 +157,9 @@ async def test_lookup_tool_wraps_plain_tool_action_via_from_action() -> None:
     found = await ai.lookup_tool('table_status')
 
     assert isinstance(found, Tool)
-    assert found.wire_action is None
     assert found.metadata is raw_action.metadata
     assert found.definition().output_schema == {'type': 'string'}
-    assert await found('T4') == 'table T4: seated'
+    assert await found('T4') == MultipartToolResponse(output='table T4: seated')
     assert Tool.from_action(found) is found
 
 

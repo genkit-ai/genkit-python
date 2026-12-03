@@ -93,7 +93,9 @@ def dev_ui_heading(span: dict[str, Any]) -> str:
     if exception.get('exception.message'):
         return str(exception['exception.message'])
     attrs = span['attributes']
-    interrupted = attrs.get('genkit:metadata:subtype') == 'tool' and bool(attrs.get('genkit:metadata:interrupt'))
+    interrupted = attrs.get('genkit:metadata:subtype') in ('tool', 'tool.v2') and bool(
+        attrs.get('genkit:metadata:interrupt')
+    )
     return 'Interrupted' if interrupted else 'Error'
 
 
@@ -257,7 +259,7 @@ async def test_error_propagating_through_a_flow_fails_both_spans_with_the_messag
 
     @ai.flow()
     async def take_order(dish: str) -> str:
-        return await check_allergens(dish)
+        return (await check_allergens(dish)).output or ''
 
     with pytest.raises(ValueError):
         await take_order('pad thai')

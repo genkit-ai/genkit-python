@@ -19,23 +19,27 @@
 from __future__ import annotations
 
 import inspect
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
 from contextvars import ContextVar
 from types import UnionType
-from typing import Any, Union, cast, get_args, get_origin, overload
+from typing import Any, Generic, Union, cast, get_args, get_origin, overload
 
-from pydantic import BaseModel, TypeAdapter
+from pydantic import BaseModel, TypeAdapter, ValidationError
 from typing_extensions import TypeVar
 
 from genkit._core._action import (
     Action,
     ActionContext,
     ActionKind,
+    CtxDefaultInputCoroFn,
     CtxDefaultInputFn,
     DefaultedAction,
+    DefaultInputCoroFn,
+    DefaultInputCtxCoroFn,
     DefaultInputCtxFn,
     DefaultInputFn,
     get_func_description,
+    json_schema_for,
     resolve_type_hints,
 )
 from genkit._core._error import ErrorReason, GenkitError
@@ -49,7 +53,6 @@ from genkit._core._model import (
     live_payload_error as live_payload_error,
     wire_part_is_live as wire_part_is_live,
 )
-from genkit._core._schema import to_json_schema
 from genkit._core._telemetry._instrumentation import set_custom_metadata_attributes
 from genkit._core._typing import MultipartToolResponse as MultipartToolResponseData, ToolDefinition
 
@@ -62,10 +65,6 @@ ChunkT = TypeVar('ChunkT', default=Any)
 _I = TypeVar('_I')
 _O = TypeVar('_O')
 _C = TypeVar('_C')
-
-# Metadata key for the schema the model binds as the tool's ``outputSchema``.
-# For ``-> MultipartToolResponse[T]`` that's ``T``; for ``-> T`` it's ``T``.
-ORIGINAL_OUTPUT_SCHEMA_KEY = 'originalOutputSchema'
 
 # Context variables for propagating resumed metadata to tools.
 _tool_resumed_metadata: ContextVar[dict[str, Any] | None] = ContextVar('tool_resumed_metadata', default=None)
@@ -141,20 +140,6 @@ def envelope_output_type(ret: object) -> object:
     return NOT_ENVELOPE
 
 
-def model_schema_from_return_annotation(
-    func: Callable[..., Any],
-    *,
-    inferred: dict[str, object] | None,
-) -> dict[str, object] | None:
-    """JSON Schema the model should bind, from the handler's return annotation."""
-    inner = envelope_output_type(resolve_type_hints(func).get('return'))
-    if inner is NOT_ENVELOPE:
-        return inferred
-    if inner is Any or inner is object:
-        return None
-    return to_json_schema(cast(type | dict[str, Any] | str, inner))
-
-
 class ToolContext(ActionContext[ChunkT]):
     """What a tool sees while it runs: request context, streaming, and resume state.
 
@@ -176,7 +161,7 @@ class ToolContext(ActionContext[ChunkT]):
         async def list_allergies(guest: str, ctx: ToolContext) -> str:
             return f'{guest} ({user_id(ctx)}): shellfish'
 
-        await list_allergies('Ana', context={'auth': {'uid': 'diner-42'}})
+        (await list_allergies('Ana', context={'auth': {'uid': 'diner-42'}})).output
         # => 'Ana (diner-42): shellfish'
 
     On a restart after an interrupt, ``is_resumed()`` is ``True`` and
@@ -226,15 +211,11 @@ class ToolContext(ActionContext[ChunkT]):
 
 async def call_tool_fn(
     tool: Action[Any, Any, Any, Any],
-    func: Callable[..., Awaitable[OutputT]],
+    func: Callable[..., Awaitable[Any]],
     raw_input: object,
     ctx: ActionContext[Any],
-) -> OutputT:
-    """Call a tool function with a ``ToolContext`` carrying resume state.
-
-    Both the ``tool`` action and its ``tool.v2`` envelope action run the
-    function through here, so resume metadata reaches it either way.
-    """
+) -> object:
+    """Call a tool function with a ``ToolContext`` carrying resume state."""
     resumed_meta = _tool_resumed_metadata.get()
     # A bare restart() resumes with {}; it is still a resume.
     if resumed_meta is not None:
@@ -247,22 +228,34 @@ async def call_tool_fn(
     return await tool.params.call(func, raw_input, tool_ctx)
 
 
-class Tool(Action[InputT, OutputT, ChunkT, None]):
-    """A tool the model can call: an :class:`~genkit._core._action.Action` of kind ``tool``.
+class Tool(Action[InputT, MultipartToolResponse[OutputT], ChunkT, None], Generic[InputT, OutputT, ChunkT]):
+    """A tool the model can call: an :class:`~genkit._core._action.Action` of kind ``tool.v2``.
 
-    ``await tool(x)`` is ``(await tool.run(x)).response``: what the function
-    returned. A ``str`` comes back as the string, a Pydantic model as the
-    instance, and ``response(...)`` as that ``MultipartToolResponse``.
+    ``await tool(x)`` returns a :class:`~genkit.MultipartToolResponse` envelope
+    carrying the structured ``output`` (parsed against the declared return type
+    ``T``) plus optional multipart ``content`` and ``metadata``. A plain
+    ``return value`` from the handler becomes ``MultipartToolResponse(output=value)``.
 
-    Each tool also carries a ``tool.v2`` action that returns the
-    ``MultipartToolResponse`` envelope. The registry stores both, like JS and
-    Go; the Dev UI lists and runs the ``tool.v2`` one.
+    The action manifest's ``output_schema`` (and ``tool.definition().output_schema``)
+    advertises the declared schema ``T``, not the envelope wrapper.
     """
 
-    _wire_action: Action[InputT, MultipartToolResponse[Any], ChunkT, None] | None
+    _declared_output_type: TypeAdapter[Any] | None
 
     # One overload per handler shape, same as ``ai.tool`` / ``define_tool``, so
     # ``Tool(place_order)`` infers ``Tool[Order, Receipt, Step]`` from the function.
+    # Each shape matches ``-> MultipartToolResponse[_O]`` before plain ``-> _O``
+    # so a multipart handler does not double-wrap ``OutputT``.
+    @overload
+    def __init__(
+        self: Tool[Any, _O, _C],
+        func: Callable[[ToolContext[_C], object], Coroutine[Any, Any, MultipartToolResponse[_O]]],
+        *,
+        name: str | None = None,
+        description: str | None = None,
+        input_schema: type[BaseModel] | dict[str, object] | None = None,
+    ) -> None: ...
+
     @overload
     def __init__(
         self: Tool[Any, _O, _C],
@@ -279,7 +272,27 @@ class Tool(Action[InputT, OutputT, ChunkT, None]):
     @overload
     def __init__(
         self: DefaultedTool[_I, _O, _C],
+        func: DefaultInputCtxCoroFn[ToolContext[_C], _I, MultipartToolResponse[_O]],
+        *,
+        name: str | None = None,
+        description: str | None = None,
+        input_schema: type[BaseModel] | dict[str, object] | None = None,
+    ) -> None: ...
+
+    @overload
+    def __init__(
+        self: DefaultedTool[_I, _O, _C],
         func: DefaultInputCtxFn[ToolContext[_C], _I, _O],
+        *,
+        name: str | None = None,
+        description: str | None = None,
+        input_schema: type[BaseModel] | dict[str, object] | None = None,
+    ) -> None: ...
+
+    @overload
+    def __init__(
+        self: Tool[_I, _O, _C],
+        func: Callable[[_I, ToolContext[_C]], Coroutine[Any, Any, MultipartToolResponse[_O]]],
         *,
         name: str | None = None,
         description: str | None = None,
@@ -299,7 +312,27 @@ class Tool(Action[InputT, OutputT, ChunkT, None]):
     @overload
     def __init__(
         self: DefaultedTool[_I, _O, _C],
+        func: CtxDefaultInputCoroFn[ToolContext[_C], _I, MultipartToolResponse[_O]],
+        *,
+        name: str | None = None,
+        description: str | None = None,
+        input_schema: type[BaseModel] | dict[str, object] | None = None,
+    ) -> None: ...
+
+    @overload
+    def __init__(
+        self: DefaultedTool[_I, _O, _C],
         func: CtxDefaultInputFn[ToolContext[_C], _I, _O],
+        *,
+        name: str | None = None,
+        description: str | None = None,
+        input_schema: type[BaseModel] | dict[str, object] | None = None,
+    ) -> None: ...
+
+    @overload
+    def __init__(
+        self: Tool[_I, _O, _C],
+        func: Callable[[ToolContext[_C], _I], Coroutine[Any, Any, MultipartToolResponse[_O]]],
         *,
         name: str | None = None,
         description: str | None = None,
@@ -319,7 +352,27 @@ class Tool(Action[InputT, OutputT, ChunkT, None]):
     @overload
     def __init__(
         self: Tool[Any, _O, Any],
+        func: Callable[[object], Coroutine[Any, Any, MultipartToolResponse[_O]]],
+        *,
+        name: str | None = None,
+        description: str | None = None,
+        input_schema: type[BaseModel] | dict[str, object] | None = None,
+    ) -> None: ...
+
+    @overload
+    def __init__(
+        self: Tool[Any, _O, Any],
         func: Callable[[object], Awaitable[_O]],
+        *,
+        name: str | None = None,
+        description: str | None = None,
+        input_schema: type[BaseModel] | dict[str, object] | None = None,
+    ) -> None: ...
+
+    @overload
+    def __init__(
+        self: Tool[None, _O, _C],
+        func: Callable[[ToolContext[_C]], Coroutine[Any, Any, MultipartToolResponse[_O]]],
         *,
         name: str | None = None,
         description: str | None = None,
@@ -339,6 +392,16 @@ class Tool(Action[InputT, OutputT, ChunkT, None]):
     @overload
     def __init__(
         self: DefaultedTool[_I, _O, Any],
+        func: DefaultInputCoroFn[_I, MultipartToolResponse[_O]],
+        *,
+        name: str | None = None,
+        description: str | None = None,
+        input_schema: type[BaseModel] | dict[str, object] | None = None,
+    ) -> None: ...
+
+    @overload
+    def __init__(
+        self: DefaultedTool[_I, _O, Any],
         func: DefaultInputFn[_I, _O],
         *,
         name: str | None = None,
@@ -349,7 +412,27 @@ class Tool(Action[InputT, OutputT, ChunkT, None]):
     @overload
     def __init__(
         self: Tool[_I, _O, Any],
+        func: Callable[[_I], Coroutine[Any, Any, MultipartToolResponse[_O]]],
+        *,
+        name: str | None = None,
+        description: str | None = None,
+        input_schema: type[BaseModel] | dict[str, object] | None = None,
+    ) -> None: ...
+
+    @overload
+    def __init__(
+        self: Tool[_I, _O, Any],
         func: Callable[[_I], Awaitable[_O]],
+        *,
+        name: str | None = None,
+        description: str | None = None,
+        input_schema: type[BaseModel] | dict[str, object] | None = None,
+    ) -> None: ...
+
+    @overload
+    def __init__(
+        self: Tool[None, _O, Any],
+        func: Callable[[], Coroutine[Any, Any, MultipartToolResponse[_O]]],
         *,
         name: str | None = None,
         description: str | None = None,
@@ -408,72 +491,56 @@ class Tool(Action[InputT, OutputT, ChunkT, None]):
         if tool_name is None:
             raise ValueError(f'Cannot infer a tool name from {func!r}; pass name= explicitly.')
         tool_description = get_func_description(func, description)
-        typed_func: Callable[..., Awaitable[OutputT]] = func
-        self._wire_action = None
 
-        async def tool_fn(raw_input: object, ctx: ActionContext[Any]) -> OutputT:
-            return await call_tool_fn(self, typed_func, raw_input, ctx)
+        async def tool_fn(raw_input: object, ctx: ActionContext[Any]) -> MultipartToolResponse[OutputT]:
+            raw = await call_tool_fn(self, func, raw_input, ctx)
+            return cast(MultipartToolResponse[OutputT], raw)
 
         super().__init__(
-            kind=ActionKind.TOOL,
+            kind=ActionKind.TOOL_V2,
             name=tool_name,
             fn=tool_fn,
             metadata_fn=func,
             description=tool_description,
             input_schema=input_schema,
         )
-        model_schema = model_schema_from_return_annotation(func, inferred=self.output_schema)
-        self.metadata[ORIGINAL_OUTPUT_SCHEMA_KEY] = model_schema
 
-        async def wire_fn(raw_input: object, ctx: ActionContext[Any]) -> MultipartToolResponse[Any]:
-            raw = await call_tool_fn(self, typed_func, raw_input, ctx)
-            return as_multipart_tool_response(raw, tool_name=self.name)
+        inner = envelope_output_type(resolve_type_hints(func).get('return'))
+        self._returns_envelope: bool = inner is not NOT_ENVELOPE
+        if inner is NOT_ENVELOPE:
+            self._declared_output_type = self._output_type
+        elif inner is Any or inner is object or isinstance(inner, str):
+            self._declared_output_type = None
+            self._output_type = None
+            self._set_output_schema(None)
+        else:
+            output_adapter, output_schema = json_schema_for(
+                inner,
+                kind=self._kind,
+                name=self._name,
+                label='output',
+            )
+            self._declared_output_type = output_adapter
+            self._output_type = output_adapter
+            self._set_output_schema(output_schema)
 
-        wire: Action[InputT, MultipartToolResponse[Any], ChunkT, None] = Action(
-            kind=ActionKind.TOOL_V2,
-            name=tool_name,
-            fn=wire_fn,
-            metadata_fn=func,
-            description=tool_description,
-            input_schema=input_schema,
-        )
-        wire.output_schema = TypeAdapter(MultipartToolResponseData).json_schema()
-        wire.metadata[ORIGINAL_OUTPUT_SCHEMA_KEY] = model_schema
-        self._wire_action = wire
+    @overload
+    @classmethod
+    def from_action(cls, action: Tool[InputT, OutputT, ChunkT]) -> Tool[InputT, OutputT, ChunkT]: ...
+
+    @overload
+    @classmethod
+    def from_action(cls, action: Action[InputT, Any, ChunkT, Any]) -> Tool[InputT, Any, ChunkT]: ...
 
     @classmethod
-    def from_action(cls, action: Action[InputT, OutputT, ChunkT, Any]) -> Tool[InputT, OutputT, ChunkT]:
+    def from_action(cls, action: Action[InputT, Any, ChunkT, Any]) -> Tool[InputT, Any, ChunkT]:
         """View a tool ``Action`` that wasn't built as a ``Tool`` (plugin, DAP, hand-registered) as one.
 
-        Shares the action's function and metadata; there is no ``tool.v2`` companion.
+        Shares the action's function and metadata.
         """
         if isinstance(action, Tool):
-            return cast(Tool[InputT, OutputT, ChunkT], action)  # pyrefly: ignore[redundant-cast] - ty needs it
+            return cast(Tool[InputT, Any, ChunkT], action)  # pyrefly: ignore[redundant-cast] - ty needs it
         return _ActionTool(action)
-
-    @property
-    def model_output_schema(self) -> dict[str, object] | None:
-        """JSON Schema the model binds as this tool's ``outputSchema``."""
-        if ORIGINAL_OUTPUT_SCHEMA_KEY in self.metadata:
-            original = self.metadata[ORIGINAL_OUTPUT_SCHEMA_KEY]
-            return cast(dict[str, object], original) if isinstance(original, dict) else None
-        return self.output_schema
-
-    @model_output_schema.setter
-    def model_output_schema(self, value: dict[str, object] | None) -> None:
-        self._metadata[ORIGINAL_OUTPUT_SCHEMA_KEY] = value
-        if self._wire_action is not None:
-            self._wire_action.metadata[ORIGINAL_OUTPUT_SCHEMA_KEY] = value
-
-    @property
-    def wire_action(self) -> Action[InputT, MultipartToolResponse[Any], ChunkT, None] | None:
-        """The ``tool.v2`` action: same function, returns the ``MultipartToolResponse`` envelope.
-
-        The registry stores it next to the tool under ``/tool.v2/<name>``; the
-        Dev UI and other wire consumers run it. ``None`` for a ``Tool`` viewed
-        from a plain action.
-        """
-        return self._wire_action
 
     def definition(self) -> ToolDefinition:
         """Return the wire-format ToolDefinition for this tool.
@@ -486,22 +553,67 @@ class Tool(Action[InputT, OutputT, ChunkT, None]):
             name=self.name,
             description=self.description or '',
             input_schema=self.input_schema,
-            output_schema=self.model_output_schema,
+            output_schema=self.output_schema,
         )
 
-    async def _invoke(self, input: object | None, ctx: ActionContext) -> OutputT:
-        """Run the function, then check its result the way generate would send it to a model.
+    def _wrap_response(self, value: object) -> MultipartToolResponse[OutputT]:
+        """Normalize a handler return into a validated ``MultipartToolResponse``.
 
-        A value the model couldn't receive (unserializable output or metadata,
-        a part with no payload) raises ``INVALID_ARGUMENT`` on every call path,
-        not just inside ``generate``. The function's own value is returned.
+        Validates the envelope (live parts, JSON-serializable metadata and
+        output) and parses ``output`` against the declared return type ``T``.
+        An explicit ``MultipartToolResponse`` may omit ``output`` (``None``); a
+        plain return is always validated against ``T``.
         """
-        output = await super()._invoke(input, ctx)
-        as_multipart_tool_response(output, tool_name=self.name)
-        return output
+        if isinstance(value, (MultipartToolResponse, MultipartToolResponseData)):
+            is_envelope = True
+            raw_output: object = value.output
+            raw_content = value.content
+            raw_metadata = value.metadata
+        else:
+            is_envelope = False
+            raw_output = value
+            raw_content = None
+            raw_metadata = None
+
+        parts: list[Part] | None = None
+        if raw_content:
+            parts = [require_live_part(as_part(part), tool_name=self.name) for part in raw_content]
+
+        if raw_metadata is not None:
+            dump_tool_metadata(raw_metadata, tool_name=self.name)
+
+        output: object = raw_output
+        if self._declared_output_type is not None and (output is not None or not is_envelope):
+            try:
+                output = self._declared_output_type.validate_python(output)
+            except ValidationError as e:
+                raise GenkitError(
+                    message=f"Tool '{self.name}' returned an output that doesn't match its return annotation",
+                    status='INTERNAL',
+                    cause=e,
+                    reason=ErrorReason.INVALID_OUTPUT,
+                ) from e
+
+        # Check JSON-serializability on every call path, not just inside generate.
+        dump_tool_output(output, tool_name=self.name)
+
+        return MultipartToolResponse(
+            output=cast(OutputT, output),
+            content=parts,
+            metadata=raw_metadata,
+        )
+
+    async def _invoke(self, input: object | None, ctx: ActionContext) -> MultipartToolResponse[OutputT]:
+        """Run the function, wrap into ``MultipartToolResponse``, and validate envelope and output."""
+        raw = await super()._invoke(input, ctx)
+        return self._wrap_response(raw)
 
 
-class DefaultedTool(DefaultedAction[InputT, OutputT, ChunkT, None], Tool[InputT, OutputT, ChunkT]):
+class DefaultedTool(
+    DefaultedAction[InputT, MultipartToolResponse[OutputT], ChunkT, None],
+    Tool[InputT, OutputT, ChunkT],
+    Generic[InputT, OutputT, ChunkT],
+):
     """A ``Tool`` whose function gives the input a default.
 
     ``@ai.tool`` and ``define_tool`` return one for ``async def
@@ -512,10 +624,9 @@ class DefaultedTool(DefaultedAction[InputT, OutputT, ChunkT, None], Tool[InputT,
 
 
 class _ActionTool(Tool[InputT, OutputT, ChunkT]):
-    """A ``Tool`` view over a plain ``Action`` with no ``tool.v2`` companion."""
+    """A ``Tool`` view over a plain ``Action`` registered outside ``Tool``."""
 
-    def __init__(self, action: Action[InputT, OutputT, ChunkT, Any]) -> None:
-        self._wire_action = None
+    def __init__(self, action: Action[InputT, Any, ChunkT, Any]) -> None:
         Action.__init__(
             self,
             kind=action.kind,
@@ -534,6 +645,27 @@ class _ActionTool(Tool[InputT, OutputT, ChunkT]):
         self.input_schema = action.input_schema
         self._output_type = action._output_type
         self._set_output_schema(action.output_schema)
+        inner = envelope_output_type(resolve_type_hints(action._user_fn).get('return'))
+        # Recorded for downstream exporters (e.g. MCP server) that may only
+        # advertise structured output schemas for non-envelope tools.
+        self._returns_envelope = inner is not NOT_ENVELOPE
+        if inner is NOT_ENVELOPE:
+            self._declared_output_type = action._output_type
+        elif inner is Any or inner is object or isinstance(inner, str):
+            self._declared_output_type = None
+            self._output_type = None
+            if action.output_schema is None or action.output_schema.get('title') == 'MultipartToolResponse':
+                self._set_output_schema(None)
+        else:
+            output_adapter, output_schema = json_schema_for(
+                inner,
+                kind=self._kind,
+                name=self._name,
+                label='output',
+            )
+            self._declared_output_type = output_adapter
+            self._output_type = output_adapter
+            self._set_output_schema(output_schema)
         self._init_type = action._init_type
         if hasattr(action, '_init_schema'):
             self._init_schema = action._init_schema

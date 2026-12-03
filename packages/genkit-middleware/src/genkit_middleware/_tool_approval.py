@@ -93,7 +93,7 @@ class ToolApproval(Middleware[ToolApprovalConfig]):
         return await run_in_new_span(
             tool_name,
             body,
-            action_type=str(ActionKind.TOOL),
+            action_type=str(ActionKind.TOOL_V2),
             input=tool_input,
             is_action=True,
         )

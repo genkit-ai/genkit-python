@@ -95,7 +95,10 @@ from genkit._ai._tools import define_interrupt
 from genkit._core._action import (
     Action,
     ActionKind,
+    CtxDefaultInputCoroFn,
     CtxDefaultInputFn,
+    DefaultInputCoroFn,
+    DefaultInputCtxCoroFn,
     DefaultInputCtxFn,
     DefaultInputFn,
     FlowContext,
@@ -123,6 +126,7 @@ from genkit._core._model import (
     ModelConfigDict,
     ModelRef,
     ModelRequest,
+    MultipartToolResponse,
     Part,
     ToolChoice,
 )
@@ -515,13 +519,29 @@ class Genkit:
     ) -> _ToolDecorator: ...
 
     # Same order as Genkit.flow: the `object` shapes catch `(ctx, x: Any)` and
-    # `(x: Any)` / `(x: object)` before a ctx shape can claim them.
+    # `(x: Any)` / `(x: object)` before a ctx shape can claim them. Each shape
+    # matches `MultipartToolResponse[OutputT]` before plain `OutputT` so a
+    # multipart handler does not double-wrap.
+    @overload
+    def tool(
+        self,
+        func: Callable[[ToolContext[ChunkT], object], Coroutine[Any, Any, MultipartToolResponse[OutputT]]],
+        /,
+    ) -> Tool[Any, OutputT, ChunkT]: ...
+
     @overload
     def tool(
         self,
         func: Callable[[ToolContext[ChunkT], object], Awaitable[OutputT]],
         /,
     ) -> Tool[Any, OutputT, ChunkT]: ...
+
+    @overload
+    def tool(
+        self,
+        func: DefaultInputCtxCoroFn[ToolContext[ChunkT], InputT, MultipartToolResponse[OutputT]],
+        /,
+    ) -> DefaultedTool[InputT, OutputT, ChunkT]: ...
 
     @overload
     def tool(
@@ -533,9 +553,23 @@ class Genkit:
     @overload
     def tool(
         self,
+        func: Callable[[InputT, ToolContext[ChunkT]], Coroutine[Any, Any, MultipartToolResponse[OutputT]]],
+        /,
+    ) -> Tool[InputT, OutputT, ChunkT]: ...
+
+    @overload
+    def tool(
+        self,
         func: Callable[[InputT, ToolContext[ChunkT]], Awaitable[OutputT]],
         /,
     ) -> Tool[InputT, OutputT, ChunkT]: ...
+
+    @overload
+    def tool(
+        self,
+        func: CtxDefaultInputCoroFn[ToolContext[ChunkT], InputT, MultipartToolResponse[OutputT]],
+        /,
+    ) -> DefaultedTool[InputT, OutputT, ChunkT]: ...
 
     @overload
     def tool(
@@ -547,9 +581,23 @@ class Genkit:
     @overload
     def tool(
         self,
+        func: Callable[[ToolContext[ChunkT], InputT], Coroutine[Any, Any, MultipartToolResponse[OutputT]]],
+        /,
+    ) -> Tool[InputT, OutputT, ChunkT]: ...
+
+    @overload
+    def tool(
+        self,
         func: Callable[[ToolContext[ChunkT], InputT], Awaitable[OutputT]],
         /,
     ) -> Tool[InputT, OutputT, ChunkT]: ...
+
+    @overload
+    def tool(
+        self,
+        func: Callable[[object], Coroutine[Any, Any, MultipartToolResponse[OutputT]]],
+        /,
+    ) -> Tool[Any, OutputT]: ...
 
     @overload
     def tool(
@@ -561,9 +609,23 @@ class Genkit:
     @overload
     def tool(
         self,
+        func: Callable[[ToolContext[ChunkT]], Coroutine[Any, Any, MultipartToolResponse[OutputT]]],
+        /,
+    ) -> Tool[None, OutputT, ChunkT]: ...
+
+    @overload
+    def tool(
+        self,
         func: Callable[[ToolContext[ChunkT]], Awaitable[OutputT]],
         /,
     ) -> Tool[None, OutputT, ChunkT]: ...
+
+    @overload
+    def tool(
+        self,
+        func: DefaultInputCoroFn[InputT, MultipartToolResponse[OutputT]],
+        /,
+    ) -> DefaultedTool[InputT, OutputT]: ...
 
     @overload
     def tool(
@@ -575,9 +637,23 @@ class Genkit:
     @overload
     def tool(
         self,
+        func: Callable[[InputT], Coroutine[Any, Any, MultipartToolResponse[OutputT]]],
+        /,
+    ) -> Tool[InputT, OutputT]: ...
+
+    @overload
+    def tool(
+        self,
         func: Callable[[InputT], Awaitable[OutputT]],
         /,
     ) -> Tool[InputT, OutputT]: ...
+
+    @overload
+    def tool(
+        self,
+        func: Callable[[], Coroutine[Any, Any, MultipartToolResponse[OutputT]]],
+        /,
+    ) -> Tool[None, OutputT]: ...
 
     @overload
     def tool(
@@ -598,8 +674,10 @@ class Genkit:
         Can be used bare (``@ai.tool``) or with arguments (``@ai.tool()``,
         ``@ai.tool('custom_name', description='...')``).
 
-        The return annotation is what the model binds as ``outputSchema``.
-        Awaiting the tool directly returns what the function returned.
+        The return annotation is what the model and manifest bind as
+        ``outputSchema``. Awaiting the tool directly returns a
+        ``MultipartToolResponse[T]`` (a plain ``return value`` becomes
+        ``MultipartToolResponse(output=value)``).
 
         A tool takes at most one input, and that input's type is the schema the
         model fills in. For several fields, use one Pydantic model. To read the
@@ -843,7 +921,9 @@ class Genkit:
             # => The ramen is $14.50.
             ```
         """
-        action = await self._registry.resolve_action(ActionKind.TOOL, name)
+        action = await self._registry.resolve_action(ActionKind.TOOL_V2, name)
+        if action is None:
+            action = await self._registry.resolve_action(ActionKind.TOOL, name)
         if action is None:
             return None
         return Tool.from_action(action)

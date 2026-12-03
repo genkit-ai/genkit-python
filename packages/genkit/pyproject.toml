@@ -78,9 +78,6 @@ a2ui                  = ["genkit-a2ui>=0.14.0,<2"]
 amazon-bedrock        = ["genkit-amazon-bedrock>=0.14.0,<2"]
 anthropic             = ["genkit-anthropic>=0.14.0,<2"]
 django                = ["genkit-django>=0.14.0,<2"]
-# Frozen at the last release that shipped evaluators so `genkit[evaluators]`
-# resolves to 0.14 instead of installing post-0.14 genkit with no evaluator package.
-evaluators            = ["genkit-evaluators>=0.14.0,<0.15"]
 fastapi               = ["genkit-fastapi>=0.14.0,<2"]
 flask                 = ["genkit-flask>=0.14.0,<2"]
 google-cloud          = ["genkit-google-cloud>=0.14.0,<2"]
@@ -111,7 +108,6 @@ DEP002 = [
   "genkit-amazon-bedrock",
   "genkit-anthropic",
   "genkit-django",
-  "genkit-evaluators",
   "genkit-fastapi",
   "genkit-flask",
   "genkit-google-cloud",

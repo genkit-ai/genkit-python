@@ -558,3 +558,21 @@ def test_start_attributes_precedence_over_telemetry_labels() -> None:
     assert attrs['genkit:path'] == '/realPath'
     assert attrs['genkit:qualifiedPath'] == '/realPath'
     assert attrs['user:label'] == 'custom'
+
+
+@pytest.mark.asyncio
+async def test_run_in_new_span_accepts_async_callable_instance() -> None:
+    """run_in_new_span accepts an async callable instance and rejects a sync one."""
+
+    class AsyncBody:
+        async def __call__(self, _span: object) -> str:
+            return 'ok'
+
+    class SyncBody:
+        def __call__(self, _span: object) -> str:
+            return 'ok'
+
+    assert await run_in_new_span('callable-span', AsyncBody()) == 'ok'
+
+    with pytest.raises(TypeError, match='expected an async callback'):
+        await run_in_new_span('sync-span', SyncBody())  # type: ignore[arg-type]

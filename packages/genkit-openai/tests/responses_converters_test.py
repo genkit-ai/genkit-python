@@ -96,9 +96,14 @@ def test_non_text_system_part_raises() -> None:
             Part.from_media('https://x.example/menu.pdf', 'application/pdf'),
             {'type': 'input_file', 'file_url': 'https://x.example/menu.pdf'},
         ),
+        (
+            Part.from_media('data:application/pdf;base64,JVBE', 'application/pdf; charset=binary'),
+            {'type': 'input_file', 'filename': 'input.pdf', 'file_data': 'data:application/pdf;base64,JVBE'},
+        ),
         (Part.from_data({'dish': 'soup'}), {'type': 'input_text', 'text': '{"dish": "soup"}'}),
+        (Part.model_validate({'data': None}), {'type': 'input_text', 'text': 'null'}),
     ],
-    ids=['image', 'no-content-type', 'pdf-data-url', 'pdf-url', 'data'],
+    ids=['image', 'no-content-type', 'pdf-data-url', 'pdf-url', 'mime-params', 'data', 'null-data'],
 )
 def test_user_parts_map_to_input_content(part: Part, expected: dict[str, Any]) -> None:
     """User media, files and data parts become input_image, input_file or input_text."""
@@ -192,6 +197,19 @@ def test_stored_turn_keeps_reasoning_ids_without_encrypted_content() -> None:
 
     assert items[0] == {'type': 'reasoning', 'id': 'rs_1', 'summary': []}
     assert items[1]['id'] == 'm'
+
+
+def test_explicit_null_data_does_not_hide_the_part_kind() -> None:
+    """A tool request or response that also carries `data: null` replays as its own kind, not as data."""
+    request = Part.model_validate({'toolRequest': {'name': 'w', 'ref': 'call_1', 'input': {}}, 'data': None})
+    response = Part.model_validate({'toolResponse': {'name': 'w', 'ref': 'call_1', 'output': 'ok'}, 'data': None})
+
+    _, items = to_responses_input([_model(request), _user(response)], store=False)
+
+    assert items == [
+        {'type': 'function_call', 'call_id': 'call_1', 'name': 'w', 'arguments': '{}'},
+        {'type': 'function_call_output', 'call_id': 'call_1', 'output': 'ok'},
+    ]
 
 
 def test_tool_response_becomes_function_call_output() -> None:

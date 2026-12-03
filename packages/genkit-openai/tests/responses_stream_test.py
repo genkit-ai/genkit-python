@@ -72,7 +72,7 @@ class _Ctx:
 
 
 async def _stream(
-    body: str | httpx.AsyncByteStream, request: ModelRequest | None = None
+    body: str | httpx.AsyncByteStream, request: ModelRequest | None = None, ctx: _Ctx | None = None
 ) -> tuple[ModelResponse, list[ModelResponseChunk], list[dict[str, Any]]]:
     sent: list[dict[str, Any]] = []
 
@@ -85,7 +85,7 @@ async def _stream(
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
         client = AsyncOpenAI(api_key='test-key', http_client=http_client, max_retries=0)
-        ctx = _Ctx()
+        ctx = ctx or _Ctx()
         response = await OpenAIResponsesModel('gpt-5.5-pro', client).generate(request or _request(), ctx.ctx)
     return response, ctx.chunks, sent
 
@@ -314,3 +314,65 @@ async def test_wrapped_tool_arguments_from_item_done_when_no_deltas() -> None:
     [chunk] = chunks
     assert chunk.content[0].tool_request is not None
     assert chunk.content[0].tool_request.input == '"Rome"'
+
+
+@pytest.mark.asyncio
+async def test_tool_arguments_from_item_done_stream_when_no_deltas() -> None:
+    """With no argument deltas, a tool call sends one chunk with the arguments from output_item.done."""
+    item = {'type': 'function_call', 'id': 'fc_1', 'call_id': 'call_1', 'name': 'order', 'arguments': ''}
+    done = {**item, 'arguments': '{"dish": "soup"}', 'status': 'completed'}
+    body = _sse(
+        {'type': 'response.output_item.added', 'sequence_number': 1, 'output_index': 0, 'item': item},
+        {'type': 'response.output_item.done', 'sequence_number': 2, 'output_index': 0, 'item': done},
+        {'type': 'response.completed', 'sequence_number': 3, 'response': _response(output=[done])},
+    )
+
+    _, chunks, _ = await _stream(body)
+
+    [chunk] = chunks
+    assert chunk.content[0].tool_request is not None
+    assert chunk.content[0].tool_request.input == '{"dish": "soup"}'
+    assert chunk.content[0].tool_request.ref == 'call_1'
+
+
+@pytest.mark.asyncio
+async def test_failed_terminal_sends_no_held_tool_chunk() -> None:
+    """A failed response raises without first sending a held scalar-input tool call."""
+    request = _request(tools=[ToolDefinition(name='city', description='', input_schema={'type': 'string'})])
+    events = _function_call_events('city', ['{"input": "Rome"}'])
+    events[-1] = {
+        'type': 'response.failed',
+        'sequence_number': 99,
+        'response': _response('failed', error={'code': 'server_error', 'message': 'Boom'}),
+    }
+    ctx = _Ctx()
+
+    with pytest.raises(GenkitError):
+        await _stream(_sse(*events), request, ctx)
+
+    assert ctx.chunks == []
+
+
+class _ClosingStream(httpx.AsyncByteStream):
+    def __init__(self, body: bytes) -> None:
+        self._body = body
+        self.closed = False
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield self._body
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+@pytest.mark.asyncio
+async def test_error_event_closes_the_stream() -> None:
+    """An error event closes the HTTP stream before the error propagates."""
+    body = _ClosingStream(
+        _sse({'type': 'error', 'sequence_number': 1, 'code': 'server_error', 'message': 'Boom', 'param': None}).encode()
+    )
+
+    with pytest.raises(GenkitError):
+        await _stream(body)
+
+    assert body.closed

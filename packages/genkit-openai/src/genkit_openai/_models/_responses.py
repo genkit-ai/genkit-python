@@ -152,9 +152,8 @@ def _as_dict(value: object) -> dict[str, Any]:
 
 
 def _media_mime(url: str, content_type: str | None) -> str:
-    if content_type:
-        return content_type.lower()
-    return parse_data_uri_content_type(url).lower()
+    declared = content_type or parse_data_uri_content_type(url)
+    return declared.split(';', 1)[0].strip().lower()
 
 
 def _user_media_content(url: str, content_type: str | None) -> dict[str, Any]:
@@ -170,7 +169,18 @@ def _user_media_content(url: str, content_type: str | None) -> dict[str, Any]:
 
 
 def _is_data(part: Part) -> bool:
-    return part.data is not None or ('data' in part.model_fields_set and part.custom is None)
+    if part.data is not None:
+        return True
+    return (
+        'data' in part.model_fields_set
+        and part.custom is None
+        and part.text is None
+        and part.media is None
+        and part.reasoning is None
+        and part.tool_request is None
+        and part.tool_response is None
+        and part.resource is None
+    )
 
 
 def _tool_output(output: object) -> str:
@@ -720,51 +730,55 @@ class OpenAIResponsesModel:
         def send(part: Part) -> None:
             send_chunk(ModelResponseChunk(role=Role.MODEL, content=[part]))
 
-        async for raw_event in stream:
-            event = _as_dict(raw_event)
-            kind = event.get('type')
-            if kind == 'response.output_text.delta':
-                if delta := event.get('delta'):
-                    send(Part.from_text(delta))
-            elif kind == 'response.reasoning_summary_text.delta':
-                if delta := event.get('delta'):
-                    send(Part.from_reasoning(delta))
-            elif kind == 'response.output_item.added':
-                item = event.get('item') or {}
-                if item.get('type') == 'function_call':
-                    calls[event.get('output_index', len(calls))] = {
-                        'name': item.get('name') or '',
-                        'call_id': item.get('call_id') or None,
-                        'arguments': '',
-                    }
-            elif kind == 'response.function_call_arguments.delta':
-                call = calls.get(event.get('output_index', -1))
-                delta = event.get('delta') or ''
-                if call is None or not delta:
-                    continue
-                call['arguments'] += delta
-                if call['name'] not in wrapped:
-                    send(Part.from_tool_request(call['name'], input=delta, ref=call['call_id']))
-            elif kind == 'response.output_item.done':
-                item = event.get('item') or {}
-                if item.get('type') == 'image_generation_call' and item.get('result'):
-                    send(_image_part(item))
-                elif item.get('type') == 'function_call':
+        async with stream:
+            async for raw_event in stream:
+                event = _as_dict(raw_event)
+                kind = event.get('type')
+                if kind == 'response.output_text.delta':
+                    if delta := event.get('delta'):
+                        send(Part.from_text(delta))
+                elif kind == 'response.reasoning_summary_text.delta':
+                    if delta := event.get('delta'):
+                        send(Part.from_reasoning(delta))
+                elif kind == 'response.output_item.added':
+                    item = event.get('item') or {}
+                    if item.get('type') == 'function_call':
+                        calls[event.get('output_index', len(calls))] = {
+                            'name': item.get('name') or '',
+                            'call_id': item.get('call_id') or None,
+                            'arguments': '',
+                        }
+                elif kind == 'response.function_call_arguments.delta':
                     call = calls.get(event.get('output_index', -1))
-                    if call is not None and not call['arguments'] and isinstance(item.get('arguments'), str):
-                        call['arguments'] = item['arguments']
-            elif kind in _TERMINAL_EVENTS:
-                terminal = event.get('response') or {}
-            elif kind == 'error':
-                message = event.get('message')
-                raise GenkitError(
-                    status=status_for_error_code(event.get('code')),
-                    message=message if isinstance(message, str) and message else 'The response stream failed.',
-                )
+                    delta = event.get('delta') or ''
+                    if call is None or not delta:
+                        continue
+                    call['arguments'] += delta
+                    if call['name'] not in wrapped:
+                        send(Part.from_tool_request(call['name'], input=delta, ref=call['call_id']))
+                elif kind == 'response.output_item.done':
+                    item = event.get('item') or {}
+                    if item.get('type') == 'image_generation_call' and item.get('result'):
+                        send(_image_part(item))
+                    elif item.get('type') == 'function_call':
+                        call = calls.get(event.get('output_index', -1))
+                        if call is not None and not call['arguments'] and isinstance(item.get('arguments'), str):
+                            call['arguments'] = item['arguments']
+                            if call['arguments'] and call['name'] not in wrapped:
+                                send(Part.from_tool_request(call['name'], input=call['arguments'], ref=call['call_id']))
+                elif kind in _TERMINAL_EVENTS:
+                    terminal = event.get('response') or {}
+                elif kind == 'error':
+                    message = event.get('message')
+                    raise GenkitError(
+                        status=status_for_error_code(event.get('code')),
+                        message=message if isinstance(message, str) and message else 'The response stream failed.',
+                    )
 
         if terminal is None:
             raise GenkitError(status='INTERNAL', message='The Responses API stream ended before the response finished.')
 
+        result = from_response(terminal, request)
         held = [c for c in calls.values() if c['name'] in wrapped]
         if held:
             send_chunk(
@@ -776,4 +790,4 @@ class OpenAIResponsesModel:
                     ],
                 )
             )
-        return from_response(terminal, request)
+        return result

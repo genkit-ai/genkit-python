@@ -112,9 +112,61 @@ def reraise_openai_error(error: Exception) -> NoReturn:
     raise error
 
 
+def status_for_error_code(code: object) -> StatusName:
+    """Status for the ``code`` of an error a response or stream event reports."""
+    if not isinstance(code, str):
+        return 'UNKNOWN'
+    if code == 'invalid_prompt' or 'image' in code:
+        return 'INVALID_ARGUMENT'
+    if code == 'vector_store_timeout':
+        return 'DEADLINE_EXCEEDED'
+    return _ERROR_CODE_TO_STATUS.get(code, 'UNKNOWN')
+
+
 def _base_id(name: str) -> str:
     """The base model of a fine-tune id ``ft:<base>:<org>:<suffix>:<id>``, or the id unchanged."""
     return name.split(':')[1] if name.startswith('ft:') else name
+
+
+_DATED_SUFFIX = re.compile(r'-\d{4}-\d{2}-\d{2}$')
+
+
+def _undated(name: str) -> str:
+    """The alias of a dated snapshot id such as ``gpt-5-2025-08-07``, or the id unchanged."""
+    return _DATED_SUFFIX.sub('', name)
+
+
+# Tool types the caller's own code runs; they come back as calls for the app to execute.
+_CLIENT_EXECUTED_TOOL_TYPES = frozenset({
+    'function',
+    'custom',
+    'computer',
+    'computer_use_preview',
+    'local_shell',
+    'shell',
+    'apply_patch',
+})
+
+
+def check_hosted_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return ``config.tools`` as given, or raise for an entry the provider does not run itself."""
+    for tool in tools:
+        tool_type = tool.get('type')
+        if not isinstance(tool_type, str) or not tool_type:
+            raise GenkitError(
+                status='INVALID_ARGUMENT',
+                message="OpenAI plugin: every config tools entry needs a 'type', such as {'type': 'web_search'}.",
+            )
+        if tool_type in _CLIENT_EXECUTED_TOOL_TYPES:
+            raise GenkitError(
+                status='INVALID_ARGUMENT',
+                message=(
+                    f'OpenAI plugin: config tools entry of type {tool_type!r} runs in your app, not on the server. '
+                    'Config tools takes server-run tools (web_search, file_search, code_interpreter, '
+                    'image_generation, mcp); pass functions as generate(tools=[...]).'
+                ),
+            )
+    return [dict(tool) for tool in tools]
 
 
 def strip_markdown_fences(text: str) -> str:

@@ -85,8 +85,11 @@ from genkit_openai._models._model_info import (
     SUPPORTED_OPENAI_MODELS,
     KnownGpt,
     get_default_openai_model_info,
+    is_responses_only,
+    takes_function_tools_only_on_responses,
 )
-from genkit_openai._models._utils import _base_id, reraise_openai_error
+from genkit_openai._models._responses import OpenAIResponsesModel
+from genkit_openai._models._utils import _base_id, _undated, reraise_openai_error
 from genkit_openai._secrets import context_api_key
 from genkit_openai._typing import OpenAIConfig
 
@@ -344,23 +347,15 @@ def _classify_model(name: str) -> _ModelType:
     return _ModelType.CHAT
 
 
-_DATED_SUFFIX = re.compile(r'-\d{4}-\d{2}-\d{2}$')
-
-
-def _undated(name: str) -> str:
-    """The alias of a dated snapshot id such as ``gpt-5-2025-08-07``, or the id unchanged."""
-    return _DATED_SUFFIX.sub('', name)
-
-
 # Ids no host serves through Chat Completions or this plugin's other endpoints.
 _NON_CHAT_COMPLETIONS_PATTERN = re.compile(
     r'^gpt-[\w.-]*realtime|^(omni|text)-moderation|^gpt-live-|^sora'
     r'|^((text|code)-)?(babbage|curie|davinci)(-|:|$)|^((text|code)-)?ada(-\d{3}$|:)|^(text|code)-(similarity|search)-'
     r'|^gpt-3\.5-turbo-instruct'
 )
-# Ids OpenAI serves only on other APIs; compatible hosts may serve the same names on Chat Completions.
+# Ids OpenAI serves only on APIs this plugin doesn't call; compatible hosts may serve them on Chat Completions.
 _OPENAI_UNSUPPORTED_MODEL_PATTERN = re.compile(
-    r'codex|-pro\b|-cyber\b|daybreak|rosalind'
+    r'-cyber\b|daybreak|rosalind'
     r'|^gpt-oss-|(^|-)audio(-|$)|^computer-use|deep-research'
 )
 _LISTED_EXCEPTIONS = frozenset({'gpt-6-cyber'})
@@ -493,6 +488,57 @@ def _chat_model_info(name: str) -> ModelInfo:
     return _known_chat_model_info(name) or get_default_openai_model_info(name)
 
 
+def _responses_route(name: str, request: ModelRequest, *, on_openai: bool) -> tuple[bool, str | None]:
+    """Whether an OpenAI plugin call goes to the Responses API, and why when the caller didn't ask.
+
+    On OpenAI's own host, ids served only by the Responses API go there, as do
+    function-tool calls to models that take tools only there and calls with
+    config tools. Elsewhere every
+    id stays on Chat Completions unless ``transport='responses'``.
+
+    Raises:
+        GenkitError: INVALID_ARGUMENT for ``transport='chat_completions'`` on
+            a call Chat Completions can't serve.
+    """
+    config = request.config if isinstance(request.config, OpenAIConfig) else OpenAIConfig()
+    transport = config.transport
+    if transport == 'responses':
+        return True, None
+    if not on_openai:
+        return False, None
+    model_id = config.model or config.version or name
+    if is_responses_only(model_id):
+        if transport == 'chat_completions':
+            raise GenkitError(
+                status='INVALID_ARGUMENT',
+                message=(
+                    f"OpenAI plugin: {model_id} is served only by the Responses API; drop transport='chat_completions'."
+                ),
+            )
+        return True, f'{model_id} is served only by the Responses API'
+    if request.tools and takes_function_tools_only_on_responses(model_id):
+        if transport == 'chat_completions':
+            raise GenkitError(
+                status='INVALID_ARGUMENT',
+                message=(
+                    f'OpenAI plugin: {model_id} takes function tools only on the Responses API; '
+                    "drop transport='chat_completions' or the tools."
+                ),
+            )
+        return True, f'{model_id} takes function tools only on the Responses API'
+    if config.tools:
+        if transport == 'chat_completions':
+            raise GenkitError(
+                status='INVALID_ARGUMENT',
+                message=(
+                    "OpenAI plugin: config tools run only on the Responses API on OpenAI's host; "
+                    "drop transport='chat_completions' or the config tools."
+                ),
+            )
+        return True, 'config tools run only on the Responses API'
+    return False, None
+
+
 def default_openai_metadata(name: str) -> dict[str, Any]:
     return {
         'model': {'label': f'OpenAI - {name}', 'supports': {'multiturn': True}},
@@ -503,7 +549,9 @@ class OpenAI(Plugin):
     """A plugin for integrating OpenAI compatible models with the Genkit framework.
 
     This class registers OpenAI model handlers within a registry, allowing
-    interaction with supported OpenAI models.
+    interaction with supported OpenAI models. On OpenAI's own host, chat
+    models served only by the Responses API (pro and codex ids) are called
+    through it; any chat model opts in with ``config={'transport': 'responses'}``.
     """
 
     # The class default; an instance that targets Mistral is named 'mistral'
@@ -557,8 +605,9 @@ class OpenAI(Plugin):
                 ``MISTRAL_API_KEY`` when the target is Mistral.
             base_url: OpenAI API base URL up to and including ``/v1``, e.g.
                 ``https://openrouter.ai/api/v1``; the SDK appends
-                ``/chat/completions``. Defaults to ``OPENAI_BASE_URL``, then the
-                public API; with ``provider='mistral'``, ``https://api.mistral.ai/v1``
+                ``/chat/completions`` or ``/responses``. Defaults to
+                ``OPENAI_BASE_URL``, then the public API; with
+                ``provider='mistral'``, ``https://api.mistral.ai/v1``
                 (``OPENAI_BASE_URL`` is not read then).
             client_options: Other ``AsyncOpenAI`` settings, such as
                 ``organization``, ``project``, ``timeout``, ``max_retries``,
@@ -802,9 +851,18 @@ class OpenAI(Plugin):
 
         async def _generate(request: ModelRequest[OpenAIConfig], ctx: ModelContext) -> ModelResponse:
             client = self._client_for_call(request, ctx)
-            openai_model = OpenAIModelHandler(
-                OpenAIModel(name, client, supports=info.supports, mistral=self._uses_mistral_names(client))
-            )
+            mistral = self._uses_mistral_names(client)
+            if not mistral:
+                if request.config is not None:
+                    try:
+                        request.config = OpenAIModel._normalize_config(request.config)
+                    except ValueError as e:
+                        reraise_openai_error(e)
+                use_responses, reason = _responses_route(name, request, on_openai=_is_openai_host(client.base_url.host))
+                if use_responses:
+                    model = OpenAIResponsesModel(name, client, route_reason=reason)
+                    return await model.generate(request, ctx)
+            openai_model = OpenAIModelHandler(OpenAIModel(name, client, supports=info.supports, mistral=mistral))
             return await openai_model.generate(request, ctx)
 
         return Model(

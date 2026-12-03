@@ -28,6 +28,7 @@ from genkit_openai._models._utils import (
     MessageConverter,
     _base_id,
     check_extra_body,
+    check_hosted_tools,
     extract_response_metadata,
     merge_streamed_reasoning,
     reply_content,
@@ -48,8 +49,22 @@ logger = get_logger(__name__)
 # Genkit common fields that are not chat.completions.create() kwargs.
 # version becomes the wire model id; stop_sequences becomes stop; extra
 # becomes extra_body; max_output_tokens becomes max_tokens or
-# max_completion_tokens, per model.
-_GENKIT_ONLY = frozenset({'top_k', 'version', 'max_output_tokens', 'stop_sequences', 'extra'})
+# max_completion_tokens, per model. tools is appended to the converted tools;
+# the rest are settings for the OpenAI plugin's Responses API path.
+_GENKIT_ONLY = frozenset({
+    'top_k',
+    'version',
+    'max_output_tokens',
+    'stop_sequences',
+    'extra',
+    'transport',
+    'previous_response_id',
+    'reasoning_summary',
+    'tools',
+})
+
+# Settings only the Responses API takes; set on a Chat Completions call they raise.
+_RESPONSES_ONLY_FIELDS = ('previous_response_id', 'reasoning_summary')
 
 # Body fields Genkit builds from the request. `extra` can't set them: the
 # schema can't see inside the passthrough, and overwriting them silently would
@@ -374,6 +389,20 @@ def _unwrap_tool_inputs(message: Message, wrapped: frozenset[str]) -> Message:
     return _map_tool_requests(message, wrapped, wrap=False)
 
 
+def _strict_tool_parameters(tool: ToolDefinition) -> dict[str, Any]:
+    """A tool's input schema as strict-mode function parameters.
+
+    Function parameters must be an object, so a scalar tool input
+    (``async def tool(city: str)``) rides under one field.
+    """
+    parameters = tool.input_schema or {}
+    if _is_wrapped_tool_schema(parameters):
+        parameters = _wrap_tool_schema(parameters)
+    if parameters:
+        parameters = _ensure_strict_json_schema(parameters, path=(), root=parameters)
+    return parameters
+
+
 def _effective_tool_choice(request: ModelRequest) -> str | None:
     """The request's tool_choice, with 'required' relaxed to 'auto' once tools have answered.
 
@@ -392,6 +421,27 @@ def _effective_tool_choice(request: ModelRequest) -> str | None:
         if msg.role == Role.TOOL or any(p.tool_response is not None for p in msg.content):
             saw_tool_response = True
     return choice
+
+
+def _check_chat_completions_config(config: OpenAIConfig) -> None:
+    """Raise for a Responses API setting on a call that goes to Chat Completions."""
+    if config.transport == 'responses':
+        raise GenkitError(
+            status='INVALID_ARGUMENT',
+            message=(
+                "transport='responses' works only for OpenAI's own models; "
+                'this model is served through Chat Completions only.'
+            ),
+        )
+    for field in _RESPONSES_ONLY_FIELDS:
+        if getattr(config, field) is not None:
+            raise GenkitError(
+                status='INVALID_ARGUMENT',
+                message=(
+                    f'{field} is a Responses API setting; it applies only to OpenAI plugin models called with '
+                    "config={'transport': 'responses'}."
+                ),
+            )
 
 
 class OpenAIModel:
@@ -465,20 +515,12 @@ class OpenAIModel:
         """
         result = []
         for tool_definition in tools:
-            parameters = tool_definition.input_schema or {}
-            if _is_wrapped_tool_schema(parameters):
-                # Function parameters must be an object; a scalar tool input
-                # (``async def tool(city: str)``) rides under one field.
-                parameters = _wrap_tool_schema(parameters)
-            if parameters:
-                parameters = _ensure_strict_json_schema(parameters, path=(), root=parameters)
-
             function_call = {
                 'type': 'function',
                 'function': {
                     'name': tool_definition.name,
                     'description': tool_definition.description or '',
-                    'parameters': parameters,
+                    'parameters': _strict_tool_parameters(tool_definition),
                     'strict': True,
                 },
             }
@@ -651,10 +693,13 @@ class OpenAIModel:
                         "that takes it, pass extra={'reasoning_effort': 'max'}."
                     ),
                 )
+            _check_chat_completions_config(config)
             if config.version:
                 openai_config['model'] = config.version
             effective_model = config.model or config.version or self._model
             openai_config.update(_openai_create_kwargs(config=config, model=effective_model))
+            if config.tools:
+                openai_config['tools'] = [*openai_config.get('tools', []), *check_hosted_tools(config.tools)]
         if self._mistral:
             openai_config = mistral_chat_body(openai_config, top_k=top_k)
         return openai_config

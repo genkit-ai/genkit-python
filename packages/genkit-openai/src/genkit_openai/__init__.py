@@ -18,7 +18,11 @@
 """OpenAI-compatible model provider for Genkit.
 
 Registers OpenAI chat, image, text-to-speech, transcription, and embedding
-models under ``openai/``, using the official OpenAI Python SDK. ``base_url=``
+models under ``openai/``, using the official OpenAI Python SDK. Chat models
+use Chat Completions. On OpenAI's own host, pro and codex models, gpt-6-astra
+and gpt-6.1-sol calls with tools, and calls with config tools use the
+Responses API; any chat model opts in with ``config={'transport': 'responses'}``.
+``base_url=``
 points it at a proxy or gateway in front of OpenAI.
 ``Mistral()`` (or ``OpenAI(provider='mistral')``) registers Mistral's chat
 models and embedders under ``mistral/``. ``OpenAICompatible(name=..., base_url=...)``

@@ -17,7 +17,7 @@
 """OpenAI configuration for Genkit.
 
 This module defines configuration schemas that align with the OpenAI Chat
-Completions API.
+Completions API, plus the settings the OpenAI plugin sends to the Responses API.
 
 See Also:
     - OpenAI API Reference: https://platform.openai.com/docs/api-reference/chat/create
@@ -28,6 +28,7 @@ See Also:
     - Function Calling Guide: https://platform.openai.com/docs/guides/function-calling
     - Audio Guide: https://platform.openai.com/docs/guides/audio
     - Prompt Caching Guide: https://platform.openai.com/docs/guides/prompt-caching
+    - Responses API Reference: https://platform.openai.com/docs/api-reference/responses/create
 """
 
 from typing import Any, Literal
@@ -189,8 +190,26 @@ class OpenAIConfig(ModelConfig):
         service_tier: Processing tier (auto, default, flex, priority).
             See: https://platform.openai.com/docs/api-reference/chat/create#chat-create-service_tier
 
-        store: Store completion for distillation/evals.
+        store: Store completion for distillation/evals. On the Responses API,
+            whether OpenAI keeps the response so ``previous_response_id`` can
+            refer to it later; sent as ``false`` unless set.
             See: https://platform.openai.com/docs/api-reference/chat/create#chat-create-store
+
+        transport: Which OpenAI API serves the call (OpenAI plugin only).
+            ``'auto'`` or unset picks the default. On OpenAI's own host that
+            is the Responses API for pro and codex models, gpt-6-astra and
+            gpt-6.1-sol calls with tools, and calls with config tools; Chat
+            Completions otherwise. ``'responses'`` opts any OpenAI model in.
+
+        previous_response_id: Continue from a stored response (OpenAI plugin,
+            Responses API only). History up to the model turn that carries
+            this id is not sent again.
+
+        reasoning_summary: Ask for a summary of the model's reasoning
+            (OpenAI plugin, Responses API only).
+
+        tools: Server-run tools such as ``{'type': 'web_search'}``, sent
+            after the request's own function tools.
 
         metadata: Key-value pairs for the object (up to 16).
             See: https://platform.openai.com/docs/api-reference/chat/create#chat-create-metadata
@@ -328,3 +347,30 @@ class OpenAIConfig(ModelConfig):
     # https://platform.openai.com/docs/api-reference/chat/create#chat-create-web_search_options
     # https://platform.openai.com/docs/guides/tools-web-search
     web_search_options: dict[str, Any] | None = None
+
+    # https://platform.openai.com/docs/api-reference/responses/create
+    transport: Literal['auto', 'chat_completions', 'responses'] | None = Field(
+        default=None,
+        description=(
+            "OpenAI plugin only: 'responses' sends the call to the Responses API, 'chat_completions' to Chat "
+            "Completions. Unset or 'auto' uses the model's default."
+        ),
+    )
+
+    # https://platform.openai.com/docs/api-reference/responses/create#responses-create-previous_response_id
+    previous_response_id: str | None = Field(
+        default=None,
+        description='OpenAI plugin, Responses API only: the id of a stored response to continue from.',
+    )
+
+    # https://platform.openai.com/docs/api-reference/responses/create#responses-create-reasoning
+    reasoning_summary: Literal['auto', 'concise', 'detailed'] | None = Field(
+        default=None,
+        description="OpenAI plugin, Responses API only: a summary of the model's reasoning.",
+    )
+
+    # https://platform.openai.com/docs/guides/tools
+    tools: list[dict[str, Any]] | None = Field(
+        default=None,
+        description="Server-run tools, such as {'type': 'web_search'}, sent after the request's function tools.",
+    )

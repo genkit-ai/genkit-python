@@ -1,5 +1,5 @@
 {
-  "description": "Model ids from an OpenAI /v1/models listing, by how discovery treats them. 'chat': listed as a chat model. 'hidden': not listed. 'other': listed under a non-chat kind (embedder, speech, transcription, image). 'chat_without_tools': the 'chat' ids that reject function tools on Chat Completions.",
+  "description": "Model ids from an OpenAI /v1/models listing, by how discovery treats them. 'chat': listed as a chat model (pro and codex ids are served through the Responses API). 'hidden': not listed. 'other': listed under a non-chat kind (embedder, speech, transcription, image). 'chat_without_tools': the 'chat' ids that take no function tools on either API.",
   "chat": [
     "chat-latest",
     "gpt-4.1", "gpt-4.1-2025-04-14", "gpt-4.1-mini", "gpt-4.1-mini-2025-04-14",
@@ -12,11 +12,12 @@
     "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna",
     "gpt-6-sol", "gpt-6-luna", "gpt-6-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-cyber", "gpt-6-cyber-2026-10-06",
     "o3", "o3-2025-04-16",
+    "gpt-5-pro", "gpt-5-pro-2025-10-06", "gpt-5.2-pro", "gpt-5.2-pro-2025-12-11", "gpt-5.4-pro", "gpt-5.4-pro-2026-03-05", "gpt-5.5-pro", "gpt-5.5-pro-2026-04-23", "o3-pro", "o3-pro-2025-06-10",
+    "gpt-5.3-codex",
     "ft:gpt-4o-mini-2024-07-18:acme::abc123"
   ],
   "hidden": [
-    "gpt-5-pro", "gpt-5-pro-2025-10-06", "gpt-5.2-pro", "gpt-5.2-pro-2025-12-11", "gpt-5.4-pro", "gpt-5.4-pro-2026-03-05", "gpt-5.5-pro", "gpt-5.5-pro-2026-04-23", "o3-pro", "o3-pro-2025-06-10",
-    "gpt-5.3-codex", "gpt-oss-120b", "gpt-oss-20b", "gpt-5.6-cyber", "gpt-6-rosalind", "gpt-rosalind-research", "gpt-daybreak-1",
+    "gpt-oss-120b", "gpt-oss-20b", "gpt-5.6-cyber", "gpt-6-rosalind", "gpt-rosalind-research", "gpt-daybreak-1",
     "computer-use-preview", "computer-use-preview-2025-03-11", "o3-deep-research", "o3-deep-research-2025-06-26", "o4-mini-deep-research", "o4-mini-deep-research-2025-06-26", "sora-2", "sora-2-pro",
     "gpt-4o-audio-preview", "gpt-4o-audio-preview-2025-06-03", "gpt-4o-mini-audio-preview", "gpt-audio", "gpt-audio-1.5", "gpt-audio-2025-08-28", "gpt-audio-mini", "gpt-audio-mini-2025-12-15",
     "gpt-live-1", "gpt-live-transcribe",
@@ -31,5 +32,5 @@
     "whisper-1", "gpt-transcribe", "gpt-4o-transcribe", "gpt-4o-transcribe-diarize", "gpt-4o-mini-transcribe", "gpt-4o-mini-transcribe-2025-03-20", "gpt-4o-mini-transcribe-2025-12-15",
     "gpt-image-1-mini", "gpt-image-1.5", "gpt-image-2", "gpt-image-2-2026-04-21", "gpt-image-2.5-flare", "gpt-image-2.5-flare-2026-09-08", "gpt-image-2.5-sunburst", "gpt-image-2.5-sunburst-2026-09-08", "gpt-image-2.6-flare", "gpt-image-2.6-sunburst", "chatgpt-image-latest"
   ],
-  "chat_without_tools": ["gpt-6-astra", "gpt-6.1-sol", "gpt-5-search-api", "gpt-5-search-api-2025-10-14"]
+  "chat_without_tools": ["gpt-5-search-api", "gpt-5-search-api-2025-10-14"]
 }

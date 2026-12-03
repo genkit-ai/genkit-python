@@ -179,7 +179,7 @@ fi
 #   - exact intra-repo pins (e.g. genkit-openai==X.Y.Z in genkit-vertexai's extras)
 #   - capped intra-repo ranges: floor moves to $NEW_VERSION and major cap moves
 #     to max(2, major + 1), except 0.x-only specs explicitly capped at <1 or
-#     <0.Y (such as genkit-evaluators), which cap at the next minor <0.(Y+1)
+#     <0.Y (such as genkit-vertexai), which cap at the next minor <0.(Y+1)
 #     while on 0.x so dropping them in a later 0.x release won't break existing installs.
 CUR_RE=$(printf '%s' "$CURRENT_VERSION" | sed 's/\./\\./g')
 DEP_RE='\("genkit[a-z0-9-]*\(\[[a-z0-9,_-]*\]\)\{0,1\}\)'

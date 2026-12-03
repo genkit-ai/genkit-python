@@ -85,16 +85,21 @@ def _write_pkg(
     return pkg_dir
 
 
-def _make_workspace_fixture(py_root: Path, version: str = '0.12.0', *, include_evaluators: bool = True) -> None:
+def _make_workspace_fixture(
+    py_root: Path,
+    version: str = '0.12.0',
+    *,
+    include_vertexai: bool = False,
+) -> None:
     cap = consistency.expected_major_cap(version)
-    eval_cap = consistency.expected_major_cap(version, zero_x_only=True)
+    zero_x_cap = consistency.expected_major_cap(version, zero_x_only=True)
     extras: dict[str, list[str]] = {
         'openai': [f'genkit-openai>={version},<{cap}'],
-        'vertex-ai': [f'genkit-vertexai[anthropic,openai]>={version},<{cap}'],
-        'vertexai': [f'genkit-vertexai[anthropic,openai]>={version},<{cap}'],
+        'model-hub': [f'genkit-model-hub[anthropic,openai]>={version},<{cap}'],
+        'hub': [f'genkit-model-hub[anthropic,openai]>={version},<{cap}'],
     }
-    if include_evaluators:
-        extras['evaluators'] = [f'genkit-evaluators>={version},<{eval_cap}']
+    if include_vertexai:
+        extras['vertexai'] = [f'genkit-vertexai[anthropic,openai]>={version},<{zero_x_cap}']
 
     _write_pkg(
         py_root,
@@ -117,7 +122,7 @@ def _make_workspace_fixture(py_root: Path, version: str = '0.12.0', *, include_e
     )
     _write_pkg(
         py_root,
-        'genkit-vertexai',
+        'genkit-model-hub',
         version,
         dependencies=[f'genkit>={version},<{cap}'],
         optional_dependencies={
@@ -125,12 +130,16 @@ def _make_workspace_fixture(py_root: Path, version: str = '0.12.0', *, include_e
             'openai': [f'genkit-openai=={version}'],
         },
     )
-    if include_evaluators:
+    if include_vertexai:
         _write_pkg(
             py_root,
-            'genkit-evaluators',
+            'genkit-vertexai',
             version,
-            dependencies=[f'genkit>={version},<{eval_cap}', 'jsonata-python>=0.6.0'],
+            dependencies=[f'genkit>={version},<{zero_x_cap}'],
+            optional_dependencies={
+                'anthropic': [f'genkit-anthropic=={version}'],
+                'openai': [f'genkit-openai=={version}'],
+            },
         )
 
 
@@ -162,12 +171,11 @@ def test_real_workspace_passes_consistency_and_extras_contract() -> None:
     core_version = genkit_project['version']
     opt_deps = genkit_project['optional-dependencies']
 
-    # Both vertex-ai and vertexai aliases resolve to the same bounded target.
-    assert opt_deps['vertex-ai'] == [f'genkit-vertexai[anthropic,openai]>={core_version},<2']
-    assert opt_deps['vertexai'] == [f'genkit-vertexai[anthropic,openai]>={core_version},<2']
-    if 'evaluators' in opt_deps:
-        eval_cap = consistency.expected_major_cap(core_version, zero_x_only=True)
-        assert opt_deps['evaluators'] == [f'genkit-evaluators>={core_version},<{eval_cap}']
+    # Deprecated 0.x-only packages cap at the next minor, so a later 0.x can drop them.
+    zero_x_cap = consistency.expected_major_cap(core_version, zero_x_only=True)
+    assert opt_deps['vertex-ai'] == [f'genkit-vertexai[anthropic,openai]>={core_version},<{zero_x_cap}']
+    assert opt_deps['vertexai'] == [f'genkit-vertexai[anthropic,openai]>={core_version},<{zero_x_cap}']
+    assert 'evaluators' not in opt_deps
 
     # Every publishable plugin is reachable from at least one genkit[...] extra.
     referenced_plugins = {spec.split('[', 1)[0].split('>=', 1)[0] for specs in opt_deps.values() for spec in specs}
@@ -178,15 +186,15 @@ def test_real_workspace_passes_consistency_and_extras_contract() -> None:
     }
     assert referenced_plugins == all_plugins
 
-    # genkit-openai bounds openai>=1.99.2,<3.
+    # genkit-openai bounds openai>=1.106.0,<3; async-function api_key landed in 1.106.
     openai_project = consistency.load_pyproject(str(PY_DIR / 'packages' / 'genkit-openai' / 'pyproject.toml'))[
         'project'
     ]
-    assert 'openai>=1.99.2,<3' in openai_project['dependencies']
+    assert 'openai>=1.106.0,<3' in openai_project['dependencies']
 
 
-def test_bump_transition_0_12_0_to_0_13_0_rolls_floors_and_advances_minor_cap(tmp_path: Path) -> None:
-    _make_workspace_fixture(tmp_path, '0.12.0', include_evaluators=True)
+def test_bump_transition_0_12_0_to_0_13_0_rolls_floors_and_minor_cap(tmp_path: Path) -> None:
+    _make_workspace_fixture(tmp_path, '0.12.0', include_vertexai=True)
     assert _workspace_errors(tmp_path) == []
 
     _run_bump(tmp_path, '0.13.0')
@@ -195,25 +203,23 @@ def test_bump_transition_0_12_0_to_0_13_0_rolls_floors_and_advances_minor_cap(tm
     genkit_proj = consistency.load_pyproject(str(tmp_path / 'packages' / 'genkit' / 'pyproject.toml'))['project']
     assert genkit_proj['version'] == '0.13.0'
     assert genkit_proj['optional-dependencies']['openai'] == ['genkit-openai>=0.13.0,<2']
-    assert genkit_proj['optional-dependencies']['vertexai'] == ['genkit-vertexai[anthropic,openai]>=0.13.0,<2']
-    assert genkit_proj['optional-dependencies']['evaluators'] == ['genkit-evaluators>=0.13.0,<0.14']
+    assert genkit_proj['optional-dependencies']['hub'] == ['genkit-model-hub[anthropic,openai]>=0.13.0,<2']
+    assert genkit_proj['optional-dependencies']['vertexai'] == ['genkit-vertexai[anthropic,openai]>=0.13.0,<0.14']
 
     openai_proj = consistency.load_pyproject(str(tmp_path / 'packages' / 'genkit-openai' / 'pyproject.toml'))['project']
     assert openai_proj['dependencies'] == ['genkit>=0.13.0,<2', 'openai>=1.60.0,<3']
 
-    evals_proj = consistency.load_pyproject(str(tmp_path / 'packages' / 'genkit-evaluators' / 'pyproject.toml'))[
-        'project'
-    ]
-    assert evals_proj['dependencies'] == ['genkit>=0.13.0,<0.14', 'jsonata-python>=0.6.0']
-
     vertex_proj = consistency.load_pyproject(str(tmp_path / 'packages' / 'genkit-vertexai' / 'pyproject.toml'))[
         'project'
     ]
-    assert vertex_proj['optional-dependencies']['openai'] == ['genkit-openai==0.13.0']
+    assert vertex_proj['dependencies'] == ['genkit>=0.13.0,<0.14']
+
+    hub_proj = consistency.load_pyproject(str(tmp_path / 'packages' / 'genkit-model-hub' / 'pyproject.toml'))['project']
+    assert hub_proj['optional-dependencies']['openai'] == ['genkit-openai==0.13.0']
 
 
 def test_bump_transition_0_13_0_to_1_0_0_keeps_lt2_cap(tmp_path: Path) -> None:
-    _make_workspace_fixture(tmp_path, '0.13.0', include_evaluators=False)
+    _make_workspace_fixture(tmp_path, '0.13.0')
     assert _workspace_errors(tmp_path) == []
 
     _run_bump(tmp_path, '1.0.0')
@@ -222,21 +228,19 @@ def test_bump_transition_0_13_0_to_1_0_0_keeps_lt2_cap(tmp_path: Path) -> None:
     genkit_proj = consistency.load_pyproject(str(tmp_path / 'packages' / 'genkit' / 'pyproject.toml'))['project']
     assert genkit_proj['version'] == '1.0.0'
     assert genkit_proj['optional-dependencies']['openai'] == ['genkit-openai>=1.0.0,<2']
-    assert genkit_proj['optional-dependencies']['vertex-ai'] == ['genkit-vertexai[anthropic,openai]>=1.0.0,<2']
-    assert genkit_proj['optional-dependencies']['vertexai'] == ['genkit-vertexai[anthropic,openai]>=1.0.0,<2']
+    assert genkit_proj['optional-dependencies']['model-hub'] == ['genkit-model-hub[anthropic,openai]>=1.0.0,<2']
+    assert genkit_proj['optional-dependencies']['hub'] == ['genkit-model-hub[anthropic,openai]>=1.0.0,<2']
 
     openai_proj = consistency.load_pyproject(str(tmp_path / 'packages' / 'genkit-openai' / 'pyproject.toml'))['project']
     assert openai_proj['dependencies'] == ['genkit>=1.0.0,<2', 'openai>=1.60.0,<3']
 
-    vertex_proj = consistency.load_pyproject(str(tmp_path / 'packages' / 'genkit-vertexai' / 'pyproject.toml'))[
-        'project'
-    ]
-    assert vertex_proj['optional-dependencies']['anthropic'] == ['genkit-anthropic==1.0.0']
+    hub_proj = consistency.load_pyproject(str(tmp_path / 'packages' / 'genkit-model-hub' / 'pyproject.toml'))['project']
+    assert hub_proj['optional-dependencies']['anthropic'] == ['genkit-anthropic==1.0.0']
 
 
 @pytest.mark.parametrize('start_version', ['1.0.0', '1.2.0'])
 def test_bump_transition_1_x_to_2_0_0_advances_cap_to_lt3(tmp_path: Path, start_version: str) -> None:
-    _make_workspace_fixture(tmp_path, start_version, include_evaluators=False)
+    _make_workspace_fixture(tmp_path, start_version, include_vertexai=False)
     assert _workspace_errors(tmp_path) == []
 
     _run_bump(tmp_path, '2.0.0')
@@ -245,19 +249,17 @@ def test_bump_transition_1_x_to_2_0_0_advances_cap_to_lt3(tmp_path: Path, start_
     genkit_proj = consistency.load_pyproject(str(tmp_path / 'packages' / 'genkit' / 'pyproject.toml'))['project']
     assert genkit_proj['version'] == '2.0.0'
     assert genkit_proj['optional-dependencies']['openai'] == ['genkit-openai>=2.0.0,<3']
-    assert genkit_proj['optional-dependencies']['vertexai'] == ['genkit-vertexai[anthropic,openai]>=2.0.0,<3']
+    assert genkit_proj['optional-dependencies']['hub'] == ['genkit-model-hub[anthropic,openai]>=2.0.0,<3']
 
     openai_proj = consistency.load_pyproject(str(tmp_path / 'packages' / 'genkit-openai' / 'pyproject.toml'))['project']
     assert openai_proj['dependencies'] == ['genkit>=2.0.0,<3', 'openai>=1.60.0,<3']
 
-    vertex_proj = consistency.load_pyproject(str(tmp_path / 'packages' / 'genkit-vertexai' / 'pyproject.toml'))[
-        'project'
-    ]
-    assert vertex_proj['optional-dependencies']['openai'] == ['genkit-openai==2.0.0']
+    hub_proj = consistency.load_pyproject(str(tmp_path / 'packages' / 'genkit-model-hub' / 'pyproject.toml'))['project']
+    assert hub_proj['optional-dependencies']['openai'] == ['genkit-openai==2.0.0']
 
 
 def test_bump_transition_multi_digit_major_9_to_10(tmp_path: Path) -> None:
-    _make_workspace_fixture(tmp_path, '9.4.0', include_evaluators=False)
+    _make_workspace_fixture(tmp_path, '9.4.0', include_vertexai=False)
     assert _workspace_errors(tmp_path) == []
 
     _run_bump(tmp_path, '10.0.0')
@@ -282,7 +284,7 @@ def test_consistency_rejects_unbounded_or_misbounded_plugin_deps(
     bad_dep: str,
     expected_substring: str,
 ) -> None:
-    _make_workspace_fixture(tmp_path, '0.12.0', include_evaluators=False)
+    _make_workspace_fixture(tmp_path, '0.12.0', include_vertexai=False)
     _write_pkg(tmp_path, 'genkit-openai', '0.12.0', dependencies=[bad_dep])
 
     errors = _workspace_errors(tmp_path)
@@ -304,7 +306,7 @@ def test_consistency_enforces_third_party_bounds_policy(
     dep: str,
     expected_substring: str,
 ) -> None:
-    _make_workspace_fixture(tmp_path, '0.12.0', include_evaluators=False)
+    _make_workspace_fixture(tmp_path, '0.12.0', include_vertexai=False)
     _write_pkg(tmp_path, 'genkit-openai', '0.12.0', dependencies=['genkit>=0.12.0,<2', dep])
 
     errors = _workspace_errors(tmp_path)
@@ -321,7 +323,7 @@ def test_consistency_enforces_third_party_bounds_policy(
     ],
 )
 def test_consistency_accepts_policy_compliant_third_party_deps(tmp_path: Path, dep: str) -> None:
-    _make_workspace_fixture(tmp_path, '0.12.0', include_evaluators=False)
+    _make_workspace_fixture(tmp_path, '0.12.0', include_vertexai=False)
     _write_pkg(tmp_path, 'genkit-openai', '0.12.0', dependencies=['genkit>=0.12.0,<2', dep])
 
     assert _workspace_errors(tmp_path) == []
@@ -342,7 +344,7 @@ def test_consistency_scopes_package_caps_to_their_package(
     dep: str,
     expected_substring: str | None,
 ) -> None:
-    _make_workspace_fixture(tmp_path, '0.12.0', include_evaluators=False)
+    _make_workspace_fixture(tmp_path, '0.12.0', include_vertexai=False)
     _write_pkg(tmp_path, pkg, '0.12.0', dependencies=['genkit>=0.12.0,<2', dep])
 
     errors = _workspace_errors(tmp_path)
@@ -353,7 +355,7 @@ def test_consistency_scopes_package_caps_to_their_package(
 
 
 def test_consistency_rejects_missing_py_typed_and_classifier(tmp_path: Path) -> None:
-    _make_workspace_fixture(tmp_path, '0.12.0', include_evaluators=False)
+    _make_workspace_fixture(tmp_path, '0.12.0', include_vertexai=False)
     _write_pkg(
         tmp_path,
         'genkit-otel',
@@ -369,7 +371,7 @@ def test_consistency_rejects_missing_py_typed_and_classifier(tmp_path: Path) -> 
 
 
 def test_consistency_rejects_unretired_zero_x_package_at_1_0_0(tmp_path: Path) -> None:
-    _make_workspace_fixture(tmp_path, '1.0.0', include_evaluators=True)
+    _make_workspace_fixture(tmp_path, '1.0.0', include_vertexai=True)
 
     errors = _workspace_errors(tmp_path)
     assert any('0.x-only package (<1), which must be retired before 1.0.0' in err for err in errors), errors
@@ -384,7 +386,7 @@ def test_fallback_toml_parser_matches_tomllib_on_workspace_packages() -> None:
 
 
 def test_consistency_rejects_unbounded_extra_and_stale_exact_pin(tmp_path: Path) -> None:
-    _make_workspace_fixture(tmp_path, '0.12.0', include_evaluators=False)
+    _make_workspace_fixture(tmp_path, '0.12.0', include_vertexai=False)
     _write_pkg(
         tmp_path,
         'genkit',
@@ -394,7 +396,7 @@ def test_consistency_rejects_unbounded_extra_and_stale_exact_pin(tmp_path: Path)
     )
     _write_pkg(
         tmp_path,
-        'genkit-vertexai',
+        'genkit-model-hub',
         '0.12.0',
         dependencies=['genkit>=0.12.0,<2'],
         optional_dependencies={'openai': ['genkit-openai==0.11.0']},
@@ -408,7 +410,7 @@ def test_consistency_rejects_unbounded_extra_and_stale_exact_pin(tmp_path: Path)
 
 
 def test_bump_version_dry_run_leaves_files_untouched(tmp_path: Path) -> None:
-    _make_workspace_fixture(tmp_path, '0.12.0', include_evaluators=True)
+    _make_workspace_fixture(tmp_path, '0.12.0', include_vertexai=True)
     before = (tmp_path / 'packages' / 'genkit-openai' / 'pyproject.toml').read_text(encoding='utf-8')
 
     proc = _run_bump(tmp_path, '--dry-run', '0.13.0')
@@ -420,27 +422,25 @@ def test_bump_version_dry_run_leaves_files_untouched(tmp_path: Path) -> None:
 
 def test_bump_transition_0_13_0_to_rc_moves_every_intra_repo_bound(tmp_path: Path) -> None:
     """release_rc_python.yml calls bump_version X.Y.Z-rc.N; floors, caps, and pins move with the version."""
-    _make_workspace_fixture(tmp_path, '0.13.0', include_evaluators=False)
+    _make_workspace_fixture(tmp_path, '0.13.0', include_vertexai=False)
 
     _run_bump(tmp_path, '1.0.0-rc.1')
     assert _workspace_errors(tmp_path) == []
 
     genkit_proj = consistency.load_pyproject(str(tmp_path / 'packages' / 'genkit' / 'pyproject.toml'))['project']
     assert genkit_proj['version'] == '1.0.0-rc.1'
-    assert genkit_proj['optional-dependencies']['vertexai'] == ['genkit-vertexai[anthropic,openai]>=1.0.0-rc.1,<2']
+    assert genkit_proj['optional-dependencies']['hub'] == ['genkit-model-hub[anthropic,openai]>=1.0.0-rc.1,<2']
 
     openai_proj = consistency.load_pyproject(str(tmp_path / 'packages' / 'genkit-openai' / 'pyproject.toml'))['project']
     assert openai_proj['dependencies'] == ['genkit>=1.0.0-rc.1,<2', 'openai>=1.60.0,<3']
 
-    vertex_proj = consistency.load_pyproject(str(tmp_path / 'packages' / 'genkit-vertexai' / 'pyproject.toml'))[
-        'project'
-    ]
-    assert vertex_proj['optional-dependencies']['anthropic'] == ['genkit-anthropic==1.0.0-rc.1']
+    hub_proj = consistency.load_pyproject(str(tmp_path / 'packages' / 'genkit-model-hub' / 'pyproject.toml'))['project']
+    assert hub_proj['optional-dependencies']['anthropic'] == ['genkit-anthropic==1.0.0-rc.1']
 
 
 def test_rc_bump_with_unretired_zero_x_package_fails_consistency(tmp_path: Path) -> None:
     """A 1.0 RC cut while genkit-evaluators still exists fails check_consistency, so the RC job stops before push."""
-    _make_workspace_fixture(tmp_path, '0.13.0', include_evaluators=True)
+    _make_workspace_fixture(tmp_path, '0.13.0', include_vertexai=True)
 
     _run_bump(tmp_path, '1.0.0-rc.1')
 
@@ -451,7 +451,7 @@ def test_rc_bump_with_unretired_zero_x_package_fails_consistency(tmp_path: Path)
 @pytest.mark.parametrize('bad_version', ['1.0.0rc1', '1.0.0-beta.1', '1.0', 'v1.0.0'])
 def test_bump_version_rejects_malformed_versions(tmp_path: Path, bad_version: str) -> None:
     """Only X.Y.Z and X.Y.Z-rc.N are accepted."""
-    _make_workspace_fixture(tmp_path, '0.13.0', include_evaluators=False)
+    _make_workspace_fixture(tmp_path, '0.13.0', include_vertexai=False)
 
     with pytest.raises(subprocess.CalledProcessError) as exc_info:
         _run_bump(tmp_path, bad_version)
@@ -462,7 +462,7 @@ def test_bump_version_rejects_malformed_versions(tmp_path: Path, bad_version: st
 @pytest.mark.parametrize('bump_flag', ['--patch', '--minor', '--major'])
 def test_bump_version_rejects_bump_flags_when_current_is_rc(tmp_path: Path, bump_flag: str) -> None:
     """Relative bump flags on X.Y.Z-rc.N would skip X.Y.Z; callers must pass an explicit version."""
-    _make_workspace_fixture(tmp_path, '1.0.0-rc.1', include_evaluators=False)
+    _make_workspace_fixture(tmp_path, '1.0.0-rc.1', include_vertexai=False)
 
     with pytest.raises(subprocess.CalledProcessError) as exc_info:
         _run_bump(tmp_path, bump_flag)
@@ -482,7 +482,7 @@ def test_bump_version_rejects_bump_flags_when_current_is_rc(tmp_path: Path, bump
 )
 def test_bump_version_relative_flags_from_stable(tmp_path: Path, bump_flag: str, expected_version: str) -> None:
     """Relative bump flags continue to work when the current version is a stable X.Y.Z."""
-    _make_workspace_fixture(tmp_path, '0.13.0', include_evaluators=False)
+    _make_workspace_fixture(tmp_path, '0.13.0', include_vertexai=False)
 
     _run_bump(tmp_path, bump_flag)
     assert _workspace_errors(tmp_path) == []
@@ -493,7 +493,7 @@ def test_bump_version_relative_flags_from_stable(tmp_path: Path, bump_flag: str,
 
 def test_bump_transition_rc_to_next_rc_and_stable(tmp_path: Path) -> None:
     """Explicit bumps from X.Y.Z-rc.1 to X.Y.Z-rc.2 and then X.Y.Z rewrite all intra-repo bounds."""
-    _make_workspace_fixture(tmp_path, '1.0.0-rc.1', include_evaluators=False)
+    _make_workspace_fixture(tmp_path, '1.0.0-rc.1', include_vertexai=False)
 
     _run_bump(tmp_path, '1.0.0-rc.2')
     assert _workspace_errors(tmp_path) == []
@@ -504,10 +504,8 @@ def test_bump_transition_rc_to_next_rc_and_stable(tmp_path: Path) -> None:
     openai_proj = consistency.load_pyproject(str(tmp_path / 'packages' / 'genkit-openai' / 'pyproject.toml'))['project']
     assert openai_proj['dependencies'] == ['genkit>=1.0.0,<2', 'openai>=1.60.0,<3']
 
-    vertex_proj = consistency.load_pyproject(str(tmp_path / 'packages' / 'genkit-vertexai' / 'pyproject.toml'))[
-        'project'
-    ]
-    assert vertex_proj['optional-dependencies']['openai'] == ['genkit-openai==1.0.0']
+    hub_proj = consistency.load_pyproject(str(tmp_path / 'packages' / 'genkit-model-hub' / 'pyproject.toml'))['project']
+    assert hub_proj['optional-dependencies']['openai'] == ['genkit-openai==1.0.0']
 
 
 def test_release_rc_workflow_runs_bump_version_and_consistency_before_push() -> None:
@@ -519,3 +517,47 @@ def test_release_rc_workflow_runs_bump_version_and_consistency_before_push() -> 
     push_pos = workflow.index('git push origin')
     assert bump_pos < check_pos < push_pos
     assert 'sed -i' not in workflow
+
+
+def test_bump_rolls_deprecated_vertexai_minor_cap_like_evaluators(tmp_path: Path) -> None:
+    """genkit-vertexai is 0.x-only: its genkit dep and the genkit[vertexai] extras cap at the next minor."""
+    _make_workspace_fixture(tmp_path, '0.14.0', include_vertexai=False)
+    _write_pkg(
+        tmp_path,
+        'genkit',
+        '0.14.0',
+        dependencies=['pydantic>=2.11,<3'],
+        optional_dependencies={
+            'openai': ['genkit-openai>=0.14.0,<2'],
+            'model-hub': ['genkit-model-hub[anthropic,openai]>=0.14.0,<2'],
+            'vertexai': ['genkit-vertexai[anthropic,openai]>=0.14.0,<0.15'],
+        },
+    )
+    _write_pkg(
+        tmp_path,
+        'genkit-vertexai',
+        '0.14.0',
+        dependencies=['genkit>=0.14.0,<0.15'],
+        optional_dependencies={'anthropic': ['genkit-anthropic==0.14.0'], 'openai': ['genkit-openai==0.14.0']},
+    )
+    assert _workspace_errors(tmp_path) == []
+
+    _run_bump(tmp_path, '0.15.0')
+    assert _workspace_errors(tmp_path) == []
+
+    genkit_proj = consistency.load_pyproject(str(tmp_path / 'packages' / 'genkit' / 'pyproject.toml'))['project']
+    assert genkit_proj['optional-dependencies']['vertexai'] == ['genkit-vertexai[anthropic,openai]>=0.15.0,<0.16']
+    vertex_proj = consistency.load_pyproject(str(tmp_path / 'packages' / 'genkit-vertexai' / 'pyproject.toml'))[
+        'project'
+    ]
+    assert vertex_proj['dependencies'] == ['genkit>=0.15.0,<0.16']
+    assert vertex_proj['optional-dependencies']['anthropic'] == ['genkit-anthropic==0.15.0']
+
+
+def test_consistency_rejects_unretired_vertexai_at_1_0_0(tmp_path: Path) -> None:
+    """genkit-vertexai must be gone before a 1.0 release, the same rule as genkit-evaluators."""
+    _make_workspace_fixture(tmp_path, '1.0.0', include_vertexai=False)
+    _write_pkg(tmp_path, 'genkit-vertexai', '1.0.0', dependencies=['genkit>=1.0.0,<2'])
+
+    errors = _workspace_errors(tmp_path)
+    assert any('0.x-only package (<1), which must be retired before 1.0.0' in err for err in errors), errors

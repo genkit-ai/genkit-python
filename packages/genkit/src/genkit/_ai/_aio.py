@@ -747,7 +747,7 @@ class Genkit:
         return Tool.from_action(action)
 
     async def list_prompts(self) -> list[Prompt[Any, Any]]:
-        """Return every prompt registered on this app, sorted by registered name.
+        """Return every prompt registered on this app.
 
         Each entry is the handle ``ai.prompt(name, variant=...)`` returns:
         calling it generates, and ``render()`` builds the request without
@@ -768,8 +768,8 @@ class Genkit:
         await self._registry.initialize_all_plugins()
         actions = await self._registry.resolve_actions_by_kind(ActionKind.PROMPT)
         prompts: list[Prompt[Any, Any]] = []
-        for key in sorted(actions):
-            name, variant = prompt_name_and_variant(key, actions[key].metadata)
+        for key, action in actions.items():
+            name, variant = prompt_name_and_variant(key, action.metadata)
             prompts.append(self.prompt(name, variant=variant))
         return prompts
 

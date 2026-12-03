@@ -183,20 +183,22 @@ class Guest(BaseModel):
     name: str
 
 
-def _prompt_names(prompts: list[Prompt]) -> list[str | None]:
-    return [prompt.name for prompt in prompts]
+def _prompt_names(prompts: list[Prompt]) -> set[str | None]:
+    """The listed names, as a set: `list_prompts()` makes no promise about order."""
+    return {prompt.name for prompt in prompts}
 
 
 @pytest.mark.asyncio
-async def test_list_prompts_returns_prompt_handles_sorted_by_name() -> None:
-    """`await ai.list_prompts()` gives one Prompt handle per registered prompt, sorted by registered name."""
+async def test_list_prompts_returns_one_prompt_handle_per_prompt() -> None:
+    """`await ai.list_prompts()` gives one Prompt handle per registered prompt."""
     ai = Genkit()
     ai.define_prompt(name='welcome', prompt='Welcome {{name}}')
     ai.define_prompt(name='greet', prompt='Hello {{name}}')
 
     prompts = await ai.list_prompts()
 
-    assert _prompt_names(prompts) == ['greet', 'welcome']
+    assert len(prompts) == 2
+    assert _prompt_names(prompts) == {'greet', 'welcome'}
     assert all(isinstance(prompt, Prompt) for prompt in prompts)
 
 
@@ -215,7 +217,7 @@ async def test_list_prompts_lists_each_variant_as_its_own_prompt() -> None:
 
     prompts = await ai.list_prompts()
 
-    assert _prompt_names(prompts) == ['greet', 'greet.formal']
+    assert _prompt_names(prompts) == {'greet', 'greet.formal'}
 
 
 @pytest.mark.asyncio
@@ -230,7 +232,7 @@ async def test_list_prompts_lists_prompt_files_without_partials(tmp_path: Path) 
 
     prompts = await ai.list_prompts()
 
-    assert _prompt_names(prompts) == ['greet', 'greet.formal', 'myns/a']
+    assert _prompt_names(prompts) == {'greet', 'greet.formal', 'myns/a'}
 
 
 @pytest.mark.asyncio
@@ -291,10 +293,11 @@ async def test_prompt_describe_gives_description_and_input_schema() -> None:
     assert await greet.describe() == PromptDescription(
         name='greet', description='Say hello.', input_schema=Guest.model_json_schema()
     )
-    assert [await prompt.describe() for prompt in await ai.list_prompts()] == [
-        PromptDescription(name='greet', description='Say hello.', input_schema=Guest.model_json_schema()),
-        PromptDescription(name='plain', description=None, input_schema=None),
-    ]
+    described = {prompt.name: await prompt.describe() for prompt in await ai.list_prompts()}
+    assert described == {
+        'greet': PromptDescription(name='greet', description='Say hello.', input_schema=Guest.model_json_schema()),
+        'plain': PromptDescription(name='plain', description=None, input_schema=None),
+    }
 
 
 @pytest.mark.asyncio

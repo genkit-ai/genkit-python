@@ -44,7 +44,7 @@ classifiers = [
   "License :: OSI Approved :: Apache Software License",
 ]
 dependencies = [
-  "genkit>=0.14.0,<0.15",
+  "genkit>=0.15.0,<0.16",
   "google-auth[requests]>=2.14.1",
 ]
 description = "Deprecated, removed in the next release. Use genkit-anthropic[google-cloud] for Claude and genkit-openai[google-cloud] for other Model Garden models."
@@ -57,13 +57,13 @@ license = "Apache-2.0"
 name = "genkit-vertexai"
 readme = "README.md"
 requires-python = ">=3.10"
-version = "0.14.0"
+version = "0.15.0"
 
 [project.optional-dependencies]
 # Exact pins: Model Garden imports private modules from these packages.
 # bin/bump_version rewrites them and scripts/check_consistency.py checks them.
-anthropic = ["genkit-anthropic==0.14.0"]
-openai    = ["genkit-openai==0.14.0"]
+anthropic = ["genkit-anthropic==0.15.0"]
+openai    = ["genkit-openai==0.15.0"]
 
 [project.urls]
 "Bug Tracker"   = "https://github.com/genkit-ai/genkit-python/issues"

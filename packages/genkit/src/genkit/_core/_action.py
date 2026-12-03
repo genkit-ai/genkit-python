@@ -26,7 +26,7 @@ import re
 import sys
 import time
 import types
-from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
 from dataclasses import dataclass
@@ -198,10 +198,9 @@ class ActionKind(StrEnum):
     FLOW = 'flow'
     MODEL = 'model'
     PROMPT = 'prompt'
-    # A tool: run returns what the function returned. Generate runs this one.
+    # Legacy v1 tool kind, kept as a lookup fallback for actions registered by other code.
     TOOL = 'tool'
-    # The same tool returning the MultipartToolResponse envelope. The Dev UI
-    # lists and runs this one when both exist (same as JS and Go).
+    # Tool action returning the MultipartToolResponse envelope (matches Dart and JS v2).
     TOOL_V2 = 'tool.v2'
     UTIL = 'util'
 
@@ -889,7 +888,7 @@ class DefaultInputFn(Protocol[_FnInputT_contra, _FnOutputT_co]):
     type-check while ``await create_invoice()`` on a required input doesn't.
     """
 
-    def __call__(self, input: _FnInputT_contra = ..., /) -> Awaitable[_FnOutputT_co]: ...  # noqa: A002
+    def __call__(self, input: _FnInputT_contra = ..., /) -> Coroutine[Any, Any, _FnOutputT_co]: ...  # noqa: A002
 
 
 class CtxDefaultInputFn(Protocol[_FnCtxT_contra, _FnInputT_contra, _FnOutputT_co]):
@@ -900,7 +899,7 @@ class CtxDefaultInputFn(Protocol[_FnCtxT_contra, _FnInputT_contra, _FnOutputT_co
         ctx: _FnCtxT_contra,
         input: _FnInputT_contra = ...,  # noqa: A002
         /,
-    ) -> Awaitable[_FnOutputT_co]: ...
+    ) -> Coroutine[Any, Any, _FnOutputT_co]: ...
 
 
 class DefaultInputCtxFn(Protocol[_FnCtxT_contra, _FnInputT_contra, _FnOutputT_co]):
@@ -916,7 +915,7 @@ class DefaultInputCtxFn(Protocol[_FnCtxT_contra, _FnInputT_contra, _FnOutputT_co
         input: _FnInputT_contra = ...,  # noqa: A002
         ctx: _FnCtxT_contra = ...,
         /,
-    ) -> Awaitable[_FnOutputT_co]: ...
+    ) -> Coroutine[Any, Any, _FnOutputT_co]: ...
 
 
 # Generic streaming callback - use Callable[[ChunkT], None] for typed chunks
@@ -1138,8 +1137,8 @@ def _context_cls_for_kind(kind: ActionKind) -> type[ActionContext[Any]]:
         return EmbedContext
     # Tools and agents wrap or replace this base context in the AI layer:
     # call_tool_fn wraps it into ToolContext (adding resumed_metadata and
-    # original_input) for both the tool and its tool.v2 envelope, and
-    # BidiAction hands init/stream to AgentRuntime.run, which builds AgentContext.
+    # original_input), and BidiAction hands init/stream to AgentRuntime.run,
+    # which builds AgentContext.
     if kind in (ActionKind.TOOL, ActionKind.TOOL_V2, ActionKind.AGENT, ActionKind.CUSTOM):
         return ActionContext
     return FlowContext

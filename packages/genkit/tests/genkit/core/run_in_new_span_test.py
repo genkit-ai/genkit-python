@@ -271,7 +271,7 @@ async def test_tool_interrupt_marks_the_tool_span_interrupted_without_an_error_t
     async def transfer(inp: dict, ctx: ToolContext) -> str:  # noqa: ARG001
         raise Interrupt({'reason': 'needs_approval'})
 
-    action = await ai._registry.resolve_action(kind=ActionKind.TOOL, name='transfer')
+    action = await ai._registry.resolve_action(kind=ActionKind.TOOL_V2, name='transfer')
     assert action is not None
 
     with caplog.at_level(logging.DEBUG):

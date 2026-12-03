@@ -10,7 +10,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from pydantic import BaseModel
 
-from genkit import Genkit, GenkitError, Message, ModelResponse, Part
+from genkit import Genkit, GenkitError, Message, ModelResponse, MultipartToolResponse, Part
 from genkit._core._reflection import create_reflection_asgi_app
 from genkit._core._typing import FinishReason, Role, ToolRequest
 from genkit.testing import define_scripted_model
@@ -44,7 +44,7 @@ async def test_tool_with_no_input_uses_python_default() -> None:
     async def todays_soup(day: str = 'monday') -> str:
         return f'{day}: bouillabaisse'
 
-    assert await todays_soup() == 'monday: bouillabaisse'
+    assert await todays_soup() == MultipartToolResponse(output='monday: bouillabaisse')
 
 
 @pytest.mark.asyncio
@@ -116,7 +116,7 @@ async def test_dev_ui_run_tool_with_null_input_uses_python_default() -> None:
         return f'{day}: bouillabaisse'
 
     async with _dev_ui_client(ai) as client:
-        response = await client.post('/api/runAction', json={'key': '/tool/todays_soup', 'input': None})
+        response = await client.post('/api/runAction', json={'key': '/tool.v2/todays_soup', 'input': None})
 
     assert response.status_code == 200
-    assert response.json()['result'] == 'monday: bouillabaisse'
+    assert response.json()['result'] == {'output': 'monday: bouillabaisse'}

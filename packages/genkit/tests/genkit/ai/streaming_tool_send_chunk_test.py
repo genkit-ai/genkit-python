@@ -163,15 +163,15 @@ async def test_tool_chunk_type_inference_and_two_arg_compatibility() -> None:
 
     # 5. Streaming ephemeral Tool(fn) yields typed Step chunks
     stream = ephemeral.stream(KitchenTicket(dish='Short Rib', servings=2))
-    assert_type(stream, StreamResponse[Step, Recipe])  # ty: ignore[type-assertion-failure]
+    assert_type(stream, StreamResponse[Step, MultipartToolResponse[Recipe]])  # ty: ignore[type-assertion-failure]
     emitted = [chunk async for chunk in stream]
     assert emitted == [Step(stage='sear:Short Rib', percent=40)]
-    assert await stream.response == Recipe(title='Short Rib', steps=['sear', 'simmer'])
+    assert await stream.response == MultipartToolResponse(output=Recipe(title='Short Rib', steps=['sear', 'simmer']))
 
 
 @pytest.mark.asyncio
 async def test_tool_stream_yields_typed_chunks_and_output() -> None:
-    """Direct tool.stream(input) yields ChunkT directly and resolves OutputT directly."""
+    """Direct tool.stream(input) yields ChunkT directly and resolves MultipartToolResponse[OutputT]."""
     ai = Genkit()
 
     @ai.tool(name='deploy')
@@ -181,24 +181,24 @@ async def test_tool_stream_yields_typed_chunks_and_output() -> None:
         return 'https://service.run'
 
     stream = deploy.stream({})
-    assert_type(stream, StreamResponse[Step, str])
+    assert_type(stream, StreamResponse[Step, MultipartToolResponse[str]])
     got: list[Step] = []
     async for chunk in stream.stream:
         assert_type(chunk, Step)
         got.append(chunk)
     result = await stream.response
-    assert_type(result, str)
+    assert_type(result, MultipartToolResponse[str])
 
     assert got == [
         Step(stage='compile', percent=30),
         Step(stage='rollout', percent=90),
     ]
-    assert result == 'https://service.run'
+    assert result == MultipartToolResponse(output='https://service.run')
 
 
 @pytest.mark.asyncio
 async def test_tool_stream_returns_pydantic_output_directly() -> None:
-    """Direct tool.stream(input) resolves a Pydantic model OutputT instance directly."""
+    """Direct tool.stream(input) resolves MultipartToolResponse carrying a Pydantic model instance."""
     ai = Genkit()
 
     @ai.tool(name='cook')
@@ -207,19 +207,19 @@ async def test_tool_stream_returns_pydantic_output_directly() -> None:
         return Recipe(title='Tartine', steps=['toast', 'top'])
 
     stream = cook.stream({})
-    assert_type(stream, StreamResponse[Step, Recipe])
+    assert_type(stream, StreamResponse[Step, MultipartToolResponse[Recipe]])
     got = [chunk async for chunk in stream.stream]
-    recipe = await stream.response
-    assert_type(recipe, Recipe)
+    result = await stream.response
+    assert_type(result, MultipartToolResponse[Recipe])
 
     assert got == [Step(stage='prep', percent=50)]
-    assert isinstance(recipe, Recipe)
-    assert recipe == Recipe(title='Tartine', steps=['toast', 'top'])
+    assert isinstance(result.output, Recipe)
+    assert result.output == Recipe(title='Tartine', steps=['toast', 'top'])
 
 
 @pytest.mark.asyncio
 async def test_tool_call_without_stream_is_noop_for_send_chunk() -> None:
-    """Direct await tool(input) ignores send_chunk and returns OutputT directly."""
+    """Direct await tool(input) ignores send_chunk and returns MultipartToolResponse[OutputT]."""
     ai = Genkit()
 
     @ai.tool(name='deploy')
@@ -228,7 +228,7 @@ async def test_tool_call_without_stream_is_noop_for_send_chunk() -> None:
         return 'done'
 
     res = await deploy({})
-    assert res == 'done'
+    assert res == MultipartToolResponse(output='done')
 
 
 @pytest.mark.asyncio
@@ -242,13 +242,13 @@ async def test_bare_tool_decorator_streams_typed_chunks_and_output() -> None:
         return Recipe(title='Sourdough', steps=['mix', 'bake'])
 
     stream = deploy.stream({})
-    assert_type(stream, StreamResponse[Step, Recipe])
+    assert_type(stream, StreamResponse[Step, MultipartToolResponse[Recipe]])
     got = [chunk async for chunk in stream.stream]
-    recipe = await stream.response
-    assert_type(recipe, Recipe)
+    result = await stream.response
+    assert_type(result, MultipartToolResponse[Recipe])
 
     assert got == [Step(stage='bake', percent=80)]
-    assert recipe == Recipe(title='Sourdough', steps=['mix', 'bake'])
+    assert result == MultipartToolResponse(output=Recipe(title='Sourdough', steps=['mix', 'bake']))
 
 
 @pytest.mark.asyncio
@@ -331,17 +331,18 @@ async def test_wire_shape_parity_camelcase_basemodel_and_datetime_vs_direct_tool
     }
     assert _tool_outputs(response.messages) == [final_out]
 
-    # 2. Direct tool.stream() yields and resolves live KitchenUpdate BaseModel instances
+    # 2. Direct tool.stream() yields live KitchenUpdate chunks and resolves MultipartToolResponse[KitchenUpdate]
     direct = plate_dish.stream({})
-    assert_type(direct, StreamResponse[KitchenUpdate, KitchenUpdate])
+    assert_type(direct, StreamResponse[KitchenUpdate, MultipartToolResponse[KitchenUpdate]])
     direct_chunks = [c async for c in direct]
     direct_final = await direct.response
     assert len(direct_chunks) == 1
     assert isinstance(direct_chunks[0], KitchenUpdate)
     assert isinstance(direct_chunks[0].observed_at, datetime)
     assert direct_chunks[0] == KitchenUpdate(stage_name='torching_glaze', observed_at=prep_ts)
-    assert isinstance(direct_final, KitchenUpdate)
-    assert direct_final == KitchenUpdate(stage_name='plated', observed_at=plated_ts)
+    assert isinstance(direct_final, MultipartToolResponse)
+    assert isinstance(direct_final.output, KitchenUpdate)
+    assert direct_final.output == KitchenUpdate(stage_name='plated', observed_at=plated_ts)
 
 
 @pytest.mark.asyncio
@@ -797,7 +798,7 @@ async def test_generate_stream_nested_tool_call_does_not_inherit_outer_chunk_sen
         async for item in inner_stream:
             captured_inner_stream.append(item)
         await inner_stream.response
-        ctx.send_chunk(f'outer-after:{inner_res}')
+        ctx.send_chunk(f'outer-after:{inner_res.output}')
         return 'outer-done'
 
     pm.responses = [_model_calls(('outer_deploy', 'outer-1')), _model_says('ok')]

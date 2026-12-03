@@ -16,7 +16,7 @@
 
 """Tool registration, interruption, and request execution helpers for the Genkit framework."""
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
 from typing import Any, NoReturn, TypeVar, cast, overload
 
 from pydantic import BaseModel, ValidationError
@@ -42,7 +42,6 @@ from genkit._core._model import (
 )
 from genkit._core._registry import Registry
 from genkit._core._tool import (
-    ORIGINAL_OUTPUT_SCHEMA_KEY as ORIGINAL_OUTPUT_SCHEMA_KEY,
     DefaultedTool,
     Tool as _Tool,
     ToolContext as ToolContext,
@@ -265,7 +264,7 @@ def _define_tool(
     *,
     input_schema: type[BaseModel] | dict[str, object] | None = None,
 ) -> _Tool[Any, Any, Any]:
-    """Build a tool and register it (``/tool/<name>`` and its ``/tool.v2/<name>`` envelope).
+    """Build a tool and register it under ``/tool.v2/<name>``.
 
     The return annotation is what the model binds. ``input_schema=`` is for
     cases like define_interrupt where the handler signature cannot express
@@ -273,7 +272,7 @@ def _define_tool(
     """
     # A defaulted input builds a DefaultedTool, so isinstance agrees with
     # what define_tool's overloads promise.
-    cls = DefaultedTool if input_has_default(func, ActionKind.TOOL) else _Tool
+    cls = DefaultedTool if input_has_default(func, ActionKind.TOOL_V2) else _Tool
     built: _Tool[Any, Any, Any] = cls(func, name=name, description=description, input_schema=input_schema)
     registry.register_action_from_instance(built)
     return built
@@ -291,6 +290,19 @@ def _define_tool(
 #   Any arguments makes it ambiguous, and no order fixes that.
 # - A defaulted input returns ``DefaultedTool``. ``(x = ..., ctx = None)``
 #   also fits ``[InputT, ToolContext]``, so its shape comes before that one.
+# - Each shape matches ``-> MultipartToolResponse[T]`` before plain ``-> T``
+#   so ``OutputT`` is not double-wrapped.
+@overload
+def define_tool(
+    registry: Registry,
+    func: Callable[[ToolContext[ToolChunkT], object], Coroutine[Any, Any, MultipartToolResponse[ToolOutputT]]],
+    name: str | None = None,
+    description: str | None = None,
+    *,
+    input_schema: type[BaseModel] | dict[str, object] | None = None,
+) -> _Tool[Any, ToolOutputT, ToolChunkT]: ...
+
+
 @overload
 def define_tool(
     registry: Registry,
@@ -300,6 +312,17 @@ def define_tool(
     *,
     input_schema: type[BaseModel] | dict[str, object] | None = None,
 ) -> _Tool[Any, ToolOutputT, ToolChunkT]: ...
+
+
+@overload
+def define_tool(
+    registry: Registry,
+    func: DefaultInputCtxFn[ToolContext[ToolChunkT], ToolInputT, MultipartToolResponse[ToolOutputT]],
+    name: str | None = None,
+    description: str | None = None,
+    *,
+    input_schema: type[BaseModel] | dict[str, object] | None = None,
+) -> DefaultedTool[ToolInputT, ToolOutputT, ToolChunkT]: ...
 
 
 @overload
@@ -316,12 +339,34 @@ def define_tool(
 @overload
 def define_tool(
     registry: Registry,
+    func: Callable[[ToolInputT, ToolContext[ToolChunkT]], Coroutine[Any, Any, MultipartToolResponse[ToolOutputT]]],
+    name: str | None = None,
+    description: str | None = None,
+    *,
+    input_schema: type[BaseModel] | dict[str, object] | None = None,
+) -> _Tool[ToolInputT, ToolOutputT, ToolChunkT]: ...
+
+
+@overload
+def define_tool(
+    registry: Registry,
     func: Callable[[ToolInputT, ToolContext[ToolChunkT]], Awaitable[ToolOutputT]],
     name: str | None = None,
     description: str | None = None,
     *,
     input_schema: type[BaseModel] | dict[str, object] | None = None,
 ) -> _Tool[ToolInputT, ToolOutputT, ToolChunkT]: ...
+
+
+@overload
+def define_tool(
+    registry: Registry,
+    func: CtxDefaultInputFn[ToolContext[ToolChunkT], ToolInputT, MultipartToolResponse[ToolOutputT]],
+    name: str | None = None,
+    description: str | None = None,
+    *,
+    input_schema: type[BaseModel] | dict[str, object] | None = None,
+) -> DefaultedTool[ToolInputT, ToolOutputT, ToolChunkT]: ...
 
 
 @overload
@@ -338,12 +383,34 @@ def define_tool(
 @overload
 def define_tool(
     registry: Registry,
+    func: Callable[[ToolContext[ToolChunkT], ToolInputT], Coroutine[Any, Any, MultipartToolResponse[ToolOutputT]]],
+    name: str | None = None,
+    description: str | None = None,
+    *,
+    input_schema: type[BaseModel] | dict[str, object] | None = None,
+) -> _Tool[ToolInputT, ToolOutputT, ToolChunkT]: ...
+
+
+@overload
+def define_tool(
+    registry: Registry,
     func: Callable[[ToolContext[ToolChunkT], ToolInputT], Awaitable[ToolOutputT]],
     name: str | None = None,
     description: str | None = None,
     *,
     input_schema: type[BaseModel] | dict[str, object] | None = None,
 ) -> _Tool[ToolInputT, ToolOutputT, ToolChunkT]: ...
+
+
+@overload
+def define_tool(
+    registry: Registry,
+    func: Callable[[object], Coroutine[Any, Any, MultipartToolResponse[ToolOutputT]]],
+    name: str | None = None,
+    description: str | None = None,
+    *,
+    input_schema: type[BaseModel] | dict[str, object] | None = None,
+) -> _Tool[Any, ToolOutputT]: ...
 
 
 @overload
@@ -360,12 +427,34 @@ def define_tool(
 @overload
 def define_tool(
     registry: Registry,
+    func: Callable[[ToolContext[ToolChunkT]], Coroutine[Any, Any, MultipartToolResponse[ToolOutputT]]],
+    name: str | None = None,
+    description: str | None = None,
+    *,
+    input_schema: type[BaseModel] | dict[str, object] | None = None,
+) -> _Tool[None, ToolOutputT, ToolChunkT]: ...
+
+
+@overload
+def define_tool(
+    registry: Registry,
     func: Callable[[ToolContext[ToolChunkT]], Awaitable[ToolOutputT]],
     name: str | None = None,
     description: str | None = None,
     *,
     input_schema: type[BaseModel] | dict[str, object] | None = None,
 ) -> _Tool[None, ToolOutputT, ToolChunkT]: ...
+
+
+@overload
+def define_tool(
+    registry: Registry,
+    func: DefaultInputFn[ToolInputT, MultipartToolResponse[ToolOutputT]],
+    name: str | None = None,
+    description: str | None = None,
+    *,
+    input_schema: type[BaseModel] | dict[str, object] | None = None,
+) -> DefaultedTool[ToolInputT, ToolOutputT]: ...
 
 
 @overload
@@ -382,12 +471,34 @@ def define_tool(
 @overload
 def define_tool(
     registry: Registry,
+    func: Callable[[ToolInputT], Coroutine[Any, Any, MultipartToolResponse[ToolOutputT]]],
+    name: str | None = None,
+    description: str | None = None,
+    *,
+    input_schema: type[BaseModel] | dict[str, object] | None = None,
+) -> _Tool[ToolInputT, ToolOutputT]: ...
+
+
+@overload
+def define_tool(
+    registry: Registry,
     func: Callable[[ToolInputT], Awaitable[ToolOutputT]],
     name: str | None = None,
     description: str | None = None,
     *,
     input_schema: type[BaseModel] | dict[str, object] | None = None,
 ) -> _Tool[ToolInputT, ToolOutputT]: ...
+
+
+@overload
+def define_tool(
+    registry: Registry,
+    func: Callable[[], Coroutine[Any, Any, MultipartToolResponse[ToolOutputT]]],
+    name: str | None = None,
+    description: str | None = None,
+    *,
+    input_schema: type[BaseModel] | dict[str, object] | None = None,
+) -> _Tool[None, ToolOutputT]: ...
 
 
 @overload
@@ -409,12 +520,11 @@ def define_tool(
     *,
     input_schema: type[BaseModel] | dict[str, object] | None = None,
 ) -> _Tool[Any, Any, Any]:
-    """Register a function as a tool.
+    """Register a function as a ``tool.v2`` action.
 
-    The model sees the handler's return annotation as ``outputSchema``.
-    ``await tool(x)`` returns what the function returned. The registry also
-    stores ``/tool.v2/<name>``, which returns the ``MultipartToolResponse``
-    envelope; that's the one the Dev UI runs.
+    The model and manifest see the handler's declared return annotation as
+    ``outputSchema``. ``await tool(x)`` returns a ``MultipartToolResponse[T]``;
+    a plain ``return value`` becomes ``MultipartToolResponse(output=value)``.
 
     Args:
         registry: The registry to register the tool in.

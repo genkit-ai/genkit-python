@@ -37,6 +37,7 @@ from genkit import (
     GenkitError,
     Message,
     ModelResponse,
+    MultipartToolResponse,
     Part,
     Role,
     StreamResponse,
@@ -131,7 +132,7 @@ async def test_typed_actions_require_input_while_unit_actions_omit_it() -> None:
     assert (await stream_res.response).total_cents == 1800
 
     assert_type(await kitchen_status(), str)
-    assert_type(await list_specials(), list[str])
+    assert_type(await list_specials(), MultipartToolResponse[list[str]])
 
     with pytest.raises(GenkitError):
         await create_invoice()  # pyright: ignore[reportCallIssue]  # pyrefly: ignore[no-matching-overload]  # ty: ignore[invalid-argument-type]
@@ -169,7 +170,7 @@ async def test_defaulted_inputs_can_be_omitted() -> None:
     assert (await suggest_dish.run()).response == 'french: tartine'
     assert await suggest_dish.stream().response == 'french: tartine'
     assert await reprint_receipt() == 'last order'
-    assert await todays_soup() == 'monday: bouillabaisse'
+    assert await todays_soup() == MultipartToolResponse(output='monday: bouillabaisse')
 
     with pytest.raises(GenkitError):
         await suggest_dish(3)  # pyright: ignore[reportArgumentType]  # pyrefly: ignore[no-matching-overload]  # ty: ignore[invalid-argument-type]

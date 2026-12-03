@@ -237,19 +237,21 @@ async def test_resolve_tool_catalog_key_and_bare_name() -> None:
 
 
 @pytest.mark.asyncio
-async def test_resolve_tool_prefers_tool_and_falls_back_to_tool_v2() -> None:
-    """A bare name resolves ``tool`` first, then ``tool.v2`` (JS order); a ``/tool.v2/`` key picks the envelope."""
+async def test_resolve_tool_prefers_tool_v2_and_falls_back_to_tool() -> None:
+    """A bare name resolves ``tool.v2`` first, then falls back to legacy ``tool`` actions."""
     registry = Registry()
 
     async def tool_fn(x: str) -> str:
         return x
 
     echo = define_tool(registry, tool_fn, name='echo')
-    wire_only = registry.register_action(name='shot', kind=ActionKind.TOOL_V2, fn=tool_fn)
+    legacy_echo = registry.register_action(name='echo', kind=ActionKind.TOOL, fn=tool_fn)
+    legacy_only = registry.register_action(name='legacy', kind=ActionKind.TOOL, fn=tool_fn)
 
     assert await resolve_tool(registry, 'echo') is echo
-    assert await resolve_tool(registry, '/tool.v2/echo') is echo.wire_action
-    assert await resolve_tool(registry, 'shot') is wire_only
+    assert await resolve_tool(registry, '/tool.v2/echo') is echo
+    assert await resolve_tool(registry, '/tool/echo') is legacy_echo
+    assert await resolve_tool(registry, 'legacy') is legacy_only
 
 
 @pytest.mark.asyncio
@@ -366,7 +368,7 @@ async def test_generate_mcp_tool_echo_runs_the_dap_tool() -> None:
     assert call_log == ['hello']
     assert pm.last_request is not None
     assert pm.last_request.tools
-    # Raw DAP Action — no originalOutputSchema key — still advertises the handler return.
+    # Raw DAP Action still advertises the handler return schema directly.
     assert pm.last_request.tools[0].output_schema == {'type': 'string'}
     # Postcondition: resolving/running the tool via DAP still does not
     # persist `echo` under the root registry as a static tool (same check as above).

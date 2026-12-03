@@ -90,7 +90,6 @@ def _make_workspace_fixture(
     version: str = '0.12.0',
     *,
     include_vertexai: bool = False,
-    include_frozen_evaluators: bool = True,
 ) -> None:
     cap = consistency.expected_major_cap(version)
     zero_x_cap = consistency.expected_major_cap(version, zero_x_only=True)
@@ -99,8 +98,6 @@ def _make_workspace_fixture(
         'model-hub': [f'genkit-model-hub[anthropic,openai]>={version},<{cap}'],
         'hub': [f'genkit-model-hub[anthropic,openai]>={version},<{cap}'],
     }
-    if include_frozen_evaluators:
-        extras['evaluators'] = ['genkit-evaluators>=0.14.0,<0.15']
     if include_vertexai:
         extras['vertexai'] = [f'genkit-vertexai[anthropic,openai]>={version},<{zero_x_cap}']
 
@@ -178,8 +175,7 @@ def test_real_workspace_passes_consistency_and_extras_contract() -> None:
     zero_x_cap = consistency.expected_major_cap(core_version, zero_x_only=True)
     assert opt_deps['vertex-ai'] == [f'genkit-vertexai[anthropic,openai]>={core_version},<{zero_x_cap}']
     assert opt_deps['vertexai'] == [f'genkit-vertexai[anthropic,openai]>={core_version},<{zero_x_cap}']
-    # Retired packages stay frozen at the last release that shipped them.
-    assert opt_deps['evaluators'] == ['genkit-evaluators>=0.14.0,<0.15']
+    assert 'evaluators' not in opt_deps
 
     # Every publishable plugin is reachable from at least one genkit[...] extra.
     referenced_plugins = {spec.split('[', 1)[0].split('>=', 1)[0] for specs in opt_deps.values() for spec in specs}
@@ -188,7 +184,7 @@ def test_real_workspace_passes_consistency_and_extras_contract() -> None:
         for p in (PY_DIR / 'packages').iterdir()
         if p.is_dir() and p.name != 'genkit' and (p / 'pyproject.toml').exists()
     }
-    assert referenced_plugins - set(consistency.FROZEN_RETIRED_EXTRAS) == all_plugins
+    assert referenced_plugins == all_plugins
 
     # genkit-openai bounds openai>=1.106.0,<3; async-function api_key landed in 1.106.
     openai_project = consistency.load_pyproject(str(PY_DIR / 'packages' / 'genkit-openai' / 'pyproject.toml'))[
@@ -197,8 +193,8 @@ def test_real_workspace_passes_consistency_and_extras_contract() -> None:
     assert 'openai>=1.106.0,<3' in openai_project['dependencies']
 
 
-def test_bump_transition_0_12_0_to_0_13_0_rolls_floors_and_preserves_frozen_extra(tmp_path: Path) -> None:
-    _make_workspace_fixture(tmp_path, '0.12.0', include_vertexai=True, include_frozen_evaluators=True)
+def test_bump_transition_0_12_0_to_0_13_0_rolls_floors_and_minor_cap(tmp_path: Path) -> None:
+    _make_workspace_fixture(tmp_path, '0.12.0', include_vertexai=True)
     assert _workspace_errors(tmp_path) == []
 
     _run_bump(tmp_path, '0.13.0')
@@ -209,7 +205,6 @@ def test_bump_transition_0_12_0_to_0_13_0_rolls_floors_and_preserves_frozen_extr
     assert genkit_proj['optional-dependencies']['openai'] == ['genkit-openai>=0.13.0,<2']
     assert genkit_proj['optional-dependencies']['hub'] == ['genkit-model-hub[anthropic,openai]>=0.13.0,<2']
     assert genkit_proj['optional-dependencies']['vertexai'] == ['genkit-vertexai[anthropic,openai]>=0.13.0,<0.14']
-    assert genkit_proj['optional-dependencies']['evaluators'] == ['genkit-evaluators>=0.14.0,<0.15']
 
     openai_proj = consistency.load_pyproject(str(tmp_path / 'packages' / 'genkit-openai' / 'pyproject.toml'))['project']
     assert openai_proj['dependencies'] == ['genkit>=0.13.0,<2', 'openai>=1.60.0,<3']
@@ -221,28 +216,6 @@ def test_bump_transition_0_12_0_to_0_13_0_rolls_floors_and_preserves_frozen_extr
 
     hub_proj = consistency.load_pyproject(str(tmp_path / 'packages' / 'genkit-model-hub' / 'pyproject.toml'))['project']
     assert hub_proj['optional-dependencies']['openai'] == ['genkit-openai==0.13.0']
-
-
-def test_frozen_evaluators_extra_stays_pinned_across_bumps(tmp_path: Path) -> None:
-    _make_workspace_fixture(tmp_path, '0.14.0', include_vertexai=False, include_frozen_evaluators=True)
-    assert _workspace_errors(tmp_path) == []
-
-    for target in ('0.15.0', '1.0.0-rc.1', '1.0.0', '2.0.0'):
-        _run_bump(tmp_path, target)
-        assert _workspace_errors(tmp_path) == []
-        genkit_proj = consistency.load_pyproject(str(tmp_path / 'packages' / 'genkit' / 'pyproject.toml'))['project']
-        assert genkit_proj['optional-dependencies']['evaluators'] == ['genkit-evaluators>=0.14.0,<0.15']
-
-    # Mutating the frozen extra is rejected by check_consistency.
-    _write_pkg(
-        tmp_path,
-        'genkit',
-        '2.0.0',
-        dependencies=['pydantic>=2.11,<3'],
-        optional_dependencies={'evaluators': ['genkit-evaluators>=0.15.0,<0.16']},
-    )
-    errors = _workspace_errors(tmp_path)
-    assert any("frozen extra 'genkit-evaluators>=0.15.0,<0.16' must stay" in err for err in errors), errors
 
 
 def test_bump_transition_0_13_0_to_1_0_0_keeps_lt2_cap(tmp_path: Path) -> None:

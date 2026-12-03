@@ -122,10 +122,6 @@ source = ["packages"]
 [tool.uv]
 default-groups = ["dev", "lint"]
 override-dependencies = ["werkzeug>=3.1.6"]
-# genkit[evaluators] stays frozen at >=0.14.0,<0.15 in packages/genkit/pyproject.toml
-# so external resolvers backtrack to 0.14; exclude it from workspace locking so
-# bumping genkit to 0.15+ doesn't self-conflict on the retired extra.
-exclude-dependencies = ["genkit-evaluators"]
 
 [[tool.uv.index]]
 name = "pypi"

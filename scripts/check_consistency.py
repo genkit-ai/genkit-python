@@ -37,7 +37,12 @@ PY_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXPECTED_PYTHON = '>=3.10'
 # Deprecated packages capped at the next minor while on 0.x, so dropping them
 # in a later 0.x release doesn't leave an old copy installable next to a newer genkit.
-ZERO_X_ONLY_PACKAGES: frozenset[str] = frozenset({'genkit-evaluators', 'genkit-vertexai'})
+ZERO_X_ONLY_PACKAGES: frozenset[str] = frozenset({'genkit-vertexai'})
+# Retired packages kept as frozen extras on `genkit` so `genkit[<extra>]`
+# resolves to the last release that shipped them instead of an incompatible newer genkit.
+FROZEN_RETIRED_EXTRAS: dict[str, str] = {
+    'genkit-evaluators': 'genkit-evaluators>=0.14.0,<0.15',
+}
 
 _INTRA_REPO_NAME_RE = re.compile(r'^\s*(genkit(?:-[a-z0-9-]+)?)\b')
 _EXACT_PIN_RE = re.compile(r'^(genkit(?:-[a-z0-9-]+)?)(?:\[[a-z0-9,_-]+\])?==([^,;\s]+)$')
@@ -185,6 +190,13 @@ def _check_intra_repo_spec(
         return None
 
     dep_name = m_name.group(1)
+
+    # Frozen extras for retired packages stay pinned to their last compatible release.
+    if section.startswith('optional-dependencies.') and dep_name in FROZEN_RETIRED_EXTRAS:
+        expected_frozen = FROZEN_RETIRED_EXTRAS[dep_name]
+        if spec != expected_frozen:
+            return f"{section}: frozen extra '{spec}' must stay '{expected_frozen}'"
+        return None
 
     # Exact intra-repo pins (e.g. genkit-vertexai extras importing private sibling modules).
     if section.startswith('optional-dependencies.'):

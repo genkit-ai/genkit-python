@@ -179,21 +179,23 @@ fi
 #   - exact intra-repo pins (e.g. genkit-openai==X.Y.Z in genkit-vertexai's extras)
 #   - capped intra-repo ranges: floor moves to $NEW_VERSION and major cap moves
 #     to max(2, major + 1), except 0.x-only specs explicitly capped at <1 or
-#     <0.Y (such as genkit-evaluators), which cap at the next minor <0.(Y+1)
+#     <0.Y (such as genkit-vertexai), which cap at the next minor <0.(Y+1)
 #     while on 0.x so dropping them in a later 0.x release won't break existing installs.
+#   - retired extras (genkit-evaluators) stay frozen at their last compatible release.
 CUR_RE=$(printf '%s' "$CURRENT_VERSION" | sed 's/\./\\./g')
 DEP_RE='\("genkit[a-z0-9-]*\(\[[a-z0-9,_-]*\]\)\{0,1\}\)'
+FROZEN_SKIP='/genkit-evaluators/!'
 SED_ARGS=(
   -e "s/^version *= *\"$CUR_RE\"/version = \"$NEW_VERSION\"/"
-  -e "s/$DEP_RE==$CUR_RE\"/\\1==$NEW_VERSION\"/g"
-  -e "s/$DEP_RE>=$CUR_RE,<[2-9]\"/\\1>=$NEW_VERSION,<$NEW_CAP\"/g"
-  -e "s/$DEP_RE>=$CUR_RE,<[1-9][0-9][0-9]*\"/\\1>=$NEW_VERSION,<$NEW_CAP\"/g"
+  -e "${FROZEN_SKIP}s/$DEP_RE==$CUR_RE\"/\\1==$NEW_VERSION\"/g"
+  -e "${FROZEN_SKIP}s/$DEP_RE>=$CUR_RE,<[2-9]\"/\\1>=$NEW_VERSION,<$NEW_CAP\"/g"
+  -e "${FROZEN_SKIP}s/$DEP_RE>=$CUR_RE,<[1-9][0-9][0-9]*\"/\\1>=$NEW_VERSION,<$NEW_CAP\"/g"
 )
 if [ "$NEW_MAJOR" -eq 0 ]; then
   NEW_MINOR_CAP="0.$((NEW_MINOR + 1))"
   SED_ARGS+=(
-    -e "s/$DEP_RE>=$CUR_RE,<1\"/\\1>=$NEW_VERSION,<$NEW_MINOR_CAP\"/g"
-    -e "s/$DEP_RE>=$CUR_RE,<0\\.[0-9][0-9]*\"/\\1>=$NEW_VERSION,<$NEW_MINOR_CAP\"/g"
+    -e "${FROZEN_SKIP}s/$DEP_RE>=$CUR_RE,<1\"/\\1>=$NEW_VERSION,<$NEW_MINOR_CAP\"/g"
+    -e "${FROZEN_SKIP}s/$DEP_RE>=$CUR_RE,<0\\.[0-9][0-9]*\"/\\1>=$NEW_VERSION,<$NEW_MINOR_CAP\"/g"
   )
 fi
 

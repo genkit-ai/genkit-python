@@ -18,7 +18,6 @@ members = [
     "basic-flows",
     "context",
     "django-hello",
-    "evaluators",
     "flask-hello",
     "gemini-code-execution",
     "gemini-context-caching",
@@ -27,7 +26,6 @@ members = [
     "genkit-amazon-bedrock",
     "genkit-anthropic",
     "genkit-django",
-    "genkit-evaluators",
     "genkit-fastapi",
     "genkit-flask",
     "genkit-google-cloud",
@@ -992,25 +990,6 @@ wheels = [
 ]
 
 [[package]]
-name = "evaluators"
-version = "0.1.0"
-source = { editable = "samples/evaluators" }
-dependencies = [
-    { name = "genkit" },
-    { name = "genkit-evaluators" },
-    { name = "genkit-google-genai" },
-    { name = "pydantic" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "genkit", editable = "packages/genkit" },
-    { name = "genkit-evaluators", editable = "packages/genkit-evaluators" },
-    { name = "genkit-google-genai", editable = "packages/genkit-google-genai" },
-    { name = "pydantic", specifier = ">=2.11" },
-]
-
-[[package]]
 name = "exceptiongroup"
 version = "1.3.1"
 source = { registry = "https://pypi.org/simple" }
@@ -1256,7 +1235,7 @@ requires-dist = [
     { name = "genkit-amazon-bedrock", marker = "extra == 'amazon-bedrock'", editable = "packages/genkit-amazon-bedrock" },
     { name = "genkit-anthropic", marker = "extra == 'anthropic'", editable = "packages/genkit-anthropic" },
     { name = "genkit-django", marker = "extra == 'django'", editable = "packages/genkit-django" },
-    { name = "genkit-evaluators", marker = "extra == 'evaluators'", editable = "packages/genkit-evaluators" },
+    { name = "genkit-evaluators", marker = "extra == 'evaluators'", specifier = ">=0.14.0,<0.15" },
     { name = "genkit-fastapi", marker = "extra == 'fastapi'", editable = "packages/genkit-fastapi" },
     { name = "genkit-flask", marker = "extra == 'flask'", editable = "packages/genkit-flask" },
     { name = "genkit-google-cloud", marker = "extra == 'google-cloud'", editable = "packages/genkit-google-cloud" },
@@ -1374,16 +1353,14 @@ requires-dist = [
 [[package]]
 name = "genkit-evaluators"
 version = "0.14.0"
-source = { editable = "packages/genkit-evaluators" }
+source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "genkit" },
     { name = "jsonata-python" },
 ]
-
-[package.metadata]
-requires-dist = [
-    { name = "genkit", editable = "packages/genkit" },
-    { name = "jsonata-python", specifier = ">=0.6.0" },
+sdist = { url = "https://files.pythonhosted.org/packages/66/5a/4a5f3d0215d67abc3d46b8b6c6dcea8e39679c1a2f3bcff6304b5c75a675/genkit_evaluators-0.14.0.tar.gz", hash = "sha256:d006b2980004f5caa9b63b6d1c9dc11d3cdf8ce835e518c3e5c670744a3421f5", size = 8528, upload-time = "2026-11-19T16:16:05.715Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/95/10/ad2be7f4800399247f036a0337460f14928028cd3195c80327d71c2faefd/genkit_evaluators-0.14.0-py3-none-any.whl", hash = "sha256:34b527834112274908359d8af1055f10222f5f7c82c4f35989ce628475ab2009", size = 8979, upload-time = "2026-11-19T16:15:45.717Z" },
 ]
 
 [[package]]
@@ -1623,7 +1600,6 @@ dependencies = [
     { name = "genkit-amazon-bedrock" },
     { name = "genkit-anthropic" },
     { name = "genkit-django" },
-    { name = "genkit-evaluators" },
     { name = "genkit-fastapi" },
     { name = "genkit-flask" },
     { name = "genkit-google-cloud", extra = ["firestore"] },
@@ -1679,7 +1655,6 @@ requires-dist = [
     { name = "genkit-amazon-bedrock", editable = "packages/genkit-amazon-bedrock" },
     { name = "genkit-anthropic", editable = "packages/genkit-anthropic" },
     { name = "genkit-django", editable = "packages/genkit-django" },
-    { name = "genkit-evaluators", editable = "packages/genkit-evaluators" },
     { name = "genkit-fastapi", editable = "packages/genkit-fastapi" },
     { name = "genkit-flask", editable = "packages/genkit-flask" },
     { name = "genkit-google-cloud", extras = ["firestore"], editable = "packages/genkit-google-cloud" },

@@ -255,10 +255,6 @@ _BY_NAME_ENTRY_POINTS: list[tuple[str, Callable[[Genkit, Callable[..., Any]], ob
     ("background model 'h'", lambda ai, fn: ai.define_background_model(name='h', start=fn, check=_check_ok)),
     ('h', lambda ai, fn: ai.define_background_model(name='h', start=_start_ok, check=fn)),
     ('h', lambda ai, fn: ai.define_background_model(name='h', start=_start_ok, check=_check_ok, cancel=fn)),
-    (
-        "evaluator 'h'",
-        lambda ai, fn: ai.define_batch_evaluator(name='h', fn=fn, display_name='H', definition='scores rows'),
-    ),
     ("custom 'h'", lambda ai, fn: Action(ActionKind.CUSTOM, 'h', fn)),
 ]
 

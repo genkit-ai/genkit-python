@@ -34,7 +34,15 @@ _OTHER: list[str] = _FIXTURE['other']
 _NO_TOOLS = set(_FIXTURE['chat_without_tools'])
 
 # Not in the catalog, so discovery gives them generic info with no tools flag.
-_UNCATALOGED_CHAT_IDS = {'gpt-6-cyber', 'gpt-6-cyber-2026-10-06', 'ft:gpt-4o-mini-2024-07-18:acme::abc123'}
+_UNCATALOGED_CHAT_IDS = {
+    'gpt-6-cyber',
+    'gpt-6-cyber-2026-10-06',
+    'gpt-5-pro',
+    'gpt-5-pro-2025-10-06',
+    'o3-pro',
+    'o3-pro-2025-06-10',
+    'ft:gpt-4o-mini-2024-07-18:acme::abc123',
+}
 
 
 async def _listed() -> dict[str, Action]:
@@ -67,8 +75,6 @@ _HIDDEN_ON_EVERY_HOST = [
 ]
 _HIDDEN_ON_OPENAI = [
     'gpt-oss-120b',
-    'gpt-5-codex',
-    'o3-pro',
     'qwen-audio-turbo',
     'perplexity/sonar-deep-research',
     'dall-e-3',
@@ -76,6 +82,8 @@ _HIDDEN_ON_OPENAI = [
 ]
 _LISTED_ON_EVERY_HOST = [
     'my-chat-model',
+    'gpt-5-codex',
+    'o3-pro',
     'my-realtime-llama',
     'llama-3-davinci',
     'marie-curie-7b',
@@ -165,7 +173,7 @@ def test_fixture_classes_are_disjoint() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize('model_id', _CHAT)
 async def test_chat_ids_are_listed_as_chat_models(model_id: str) -> None:
-    """Every id Chat Completions serves with text output is listed as a chat model."""
+    """Every id Chat Completions or the Responses API serves with text output is listed as a chat model."""
     listed = await _listed()
     assert model_id in listed
     assert _is_chat(listed[model_id])
@@ -232,6 +240,6 @@ async def test_image_ids_with_announced_shutdown_are_listed_as_deprecated(model_
 @pytest.mark.asyncio
 @pytest.mark.parametrize('model_id', sorted(set(_CHAT) - _UNCATALOGED_CHAT_IDS))
 async def test_listed_chat_models_declare_tool_support(model_id: str) -> None:
-    """supports.tools is false only where Chat Completions rejects function tools."""
+    """supports.tools is false only for ids that take no function tools on either API."""
     supports = _model_meta((await _listed())[model_id])['supports']
     assert supports['tools'] is (model_id not in _NO_TOOLS)

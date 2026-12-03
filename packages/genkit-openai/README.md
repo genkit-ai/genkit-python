@@ -57,11 +57,76 @@ OpenAI(
 
 For a server that isn't OpenAI, use `OpenAICompatible` below.
 
+## Responses API
+
+Pro and codex models (`gpt-5.5-pro`, `gpt-5.3-codex`, their dated snapshots)
+are served only by OpenAI's Responses API, and the plugin calls it for them.
+Any other OpenAI model opts in with `transport`:
+
+```python
+from genkit_openai import OpenAI, OpenAIConfig
+
+# 1. Pro and codex ids go to the Responses API on their own
+res = await ai.generate(model=OpenAI.gpt('gpt-5.5-pro'), prompt='Plan a tasting menu.')
+
+# 2. Other models opt in
+res = await ai.generate(
+    model=OpenAI.gpt('gpt-5.5', config=OpenAIConfig(transport='responses')),
+    prompt='Plan a tasting menu.',
+    config={'reasoning_effort': 'high', 'reasoning_summary': 'auto'},
+)
+
+# 3. OpenAI's server-run tools go in config tools
+res = await ai.generate(
+    model=OpenAI.gpt('gpt-5.5-pro'),
+    prompt='Which bakeries near the Louvre open before 7am?',
+    config={'tools': [{'type': 'web_search'}]},
+)
+
+# 4. Chat Completions settings fail the call with INVALID_ARGUMENT
+res = await ai.generate(model=OpenAI.gpt('gpt-5.5-pro'), prompt='hi', config={'seed': 1})
+# => finish_reason FAILED, error names 'seed'
+```
+
+- `store` is sent as `false` unless you set it, so OpenAI keeps nothing. Each
+  call then sends the whole history, and reasoning models get their
+  encrypted reasoning back (`include=['reasoning.encrypted_content']`) so it
+  replays on the next turn. Keep the history parts' `metadata` (`itemId`,
+  `encryptedContent`) when you store it; it round-trips through JSON.
+- With `store=True`, OpenAI keeps each response. Pass a model turn's
+  `message.metadata['responseId']` as `previous_response_id` on the next call
+  and only the messages after that turn are sent. Every call in the chain
+  needs `store=True`. System messages are sent as `instructions` on every
+  call, since they don't carry over.
+- `transport='responses'` works only on `OpenAI()` models. `Mistral()`,
+  `OpenAICompatible` and Model Garden fail it with `INVALID_ARGUMENT`, as they
+  do `previous_response_id` and `reasoning_summary`.
+- Behind `base_url=` (a proxy or gateway), every id stays on Chat Completions
+  by default, pro and codex ids included; pass `transport='responses'` for
+  them if the gateway serves `/responses`.
+- On OpenAI's host, a call with config `tools` goes to the Responses API;
+  `transport='chat_completions'` with them fails with `INVALID_ARGUMENT`.
+  Behind `base_url=`, config `tools` go out on Chat Completions, after the
+  request's own tools. Entries the caller runs (`function`, `custom`,
+  `computer`, shells) fail with `INVALID_ARGUMENT` on either API; register
+  functions with `@ai.tool()`.
+- Hosted tool calls, refusals and other items with no Genkit part kind come
+  back in `Part.custom['responsesItem']` and are sent back as they came. A
+  Chat Completions call drops those parts from the history, and fails on
+  media in a model turn, such as a generated image.
+- Generated images go back to the model only with `store=True`. With the
+  default `store=False` the API refuses them, so they are left out of the
+  history sent and the model sees only the turn's text.
+- Pro models can take minutes to answer. Raise the client timeout with
+  `OpenAI(client_options={'timeout': 900})` if calls time out.
+
 ## Tools on reasoning models
 
 On Chat Completions, some reasoning models, such as `gpt-6-sol`, accept
 function tools only with `reasoning_effort='none'` and do not default to it.
-Set it when you pass tools:
+Set it when you pass tools. `gpt-6-astra` and `gpt-6.1-sol` take function
+tools only on the Responses API, so a call to them with tools goes there;
+`transport='chat_completions'` with tools fails with `INVALID_ARGUMENT`.
 
 ```python
 res = await ai.generate(
@@ -75,7 +140,8 @@ res = await ai.generate(
 ## Model discovery
 
 Discovery lists the host's `/v1/models` ids, minus ids this plugin cannot
-serve on that host. A hidden id still resolves by name. Ids that OpenAI has
+serve on that host. On OpenAI, pro and codex ids are listed and served
+through the Responses API. A hidden id still resolves by name. Ids that OpenAI has
 shut down are not registered at startup. They resolve by name with generic
 capabilities, for OpenAI-compatible hosts that still serve them. A dated
 snapshot such as `gpt-5-2025-08-07` takes the capabilities and stage of its
@@ -310,6 +376,11 @@ res = await ai.generate(
   `stop`. OpenAI's own names (`max_tokens`, `max_completion_tokens`, `stop`)
   are not declared on `OpenAIConfig`, so passing them at the top level raises
   `INVALID_ARGUMENT`.
+- `transport`, `previous_response_id`, `reasoning_summary` and `tools` are
+  the Responses API settings above. On the Responses API, `reasoning_effort`
+  goes out as `reasoning.effort`, `verbosity` as `text.verbosity`, and
+  `max_output_tokens` under its own name; `stop_sequences`, `seed`, `n` and
+  the other Chat Completions-only settings fail with `INVALID_ARGUMENT`.
 - `extra` goes out as top-level request body fields. A key in `extra`
   replaces a setting of the same name (including `max_tokens` or
   `max_completion_tokens` for OpenAI-compatible servers). An API key in

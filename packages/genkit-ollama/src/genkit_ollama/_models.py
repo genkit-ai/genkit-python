@@ -90,7 +90,7 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal, cast
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote_to_bytes, urlsplit, urlunsplit
 
 import httpx
 import ollama as ollama_api
@@ -129,6 +129,7 @@ def _image_fetch_client() -> httpx.AsyncClient:
 # sending the first 20MB.
 _MAX_MEDIA_DOWNLOAD_BYTES = 20 * 1024 * 1024
 _ASCII_WHITESPACE = str.maketrans('', '', ' \t\n\r\f\v')
+_SUPPORTED_TOOL_IMAGE_MIMES = frozenset({'image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'image/gif'})
 
 
 async def _download_media(url: str) -> bytes:
@@ -190,6 +191,74 @@ def _redact_url(url: str) -> str:
 
 def _media_too_large(url: str) -> GenkitError:
     return GenkitError(status='INVALID_ARGUMENT', message=f'media at {_redact_url(url)} is larger than 20MB')
+
+
+def _normalize_tool_content_part(item: object) -> Part | None:
+    """Normalize a tool-response content entry (``Part`` or camelCase wire dict) to a ``Part``."""
+    if isinstance(item, Part):
+        return item
+    try:
+        return Part.model_validate(item)
+    except ValidationError:
+        return None
+
+
+def _media_content_type(url: str, content_type: str | None) -> str:
+    """Resolve the normalized MIME type from ``content_type``, a ``data:`` URL, or URL extension."""
+    if content_type:
+        return content_type.split(';', 1)[0].strip().lower()
+    if url.startswith('data:'):
+        header, _, _ = url[5:].partition(',')
+        first = header.split(';', 1)[0].strip().lower()
+        if first and '=' not in first:
+            return first
+        return 'text/plain'
+    guessed, _ = mimetypes.guess_type(urlsplit(url).path, strict=False)
+    return guessed.lower() if guessed else ''
+
+
+def _data_url_charset(url: str) -> str:
+    """Extract the ``charset`` parameter from a ``data:`` URL header, defaulting to ``'utf-8'``."""
+    header, comma, _ = url[5:].partition(',')
+    if not comma:
+        return 'utf-8'
+    for token in header.split(';'):
+        key, eq, value = token.partition('=')
+        if eq and key.strip().lower() == 'charset':
+            charset = value.strip().strip('"').strip("'")
+            if charset:
+                return charset
+    return 'utf-8'
+
+
+def _is_base64_data_url(url: str) -> bool:
+    """Return True when a ``data:`` URL carries a ``;base64`` parameter before the comma."""
+    header, comma, _ = url[5:].partition(',')
+    if not comma:
+        return False
+    params = [token.strip().lower() for token in header.split(';')]
+    return 'base64' in params[1:]
+
+
+def _decode_data_url(url: str) -> bytes | None:
+    """Decode a ``data:`` URL (base64 or percent-encoded) to bytes, or ``None`` if malformed."""
+    if not url.startswith('data:'):
+        return None
+    header, comma, payload = url[5:].partition(',')
+    if not comma:
+        return None
+    params = [token.strip().lower() for token in header.split(';')]
+    if 'base64' in params[1:]:
+        try:
+            return base64.b64decode(payload.translate(_ASCII_WHITESPACE), validate=True)
+        except (binascii.Error, ValueError):
+            return None
+    return unquote_to_bytes(payload)
+
+
+def _omitted_media_note(mime: str) -> str:
+    """Format the omission placeholder for unsupported or malformed tool-response media."""
+    return f'[{mime or "media"} content omitted: not supported by the model]'
 
 
 # Matches <think>/<thinking> blocks case-insensitively (``i``) across newlines
@@ -444,7 +513,10 @@ class OllamaModel:
         # Resolve media URLs first. build_chat_messages may perform HTTP fetches
         # for image parts, and those must stay *outside* wrap_connection_errors so
         # an image-host failure isn't misreported as an Ollama server outage.
-        messages = await self.build_chat_messages(request)
+        messages = await self.build_chat_messages(
+            request,
+            media_supported=bool(self.model_definition.media),
+        )
         if client is None:
             client = self._get_client()
         streaming_request = self.is_streaming_request(ctx=ctx)
@@ -734,13 +806,21 @@ class OllamaModel:
         return False
 
     @classmethod
-    async def build_chat_messages(cls, request: ModelRequest) -> list[ollama_api.Message]:
+    async def build_chat_messages(
+        cls,
+        request: ModelRequest,
+        media_supported: bool = True,
+    ) -> list[ollama_api.Message]:
         """Build the messages for the chat API.
 
         ToolRequestParts become the message's ``tool_calls``; non-object
         input is sent as ``{}``. Each ToolResponsePart becomes its own
-        message carrying ``tool_name``, with non-string output encoded as
-        JSON; other parts in that message are dropped.
+        ``role='tool'`` message carrying ``tool_name``; text, inline
+        ``text/*`` data URLs, resource URIs, and omission notes from
+        ``tool_response.content`` are appended to that message, while
+        supported ``image/*`` parts are collected into a single trailing
+        ``role='user'`` message after all tool responses in the turn.
+        Other parts next to tool responses in the same message are dropped.
 
         Each MediaPart becomes image bytes via ``_resolve_image``: data
         URIs and bare base64 are decoded, HTTP/HTTPS URLs are downloaded,
@@ -748,27 +828,78 @@ class OllamaModel:
 
         Args:
             request: The request to build the messages for.
+            media_supported: Whether the target Ollama model accepts image
+                inputs. When ``False``, image parts inside multipart tool
+                responses degrade to text omission notes without downloading.
 
         Returns:
             The messages for the chat API.
         """
         messages: list[ollama_api.Message] = []
+        pending_tool_images: list[ollama_api.Image] = []
+
+        def _flush_tool_images() -> None:
+            if pending_tool_images:
+                messages.append(
+                    ollama_api.Message(
+                        role='user',
+                        content='Images returned by the tool calls above:',
+                        images=list(pending_tool_images),
+                    )
+                )
+                pending_tool_images.clear()
+
         for message in request.messages:
             role = cls._to_ollama_role(role=cast(Role, message.role))
             tool_responses = [part.tool_response for part in message.content if part.tool_response is not None]
             if tool_responses:
+                # Tool messages only carry text: text/resource/notes join into
+                # each tool message, and images ride in one trailing user
+                # message after all contiguous tool messages in this turn.
                 for tool_response in tool_responses:
+                    text_blocks: list[str] = []
                     output = tool_response.output
+                    if output is not None:
+                        text_blocks.append(
+                            output if isinstance(output, str) else json.dumps(output, default=str, ensure_ascii=False)
+                        )
+                    for raw_item in tool_response.content or ():
+                        part = _normalize_tool_content_part(raw_item)
+                        if part is None:
+                            text_blocks.append(json.dumps(raw_item, default=str, ensure_ascii=False))
+                            continue
+                        if part.text is not None:
+                            text_blocks.append(part.text)
+                        elif part.resource is not None:
+                            text_blocks.append(f'Resource: {part.resource.uri}')
+                        elif part.media is not None:
+                            await cls._append_tool_media(
+                                url=part.media.url,
+                                content_type=part.media.content_type,
+                                media_supported=media_supported,
+                                text_blocks=text_blocks,
+                                tool_images=pending_tool_images,
+                            )
+                        elif part.data is not None or 'data' in part.model_fields_set:
+                            text_blocks.append(json.dumps(part.data, default=str, ensure_ascii=False))
+                        else:
+                            text_blocks.append(
+                                json.dumps(
+                                    part.model_dump(by_alias=True, exclude_none=True),
+                                    default=str,
+                                    ensure_ascii=False,
+                                )
+                            )
                     messages.append(
                         ollama_api.Message(
                             role=role,
-                            content=output
-                            if isinstance(output, str)
-                            else json.dumps(output, default=str, ensure_ascii=False),
+                            content='\n\n'.join(text_blocks),
                             tool_name=tool_response.name,
                         )
                     )
                 continue
+            if role != 'tool':
+                _flush_tool_images()
             item = ollama_api.Message(role=role, content='', images=[])
             tool_calls: list[ollama_api.Message.ToolCall] = []
             for text_part in message.content:
@@ -790,7 +921,55 @@ class OllamaModel:
             if tool_calls:
                 item.tool_calls = tool_calls
             messages.append(item)
+        _flush_tool_images()
         return messages
+
+    @classmethod
+    async def _append_tool_media(
+        cls,
+        *,
+        url: str,
+        content_type: str | None,
+        media_supported: bool,
+        text_blocks: list[str],
+        tool_images: list[ollama_api.Image],
+    ) -> None:
+        """Route a media part from a multipart tool response.
+
+        Checks the MIME type before calling ``_resolve_image`` so non-image HTTP
+        URLs are never downloaded, and always hands ``ollama_api.Image`` raw
+        bytes so the Ollama client never probes the local filesystem.
+        """
+        mime = _media_content_type(url, content_type)
+        if mime.startswith('text/') and url.startswith('data:'):
+            decoded = _decode_data_url(url)
+            if decoded is not None:
+                charset = _data_url_charset(url)
+                try:
+                    text = decoded.decode(charset, errors='replace')
+                except LookupError:
+                    text = decoded.decode('utf-8', errors='replace')
+                text_blocks.append(text)
+                return
+            text_blocks.append(_omitted_media_note(mime))
+            return
+
+        if mime in _SUPPORTED_TOOL_IMAGE_MIMES and media_supported:
+            if url.startswith('data:') and not _is_base64_data_url(url):
+                text_blocks.append(_omitted_media_note(mime))
+                return
+            image_bytes: bytes | None
+            try:
+                image_bytes = await cls._resolve_image(url)
+            except (GenkitError, httpx.HTTPError):
+                image_bytes = None
+            if image_bytes:
+                tool_images.append(ollama_api.Image(value=image_bytes))
+                return
+            text_blocks.append(_omitted_media_note(mime))
+            return
+
+        text_blocks.append(_omitted_media_note(mime))
 
     @staticmethod
     async def _resolve_image(url: str) -> bytes:

@@ -2008,3 +2008,454 @@ def test_deserialized_redacted_thinking_part_round_trips() -> None:
         'type': 'redacted_thinking',
         'data': 'opaque-blob',
     }
+
+
+class TestMultipartToolResponse:
+    """Tests for multipart Anthropic tool_result conversion."""
+
+    @staticmethod
+    def _model() -> AnthropicModel:
+        return AnthropicModel(model_name='claude-sonnet-4-6', client=MagicMock())
+
+    def test_plain_string_output_preserved(self) -> None:
+        """Plain string outputs are sent as a text block without extra JSON quotes."""
+        model = self._model()
+        messages = [
+            Message(
+                role=Role.TOOL,
+                content=[Part(tool_response=ToolResponse(ref='toolu_1', name='weather', output='sunny'))],
+            )
+        ]
+
+        blocks = model._to_anthropic_messages(messages)[0]['content']
+        assert blocks == [
+            {
+                'type': 'tool_result',
+                'tool_use_id': 'toolu_1',
+                'content': [{'type': 'text', 'text': 'sunny'}],
+            }
+        ]
+
+    def test_non_string_output_is_json_serialized(self) -> None:
+        """Dict, list, bool, and numeric outputs are JSON-serialized instead of Python repr."""
+        model = self._model()
+        messages = [
+            Message(
+                role=Role.TOOL,
+                content=[
+                    Part(
+                        tool_response=ToolResponse(
+                            ref='toolu_dict',
+                            name='weather',
+                            output={'city': 'Paris', 'sunny': True, 'temp': 22},
+                        )
+                    ),
+                    Part(tool_response=ToolResponse(ref='toolu_bool', name='flag', output=False)),
+                    Part(tool_response=ToolResponse(ref='toolu_zero', name='count', output=0)),
+                ],
+            )
+        ]
+
+        blocks = model._to_anthropic_messages(messages)[0]['content']
+        assert blocks[0]['content'] == [{'type': 'text', 'text': '{"city": "Paris", "sunny": true, "temp": 22}'}]
+        assert blocks[1]['content'] == [{'type': 'text', 'text': 'false'}]
+        assert blocks[2]['content'] == [{'type': 'text', 'text': '0'}]
+
+    def test_empty_output_and_empty_content(self) -> None:
+        """When both output is None and content is absent/empty, emit an empty text block."""
+        model = self._model()
+        messages = [
+            Message(
+                role=Role.TOOL,
+                content=[
+                    Part(tool_response=ToolResponse(ref='toolu_none', name='noop', output=None, content=None)),
+                    Part(tool_response=ToolResponse(ref='toolu_empty', name='noop', output=None, content=[])),
+                ],
+            )
+        ]
+
+        blocks = model._to_anthropic_messages(messages)[0]['content']
+        assert blocks[0]['content'] == [{'type': 'text', 'text': ''}]
+        assert blocks[1]['content'] == [{'type': 'text', 'text': ''}]
+
+    def test_multipart_content_with_part_objects_omits_none_output(self) -> None:
+        """Part objects in ToolResponse.content deliver native image/document/text blocks and omit None output."""
+        model = self._model()
+        png_b64 = 'iVBORw0KGgo='
+        pdf_b64 = 'JVBERi0xLjQ='
+        messages = [
+            Message(
+                role=Role.TOOL,
+                content=[
+                    Part(
+                        tool_response=ToolResponse(
+                            ref='toolu_parts',
+                            name='inspect',
+                            output=None,
+                            content=[
+                                Part.from_text('Captured screenshot'),
+                                Part.from_media(f'data:image/png;base64,{png_b64}', content_type='image/png'),
+                                Part.from_media('https://example.com/photo.webp', content_type='image/webp'),
+                                Part.from_media('https://example.com/untyped-image'),
+                                Part.from_media(
+                                    f'data:application/pdf;base64,{pdf_b64}', content_type='application/pdf'
+                                ),
+                                Part.from_media('https://example.com/report.pdf', content_type='application/pdf'),
+                                Part.model_validate({'resource': {'uri': 'file:///tmp/notes.md'}}),
+                            ],
+                        )
+                    )
+                ],
+            )
+        ]
+
+        blocks = model._to_anthropic_messages(messages)[0]['content']
+        assert blocks == [
+            {
+                'type': 'tool_result',
+                'tool_use_id': 'toolu_parts',
+                'content': [
+                    {'type': 'text', 'text': 'Captured screenshot'},
+                    {'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/png', 'data': png_b64}},
+                    {'type': 'image', 'source': {'type': 'url', 'url': 'https://example.com/photo.webp'}},
+                    {'type': 'image', 'source': {'type': 'url', 'url': 'https://example.com/untyped-image'}},
+                    {
+                        'type': 'document',
+                        'source': {'type': 'base64', 'media_type': 'application/pdf', 'data': pdf_b64},
+                    },
+                    {'type': 'document', 'source': {'type': 'url', 'url': 'https://example.com/report.pdf'}},
+                    {'type': 'text', 'text': 'Resource: file:///tmp/notes.md'},
+                ],
+            }
+        ]
+
+    def test_multipart_content_with_camel_case_wire_dicts(self) -> None:
+        """CamelCase wire dicts produced by parts_to_wire() normalize identically to Part objects."""
+        model = self._model()
+        jpeg_b64 = '/9j/4AAQ'
+        pdf_b64 = 'JVBERi0xLjQ='
+        wire_part = Part.from_tool_response(
+            name='fetch',
+            ref='toolu_wire',
+            output={'ok': True},
+            content=[
+                Part.from_text('Summary'),
+                Part.from_media(f'data:image/jpeg;base64,{jpeg_b64}', content_type='image/jpeg'),
+                Part.from_media(f'data:application/pdf;base64,{pdf_b64}', content_type='application/pdf'),
+                Part.model_validate({'resource': {'uri': 'mcp://docs/spec'}}),
+            ],
+        )
+        # Confirm Part.from_tool_response stored camelCase wire dicts on content.
+        assert wire_part.tool_response is not None
+        assert wire_part.tool_response.content is not None
+        assert isinstance(wire_part.tool_response.content[1], dict)
+        assert 'contentType' in wire_part.tool_response.content[1]['media']
+
+        blocks = model._to_anthropic_messages([Message(role=Role.TOOL, content=[wire_part])])[0]['content']
+        assert blocks == [
+            {
+                'type': 'tool_result',
+                'tool_use_id': 'toolu_wire',
+                'content': [
+                    {'type': 'text', 'text': '{"ok": true}'},
+                    {'type': 'text', 'text': 'Summary'},
+                    {'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/jpeg', 'data': jpeg_b64}},
+                    {
+                        'type': 'document',
+                        'source': {'type': 'base64', 'media_type': 'application/pdf', 'data': pdf_b64},
+                    },
+                    {'type': 'text', 'text': 'Resource: mcp://docs/spec'},
+                ],
+            }
+        ]
+
+    def test_inline_text_data_urls_decoded(self) -> None:
+        """Inline text/* data URLs (base64, multi-param base64, percent-encoded) decode to text blocks."""
+        model = self._model()
+        messages = [
+            Message(
+                role=Role.TOOL,
+                content=[
+                    Part(
+                        tool_response=ToolResponse(
+                            ref='toolu_text',
+                            name='read_files',
+                            output=None,
+                            content=[
+                                {'media': {'url': 'data:text/plain;base64,SGVsbG8gd29ybGQ='}},
+                                {'media': {'url': 'data:text/plain;charset=utf-8;base64,Q2Fmw6k='}},
+                                {'media': {'url': 'data:text/plain,hello%20world'}},
+                                {'media': {'url': 'data:text/csv;charset=utf-8,a%2Cb%0A1%2C2'}},
+                            ],
+                        )
+                    )
+                ],
+            )
+        ]
+
+        blocks = model._to_anthropic_messages(messages)[0]['content']
+        assert blocks[0]['content'] == [
+            {'type': 'text', 'text': 'Hello world'},
+            {'type': 'text', 'text': 'Café'},
+            {'type': 'text', 'text': 'hello world'},
+            {'type': 'text', 'text': 'a,b\n1,2'},
+        ]
+
+    def test_unsupported_and_malformed_media_degrade_to_text_notes(self) -> None:
+        """Unsupported MIME types and malformed data URLs degrade to text notes without raising."""
+        model = self._model()
+        messages = [
+            Message(
+                role=Role.TOOL,
+                content=[
+                    Part(
+                        tool_response=ToolResponse(
+                            ref='toolu_degrade',
+                            name='fetch_media',
+                            output=None,
+                            content=[
+                                {
+                                    'media': {
+                                        'url': 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=',
+                                        'contentType': 'image/svg+xml',
+                                    }
+                                },
+                                {'media': {'url': 'data:audio/mpeg;base64,SUQz', 'contentType': 'audio/mpeg'}},
+                                {'media': {'url': 'https://example.com/clip.mp4', 'contentType': 'video/mp4'}},
+                                {
+                                    'media': {
+                                        'url': 'data:image/png;base64,!!!not-valid-base64!!!',
+                                        'contentType': 'image/png',
+                                    }
+                                },
+                                {'media': {'url': 'data:image/png;base64,', 'contentType': 'image/png'}},
+                                {'media': {'url': 'data:image/png,not-base64', 'contentType': 'image/png'}},
+                                {'media': {'url': 'data:image/png;base64', 'contentType': 'image/png'}},
+                                {
+                                    'media': {
+                                        'url': 'data:application/pdf;base64,!!!bad!!!',
+                                        'contentType': 'application/pdf',
+                                    }
+                                },
+                                {'media': {'url': 'data:text/plain;base64,!!!bad!!!', 'contentType': 'text/plain'}},
+                                {'media': {'url': 'gs://bucket/chart.png', 'contentType': 'image/png'}},
+                                {'media': {'url': 'https://example.com/readme.txt', 'contentType': 'text/plain'}},
+                            ],
+                        )
+                    )
+                ],
+            )
+        ]
+
+        blocks = model._to_anthropic_messages(messages)[0]['content']
+        assert blocks[0]['content'] == [
+            {'type': 'text', 'text': '[image/svg+xml content omitted: not supported by the model]'},
+            {'type': 'text', 'text': '[audio/mpeg content omitted: not supported by the model]'},
+            {'type': 'text', 'text': '[video/mp4 content omitted: not supported by the model]'},
+            {'type': 'text', 'text': '[image/png content omitted: not supported by the model]'},
+            {'type': 'text', 'text': '[image/png content omitted: not supported by the model]'},
+            {'type': 'text', 'text': '[image/png content omitted: not supported by the model]'},
+            {'type': 'text', 'text': '[image/png content omitted: not supported by the model]'},
+            {'type': 'text', 'text': '[application/pdf content omitted: not supported by the model]'},
+            {'type': 'text', 'text': '[text/plain content omitted: not supported by the model]'},
+            {'type': 'text', 'text': '[image/png content omitted: not supported by the model]'},
+            {'type': 'text', 'text': '[text/plain content omitted: not supported by the model]'},
+        ]
+
+    def test_invalid_wire_dict_falls_back_to_json_text(self) -> None:
+        """Items that fail Part.model_validate fall back to JSON text without raising."""
+        model = self._model()
+        messages = [
+            Message(
+                role=Role.TOOL,
+                content=[
+                    Part(
+                        tool_response=ToolResponse(
+                            ref='toolu_fallback',
+                            name='weird_tool',
+                            output=None,
+                            content=[{'unknownKey': 42}],
+                        )
+                    )
+                ],
+            )
+        ]
+
+        blocks = model._to_anthropic_messages(messages)[0]['content']
+        assert blocks[0]['content'] == [{'type': 'text', 'text': '{"unknownKey": 42}'}]
+
+    @pytest.mark.parametrize(
+        ('metadata', 'expect_error'),
+        [
+            ({'mcp': {'isError': True}}, True),
+            ({'isError': True}, True),
+            ({'is_error': True}, True),
+            ({'mcp': {'isError': False}}, False),
+            ({'isError': False}, False),
+            (None, False),
+        ],
+    )
+    def test_is_error_metadata_forwarding(self, metadata: dict[str, Any] | None, expect_error: bool) -> None:
+        """is_error is forwarded only when MCP or top-level error metadata is truthy."""
+        model = self._model()
+        messages = [
+            Message(
+                role=Role.TOOL,
+                content=[
+                    Part(
+                        tool_response=ToolResponse(ref='toolu_err', name='fail_tool', output='boom'),
+                        metadata=metadata,
+                    )
+                ],
+            )
+        ]
+
+        block = model._to_anthropic_messages(messages)[0]['content'][0]
+        if expect_error:
+            assert block['is_error'] is True
+        else:
+            assert 'is_error' not in block
+
+    def test_cache_control_preserved_on_tool_result(self) -> None:
+        """cache_control metadata is preserved on tool_result blocks alongside multipart content and is_error."""
+        model = self._model()
+        messages = [
+            Message(
+                role=Role.TOOL,
+                content=[
+                    Part(
+                        tool_response=ToolResponse(
+                            ref='toolu_cache',
+                            name='read_doc',
+                            output=None,
+                            content=[Part.from_text('Cached tool output')],
+                        ),
+                        metadata={'cache_control': {'type': 'ephemeral'}, 'isError': True},
+                    )
+                ],
+            )
+        ]
+
+        block = model._to_anthropic_messages(messages)[0]['content'][0]
+        assert block == {
+            'type': 'tool_result',
+            'tool_use_id': 'toolu_cache',
+            'content': [{'type': 'text', 'text': 'Cached tool output'}],
+            'is_error': True,
+            'cache_control': {'type': 'ephemeral'},
+        }
+
+    def test_untyped_http_urls_infer_mime_from_extension(self) -> None:
+        """Untyped HTTP(S) URLs route PDFs to documents, unsupported extensions to notes, and extensionless to image."""
+        model = self._model()
+        messages = [
+            Message(
+                role=Role.TOOL,
+                content=[
+                    Part(
+                        tool_response=ToolResponse(
+                            ref='toolu_http',
+                            name='fetch_urls',
+                            output=None,
+                            content=[
+                                Part.from_media('https://example.com/report.pdf?download=1'),
+                                Part.from_media('https://example.com/clip.mp4'),
+                                Part.from_media('https://example.com/icon.svg'),
+                                Part.from_media('https://example.com/cdn/asset-123'),
+                            ],
+                        )
+                    )
+                ],
+            )
+        ]
+
+        blocks = model._to_anthropic_messages(messages)[0]['content']
+        assert blocks[0]['content'] == [
+            {'type': 'document', 'source': {'type': 'url', 'url': 'https://example.com/report.pdf?download=1'}},
+            {'type': 'text', 'text': '[video/mp4 content omitted: not supported by the model]'},
+            {'type': 'text', 'text': '[image/svg+xml content omitted: not supported by the model]'},
+            {'type': 'image', 'source': {'type': 'url', 'url': 'https://example.com/cdn/asset-123'}},
+        ]
+
+    def test_case_insensitive_data_scheme_and_default_rfc2397_mime(self) -> None:
+        """Uppercase DATA: scheme and RFC 2397 empty-MIME non-base64 data URLs decode properly."""
+        model = self._model()
+        png_b64 = 'iVBORw0KGgo='
+        messages = [
+            Message(
+                role=Role.TOOL,
+                content=[
+                    Part(
+                        tool_response=ToolResponse(
+                            ref='toolu_rfc2397',
+                            name='read_data',
+                            output=None,
+                            content=[
+                                {'media': {'url': f'DATA:image/png;BASE64,{png_b64}'}},
+                                {'media': {'url': 'data:,hello%20world'}},
+                                {'media': {'url': 'data:;charset=utf-8,caf%C3%A9'}},
+                            ],
+                        )
+                    )
+                ],
+            )
+        ]
+
+        blocks = model._to_anthropic_messages(messages)[0]['content']
+        assert blocks[0]['content'] == [
+            {'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/png', 'data': png_b64}},
+            {'type': 'text', 'text': 'hello world'},
+            {'type': 'text', 'text': 'café'},
+        ]
+
+    def test_data_and_custom_parts_serialize_to_json_text(self) -> None:
+        """Part.data and Part.custom items in ToolResponse.content serialize to JSON text blocks."""
+        model = self._model()
+        messages = [
+            Message(
+                role=Role.TOOL,
+                content=[
+                    Part(
+                        tool_response=ToolResponse(
+                            ref='toolu_structured',
+                            name='structured',
+                            output=None,
+                            content=[
+                                Part.from_data({'rows': [1, 2]}),
+                                Part.from_custom({'vendor': 'acme', 'ok': True}),
+                            ],
+                        )
+                    )
+                ],
+            )
+        ]
+
+        blocks = model._to_anthropic_messages(messages)[0]['content']
+        assert blocks[0]['content'] == [
+            {'type': 'text', 'text': '{"rows": [1, 2]}'},
+            {'type': 'text', 'text': '{"vendor": "acme", "ok": true}'},
+        ]
+
+    def test_empty_string_output_with_and_without_content(self) -> None:
+        """Empty string output is preserved both standalone and alongside multipart content."""
+        model = self._model()
+        messages = [
+            Message(
+                role=Role.TOOL,
+                content=[
+                    Part(tool_response=ToolResponse(ref='toolu_empty_only', name='noop', output='', content=None)),
+                    Part(
+                        tool_response=ToolResponse(
+                            ref='toolu_empty_plus',
+                            name='noop',
+                            output='',
+                            content=[Part.from_text('extra')],
+                        )
+                    ),
+                ],
+            )
+        ]
+
+        blocks = model._to_anthropic_messages(messages)[0]['content']
+        assert blocks[0]['content'] == [{'type': 'text', 'text': ''}]
+        assert blocks[1]['content'] == [{'type': 'text', 'text': ''}, {'type': 'text', 'text': 'extra'}]

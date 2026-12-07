@@ -42,6 +42,7 @@ from genkit.model import (
     ModelSupports,
     OutputConfig,
     ToolRequest,
+    ToolResponse,
 )
 
 
@@ -93,6 +94,57 @@ def test_get_messages(sample_request: ModelRequest) -> None:
     assert messages[0]['content'] == 'You are an assistant'
     assert messages[1]['role'] == 'user'
     assert messages[1]['content'] == 'Hello, world!'
+
+
+def test_get_messages_buffers_media_across_consecutive_tool_messages() -> None:
+    """Contiguous Role.TOOL messages stay together with one trailing user media message after the run."""
+    png_url = 'data:image/png;base64,iVBORw0KGgo='
+    jpg_url = 'https://example.com/photo.jpg'
+    model = OpenAIModel(model='gpt-4o', client=MagicMock())
+    messages = model._get_messages([
+        Message(
+            role=Role.MODEL,
+            content=[
+                Part(tool_request=ToolRequest(ref='call_1', name='shot', input={})),
+                Part(tool_request=ToolRequest(ref='call_2', name='fetch', input={})),
+            ],
+        ),
+        Message(
+            role=Role.TOOL,
+            content=[
+                Part(
+                    tool_response=ToolResponse(
+                        ref='call_1',
+                        name='shot',
+                        output='done',
+                        content=[Part.from_media(png_url, content_type='image/png')],
+                    )
+                )
+            ],
+        ),
+        Message(
+            role=Role.TOOL,
+            content=[
+                Part(
+                    tool_response=ToolResponse(
+                        ref='call_2',
+                        name='fetch',
+                        output='ok',
+                        content=[Part.from_media(jpg_url)],
+                    )
+                )
+            ],
+        ),
+    ])
+
+    assert [m['role'] for m in messages] == ['assistant', 'tool', 'tool', 'user']
+    assert messages[1] == {'role': 'tool', 'tool_call_id': 'call_1', 'content': 'done'}
+    assert messages[2] == {'role': 'tool', 'tool_call_id': 'call_2', 'content': 'ok'}
+    assert messages[3]['content'] == [
+        {'type': 'text', 'text': 'Tool response media attached.'},
+        {'type': 'image_url', 'image_url': {'url': png_url}},
+        {'type': 'image_url', 'image_url': {'url': jpg_url}},
+    ]
 
 
 @pytest.mark.asyncio

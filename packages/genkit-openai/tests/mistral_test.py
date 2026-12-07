@@ -24,7 +24,7 @@ from typing import Any, Literal, cast
 import httpx
 import pytest
 from genkit_openai import Mistral, OpenAI, OpenAIConfig
-from genkit_openai._models._mistral import MISTRAL_CHAT_FIELDS, mistral_chat_body
+from genkit_openai._models._mistral import MISTRAL_CHAT_FIELDS, SUPPORTED_MISTRAL_MODELS, mistral_chat_body
 from pydantic import BaseModel
 
 from genkit import FinishReason, Genkit, GenkitError, Message, Part, Role
@@ -1393,6 +1393,28 @@ async def test_mistral_init_registers_mistrals_catalog_not_openais(server: _Serv
     codestral = next(a for a in actions if a.name == 'mistral/codestral-latest')
     assert codestral.metadata is not None
     assert cast(dict[str, Any], codestral.metadata['model'])['supports']['media'] is False
+
+
+@pytest.mark.asyncio
+async def test_mistral_models_carry_mistral_labels_and_supports(server: _Server) -> None:
+    """Catalog and unknown ids on a Mistral target get Mistral's label and supports, not OpenAI's."""
+    plugin = _plugin(server, Mistral)
+    small = SUPPORTED_MISTRAL_MODELS['mistral-small-latest']
+    assert small.supports is not None
+    small_supports = small.supports.model_dump(by_alias=True, exclude_none=True)
+
+    actions = await plugin.init()
+    registered = next(a for a in actions if a.name == 'mistral/mistral-small-latest')
+    assert registered.metadata is not None
+    model = cast(dict[str, Any], registered.metadata['model'])
+    assert model['label'] == 'Mistral Small'
+    assert model['supports'] == small_supports
+    assert plugin.get_model_info('mistral-small-latest') == {'label': 'Mistral Small', 'supports': small_supports}
+
+    unknown = await plugin.resolve(ActionKind.MODEL, 'magistral-x')
+    assert unknown is not None
+    assert unknown.metadata is not None
+    assert cast(dict[str, Any], unknown.metadata['model'])['label'] == 'Mistral - magistral-x'
 
 
 @pytest.mark.asyncio

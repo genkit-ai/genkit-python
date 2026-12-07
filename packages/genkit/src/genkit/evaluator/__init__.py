@@ -1,4 +1,4 @@
-# Copyright 2025 Google LLC
+# Copyright 2026 Google LLC
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -14,66 +14,11 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Evaluator namespace module for Genkit.
+"""Removed in genkit 0.15.0; raises ModuleNotFoundError with upgrade instructions."""
 
-Everything needed to call or write an evaluator lives here.
-
-Example:
-    ```python
-    from genkit import Genkit
-    from genkit.evaluator import BaseDataPoint, EvaluatorResponse, Score
-
-    ai = Genkit()
-
-
-    # 1. Score one datapoint
-    async def allergen_check(datapoint: BaseDataPoint, _options: object | None = None) -> EvaluatorResponse:
-        ok = 'peanut' not in str(datapoint.output).lower()
-        return EvaluatorResponse(test_case_id=datapoint.test_case_id or '', evaluation=[Score(score=ok)])
-
-
-    ai.define_evaluator(
-        name='allergen_check', display_name='Allergen check', definition='Flags peanuts.', fn=allergen_check
-    )
-
-    # 2. Run it over a dataset
-    results = await ai.evaluate(
-        evaluator='allergen_check',
-        dataset=[BaseDataPoint(input='Suggest a dish.', output='Peanut noodles')],
-    )
-    print(results[0].evaluation[0].score)
-    # => False
-    ```
-"""
-
-from genkit._ai._evaluator import (
-    BatchEvaluator,
-    Evaluator,
-    EvaluatorRef,
+raise ModuleNotFoundError(
+    'genkit.evaluator was removed in genkit 0.15.0. An installed package still imports it:\n'
+    '  - genkit-evaluators: uninstall it, or stay on genkit 0.14\n'
+    '  - genkit-google-genai older than 0.14: run `pip install -U genkit-google-genai`',
+    name='genkit.evaluator',
 )
-from genkit._core._typing import (
-    BaseDataPoint,
-    EvaluatorRequest,
-    EvaluatorResponse,
-    Score,
-    ScoreDetails,
-    ScoreStatus,
-)
-
-__all__ = [
-    # Dataset rows
-    'BaseDataPoint',
-    # Request/Response types
-    'EvaluatorRequest',
-    'EvaluatorResponse',
-    # Score types
-    'Score',
-    'ScoreDetails',
-    # Status
-    'ScoreStatus',
-    # Reference types
-    'EvaluatorRef',
-    # Plugins: build and return in init, resolve, and list_actions
-    'Evaluator',
-    'BatchEvaluator',
-]

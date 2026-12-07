@@ -357,7 +357,8 @@ async def test_generate_model_garden_claude_registers_full_publisher_path() -> N
     assert response.text == 'hello'
     sent = client.messages.create.await_args or client.beta.messages.create.await_args
     assert sent is not None
-    assert sent.kwargs['model'].startswith('claude-sonnet-4-5')
+    # Vertex names Claude without a date; the Anthropic API's pinned id would 404 there.
+    assert sent.kwargs['model'] == 'claude-sonnet-4-5'
     assert action is not None
     assert action.name == 'modelgarden/anthropic/claude-sonnet-4-5'
 
@@ -600,3 +601,28 @@ async def test_model_garden_without_models_still_resolves_any_model() -> None:
 
     assert response.text == 'hello from mistral'
     assert client.chat.completions.create.call_args.kwargs['model'] == 'mistralai/mistral-small-2503'
+
+
+def test_model_garden_warns_that_the_package_is_deprecated() -> None:
+    """Constructing ModelGarden raises a FutureWarning naming the Claude replacement and the removal."""
+    with pytest.warns(FutureWarning) as record:
+        ModelGarden(project='p', location='global')
+
+    message = str(record[0].message)
+    assert 'genkit-vertexai is deprecated and will be removed in the next release' in message
+    assert "uv add 'genkit-anthropic[google-cloud]'" in message
+    assert 'Anthropic(backend=GoogleCloud())' in message
+    assert "uv add 'genkit-openai[google-cloud]'" in message
+    assert 'OpenAICompatible(backend=GoogleCloud())' in message
+    assert 'refs stay modelgarden/<publisher>/<model>' in message
+    # Attributed to the caller's line, not to genkit-vertexai.
+    assert record[0].filename == __file__
+
+
+@pytest.mark.asyncio
+async def test_model_garden_models_keep_working_while_deprecated() -> None:
+    """Deprecated isn't removed: Claude and Llama still resolve this release."""
+    ai = Genkit(plugins=[ModelGarden(project='p', location='global')])
+
+    assert await ai.lookup_model(CLAUDE) is not None
+    assert await ai.lookup_model(LLAMA) is not None

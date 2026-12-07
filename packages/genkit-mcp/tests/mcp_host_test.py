@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 import anyio
+import genkit_mcp._client
 import psutil
 import pytest
 import structlog
@@ -213,6 +214,27 @@ async def test_a_server_which_cannot_start_leaves_the_others_listed(tmp_path: Pa
         await host.close()
 
     assert tool_names(tools) == hosted('alpha')
+
+
+@pytest.mark.asyncio
+async def test_listing_the_other_servers_does_not_start_a_broken_one_each_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A broken server waits out its delay however often the healthy ones are listed."""
+    monkeypatch.setattr(genkit_mcp._client, '_RESPAWN_DELAY_SECONDS', 600.0)
+    starts = tmp_path / 'starts'
+    broken: McpServerEntry = {
+        'command': sys.executable,
+        'args': ['-c', 'import sys; open(sys.argv[1], "a").write("x")', str(starts)],
+    }
+    host = McpHost('hosted', mcp_servers={'broken': broken, **servers(tmp_path, 'alpha')})
+    try:
+        for _ in range(3):
+            assert tool_names(await asyncio.wait_for(host.get_active_tools(), timeout=LIMIT)) == hosted('alpha')
+    finally:
+        await host.close()
+
+    assert starts.read_text(encoding='utf-8') == 'x'
 
 
 @pytest.mark.asyncio
@@ -615,6 +637,24 @@ async def test_reconnect_replaces_one_server_process(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_hosted_call_cut_off_by_reconnect_names_its_server_and_host(tmp_path: Path) -> None:
+    """A hosted server's interrupted call is distinguishable from the same server on another host."""
+    host = McpHost('hosted', mcp_servers=servers(tmp_path, 'repo'))
+    try:
+        tools = {tool.name: tool for tool in await host.get_active_tools()}
+        waiting = asyncio.create_task(tools['repo_stall']({}))
+        await tools['repo_await_stall']({})
+
+        await host.reconnect('repo')
+
+        with pytest.raises(GenkitError, match="MCP server 'repo' on host 'hosted' restarted") as raised:
+            await asyncio.wait_for(waiting, timeout=LIMIT)
+        assert raised.value.status == 'UNAVAILABLE'
+    finally:
+        await host.close()
+
+
+@pytest.mark.asyncio
 async def test_reconnect_reports_a_server_which_cannot_be_started(tmp_path: Path) -> None:
     """The caller of reconnect hears about a broken server, and keeps holding it."""
     host = McpHost('hosted', mcp_servers={'broken': missing_server(tmp_path)})
@@ -777,7 +817,7 @@ async def test_a_disconnected_server_cannot_drop_the_listing(tmp_path: Path) -> 
         await expand_wildcard_tools(ai._registry, ['hosted:tool/*'])
         assert (await counter.run({})).response.output == '2'
 
-        with pytest.raises(GenkitError) as raised:
+        with pytest.raises(GenkitError, match="MCP server 'beta' on host 'hosted' is closed") as raised:
             await beta_echo.run({'message': 'late'})
         assert raised.value.status == 'FAILED_PRECONDITION'
 

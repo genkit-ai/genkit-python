@@ -20,7 +20,8 @@
 import enum
 import inspect
 import os
-from collections.abc import Mapping
+import re
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, Literal, TypeAlias, cast
 
 from openai import APIError, AsyncOpenAI
@@ -64,6 +65,7 @@ from genkit_openai._models._image import (
     OpenAIDalleConfig,
     OpenAIGptImageConfig,
     OpenAIImageModel,
+    _limit_quality_options,
 )
 from genkit_openai._models._mistral import (
     MISTRAL_API_KEY_ENV,
@@ -84,7 +86,7 @@ from genkit_openai._models._model_info import (
     KnownGpt,
     get_default_openai_model_info,
 )
-from genkit_openai._models._utils import reraise_openai_error
+from genkit_openai._models._utils import _base_id, reraise_openai_error
 from genkit_openai._secrets import context_api_key
 from genkit_openai._typing import OpenAIConfig
 
@@ -92,32 +94,169 @@ from genkit_openai._typing import OpenAIConfig
 # tenant key runs under the tenant's own account, so these are not copied.
 _PLUGIN_ACCOUNT_HEADERS = frozenset({'openai-organization', 'openai-project'})
 
+# The embeddings endpoint accepts at most 2048 inputs per request.
+_MAX_EMBED_INPUTS = 2048
+
 _CLIENT_OPTION_KEYS = frozenset(inspect.signature(AsyncOpenAI.__init__).parameters) - {'self'}
 
 
+# A static key, or an async function the SDK awaits before each request (e.g. a refreshed token).
+ApiKey: TypeAlias = str | Callable[[], Awaitable[str]]
+
+
 def _client_kwargs(
-    *, api_key: str | None, base_url: str | None, client_options: Mapping[str, Any] | None
+    *,
+    api_key: ApiKey | None,
+    base_url: str | None,
+    client_options: Mapping[str, Any] | None,
+    plugin: str = 'OpenAI',
+    reserved: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     """Merge the typed settings into ``client_options`` for ``AsyncOpenAI``.
 
+    Args:
+        api_key: Typed ``api_key`` argument; None means unset.
+        base_url: Typed ``base_url`` argument; None means unset.
+        client_options: Caller's ``client_options`` mapping.
+        plugin: Plugin name for error messages.
+        reserved: Constructor keys the backend owns itself, so callers can't set them.
+
     Raises:
-        TypeError: A ``client_options`` key ``AsyncOpenAI`` doesn't take, or
-            ``api_key``/``base_url`` given both as an argument and in ``client_options``.
+        TypeError: A ``client_options`` key ``AsyncOpenAI`` doesn't take (or that
+            the backend reserves), or ``api_key``/``base_url`` given both as an
+            argument and in ``client_options``.
     """
+    allowed = _CLIENT_OPTION_KEYS - reserved
     options = dict(client_options or {})
     for key in options:
-        if key not in _CLIENT_OPTION_KEYS:
+        if key not in allowed:
             raise TypeError(
-                f'OpenAI got an unexpected client_options key {key!r}; '
-                f'AsyncOpenAI accepts {", ".join(sorted(k for k in _CLIENT_OPTION_KEYS if not k.startswith("_")))}'
+                f'{plugin} got an unexpected client_options key {key!r}; '
+                f'AsyncOpenAI accepts {", ".join(sorted(k for k in allowed if not k.startswith("_")))}'
             )
     for name, value in (('api_key', api_key), ('base_url', base_url)):
         if value is None:
             continue
         if name in options:
-            raise TypeError(f'OpenAI got {name} both as an argument and in client_options; pass it once')
+            raise TypeError(f'{plugin} got {name} both as an argument and in client_options; pass it once')
         options[name] = value
     return options
+
+
+def _build_compatible_client(options: Mapping[str, Any]) -> AsyncOpenAI:
+    """Build an ``AsyncOpenAI`` client without inheriting ambient OpenAI org/project env vars.
+
+    ``AsyncOpenAI`` reads ``OPENAI_ORG_ID`` and ``OPENAI_PROJECT_ID`` whenever
+    ``organization`` or ``project`` isn't passed, and sends ``OpenAI-Organization``
+    and ``OpenAI-Project`` headers. Clearing them unless explicitly passed keeps
+    OpenAI account headers off third-party and Google Cloud endpoints.
+    """
+    client = AsyncOpenAI(**options)
+    if options.get('organization') is None:
+        client.organization = None
+    if options.get('project') is None:
+        client.project = None
+    return client
+
+
+def _split_tenant_headers(default_headers: Mapping[str, str] | None) -> tuple[dict[str, str], bool]:
+    """Split ``default_headers`` into tenant-safe headers and whether ``Authorization`` is pinned."""
+    plugin_headers: dict[str, str] = dict(default_headers or {})
+    tenant_headers = {k: v for k, v in plugin_headers.items() if k.lower() not in _PLUGIN_ACCOUNT_HEADERS}
+    pins_authorization = any(k.lower() == 'authorization' for k in plugin_headers)
+    return tenant_headers, pins_authorization
+
+
+def _with_tenant_key(
+    client: AsyncOpenAI,
+    key: str,
+    *,
+    tenant_headers: Mapping[str, str],
+    pins_authorization: bool,
+    plugin: str = 'OpenAI',
+) -> AsyncOpenAI:
+    """Return a copy of ``client`` that authenticates as the tenant and nothing else.
+
+    The tenant's key picks its own organization and project, so the plugin's
+    ``organization``, ``project`` (including ``OPENAI_ORG_ID`` and
+    ``OPENAI_PROJECT_ID``) and the matching ``default_headers`` are left off.
+    ``base_url``, timeouts, retries and other headers carry over.
+    """
+    if pins_authorization:
+        raise GenkitError(
+            status='FAILED_PRECONDITION',
+            message=(
+                f"{plugin}(client_options={{'default_headers': ...}}) pins an Authorization header, which would "
+                'replace the context.secrets key. Drop that header to serve per-request keys.'
+            ),
+        )
+    tenant = client.with_options(api_key=key, set_default_headers=tenant_headers)
+    tenant.organization = None
+    tenant.project = None
+    return tenant
+
+
+async def embed_texts(client: AsyncOpenAI, model: str, request: EmbedRequest, *, mistral: bool) -> EmbedResponse:
+    """Call the embeddings endpoint for ``request`` and convert the reply.
+
+    Shared by ``OpenAI`` and ``OpenAICompatible``.
+
+    Args:
+        client: The client the call goes through, already carrying its key.
+        model: The id the server knows the embedder by.
+        request: The Genkit embed request.
+        mistral: Send Mistral's field names (``output_dimension``).
+
+    Raises:
+        GenkitError: INVALID_ARGUMENT for a non-int ``dimensions``, or the
+            mapped provider error.
+    """
+    texts = [''.join(part.text for part in doc.content if part.text) for doc in request.input]
+
+    # Get optional parameters (omit when None; OpenAI create() uses Omit, not None)
+    dimensions: int | None = None
+    encoding_format: Literal['float'] | None = None
+    dim_val = request.options.get('dimensions')
+    if dim_val is not None:
+        # bool is an int subclass, so True would otherwise pass as 1.
+        if not isinstance(dim_val, int) or isinstance(dim_val, bool):
+            raise GenkitError(
+                status='INVALID_ARGUMENT',
+                message=f'dimensions must be an int, got {dim_val!r}',
+            )
+        dimensions = dim_val
+    # 'base64' is deliberately not forwarded: the SDK sends base64 either
+    # way and only decodes the response when it was not asked explicitly.
+    if request.options.get('encodingFormat') == 'float':
+        encoding_format = 'float'
+
+    # Only set options go out; the SDK's sentinel for an unset one
+    # differs across the openai versions this package supports.
+    create_kwargs: dict[str, Any] = {}
+    if dimensions is not None:
+        if mistral:
+            # Mistral names it output_dimension and rejects dimensions.
+            # The SDK has no output_dimension kwarg, so it rides in extra_body.
+            create_kwargs['extra_body'] = {'output_dimension': dimensions}
+        else:
+            create_kwargs['dimensions'] = dimensions
+    if encoding_format is not None:
+        create_kwargs['encoding_format'] = encoding_format
+    # The embeddings endpoint rejects requests with more than
+    # _MAX_EMBED_INPUTS inputs, so large batches go out in chunks.
+    data: list[Any] = []
+    try:
+        for start in range(0, len(texts), _MAX_EMBED_INPUTS):
+            response = await client.embeddings.create(
+                model=model,
+                input=texts[start : start + _MAX_EMBED_INPUTS],
+                **create_kwargs,
+            )
+            data.extend(response.data)
+    except APIError as e:
+        reraise_openai_error(e)
+
+    return EmbedResponse(embeddings=[Embedding(embedding=item.embedding) for item in data])
 
 
 def _missing_key_error(env: str) -> GenkitError:
@@ -177,6 +316,10 @@ class _ModelType(enum.Enum):
     CHAT = 'chat'
 
 
+def _is_gpt_image(name: str) -> bool:
+    return 'gpt-image' in name
+
+
 def _classify_model(name: str) -> _ModelType:
     """Classify a model name into its type based on name patterns.
 
@@ -189,9 +332,10 @@ def _classify_model(name: str) -> _ModelType:
     Returns:
         The classified model type.
     """
+    name = _base_id(name)
     if 'embed' in name:
         return _ModelType.EMBEDDER
-    if 'gpt-image' in name or 'dall-e' in name:
+    if _is_gpt_image(name) or 'dall-e' in name:
         return _ModelType.IMAGE
     if 'tts' in name:
         return _ModelType.TTS
@@ -200,12 +344,53 @@ def _classify_model(name: str) -> _ModelType:
     return _ModelType.CHAT
 
 
-_UNSUPPORTED_MODEL_MATCHERS = ('babbage', 'davinci', 'codex', '-pro')
+_DATED_SUFFIX = re.compile(r'-\d{4}-\d{2}-\d{2}$')
 
 
-def _is_known_unsupported(name: str) -> bool:
-    """Report whether a model id is in a family Chat Completions does not serve."""
-    return any(matcher in name for matcher in _UNSUPPORTED_MODEL_MATCHERS)
+def _undated(name: str) -> str:
+    """The alias of a dated snapshot id such as ``gpt-5-2025-08-07``, or the id unchanged."""
+    return _DATED_SUFFIX.sub('', name)
+
+
+# Ids no host serves through Chat Completions or this plugin's other endpoints.
+_NON_CHAT_COMPLETIONS_PATTERN = re.compile(
+    r'^gpt-[\w.-]*realtime|^(omni|text)-moderation|^gpt-live-|^sora'
+    r'|^((text|code)-)?(babbage|curie|davinci)(-|:|$)|^((text|code)-)?ada(-\d{3}$|:)|^(text|code)-(similarity|search)-'
+    r'|^gpt-3\.5-turbo-instruct'
+)
+# Ids OpenAI serves only on other APIs; compatible hosts may serve the same names on Chat Completions.
+_OPENAI_UNSUPPORTED_MODEL_PATTERN = re.compile(
+    r'codex|-pro\b|-cyber\b|daybreak|rosalind'
+    r'|^gpt-oss-|(^|-)audio(-|$)|^computer-use|deep-research'
+)
+_LISTED_EXCEPTIONS = frozenset({'gpt-6-cyber'})
+_OPENAI_HOST = 'api.openai.com'
+
+
+def _is_openai_host(host: str) -> bool:
+    """Report whether a base URL host is OpenAI's API, including regional hosts such as ``eu.api.openai.com``."""
+    host = host.rstrip('.')
+    return host == _OPENAI_HOST or host.endswith(f'.{_OPENAI_HOST}')
+
+
+def _is_known_unsupported(name: str, *, on_openai: bool) -> bool:
+    """Report whether the host cannot serve an id through this plugin's endpoints."""
+    name = _base_id(name)
+    if _NON_CHAT_COMPLETIONS_PATTERN.search(name):
+        return True
+    if not on_openai or _undated(name) in _LISTED_EXCEPTIONS:
+        return False
+    return _OPENAI_UNSUPPORTED_MODEL_PATTERN.search(name) is not None
+
+
+def _is_listed(name: str, model_type: _ModelType, *, on_openai: bool) -> bool:
+    """Report whether discovery lists a model id."""
+    if _is_known_unsupported(name, on_openai=on_openai):
+        return False
+    if not on_openai:
+        return True
+    # OpenAI has shut down DALL-E and gpt-image-1.
+    return model_type != _ModelType.IMAGE or (_is_gpt_image(name) and _undated(name) != 'gpt-image-1')
 
 
 # Default ModelSupports for each multimodal model type, used as fallback when
@@ -265,9 +450,10 @@ def _get_multimodal_info(
         endpoint checks against.
     """
     schema = multimodal_config_class(name=name, model_type=model_type)
-    model_info = supported_models.get(name)
-    if model_info:
+    if model_info := supported_models.get(name):
         return model_info, schema
+    if model_info := supported_models.get(_undated(name)):
+        return model_info.model_copy(update={'label': f'OpenAI - {name}'}), schema
 
     return ModelInfo(label=f'OpenAI - {name}', supports=_DEFAULT_SUPPORTS.get(model_type)), schema
 
@@ -278,9 +464,33 @@ def multimodal_config_class(*, name: str, model_type: _ModelType) -> type[BaseMo
         return OpenAITtsConfig
     if model_type == _ModelType.STT:
         return OpenAISttConfig
-    if 'gpt-image' in name:
+    if _is_gpt_image(name):
         return OpenAIGptImageConfig
     return OpenAIDalleConfig
+
+
+# Dated snapshots OpenAI has shut down while their alias is still served.
+_SHUT_DOWN_SNAPSHOTS = frozenset({'gpt-4o-2024-05-13'})
+
+
+def _known_chat_model_info(name: str) -> ModelInfo | None:
+    if info := SUPPORTED_OPENAI_MODELS.get(cast(KnownGpt, name)):
+        return info
+    alias = _undated(name)
+    if alias == name or name in _SHUT_DOWN_SNAPSHOTS:
+        return None
+    if (info := SUPPORTED_OPENAI_MODELS.get(cast(KnownGpt, alias))) is None:
+        return None
+    supports = info.supports.model_copy(update={'constrained': None}) if info.supports else None
+    return info.model_copy(update={'label': f'OpenAI - {name}', 'supports': supports})
+
+
+def _chat_model_info(name: str) -> ModelInfo:
+    """The ModelInfo for a chat model id, or generic info for an id the plugin does not know.
+
+    A dated snapshot takes its catalog alias's info and stage, without constrained output, unless it is shut down.
+    """
+    return _known_chat_model_info(name) or get_default_openai_model_info(name)
 
 
 def default_openai_metadata(name: str) -> dict[str, Any]:
@@ -302,7 +512,7 @@ class OpenAI(Plugin):
 
     @classmethod
     def gpt(cls, name: KnownGpt | str, *, config: OpenAIConfig | None = None) -> ModelRef[OpenAIConfig]:
-        """Typed ref for an OpenAI chat model, e.g. ``OpenAI.gpt('gpt-4o')``.
+        """Typed ref for an OpenAI chat model, e.g. ``OpenAI.gpt('gpt-5.5')``.
 
         Chat only: image, TTS, STT, and embedding ids validate different
         request shapes, so binding OpenAIConfig to them would let chat-only
@@ -379,9 +589,7 @@ class OpenAI(Plugin):
         # OpenAI plugin and a Mistral one don't clash.
         self.name = MISTRAL_NAMESPACE if self._targets_mistral() else 'openai'
         self._plugin_api_key: str | None = options.get('api_key')
-        plugin_headers: dict[str, str] = dict(options.get('default_headers') or {})
-        self._tenant_headers = {k: v for k, v in plugin_headers.items() if k.lower() not in _PLUGIN_ACCOUNT_HEADERS}
-        self._pins_authorization = any(k.lower() == 'authorization' for k in plugin_headers)
+        self._tenant_headers, self._pins_authorization = _split_tenant_headers(options.get('default_headers'))
         self._list_actions_cache: list[Action] | None = None
         # Supports read from Mistral's /models capabilities, so a listed model
         # resolves with the info it was listed with.
@@ -396,6 +604,16 @@ class OpenAI(Plugin):
         if name in SUPPORTED_MISTRAL_MODELS or name not in self._listed_supports:
             return mistral_model_supports(name)
         return self._listed_supports[name]
+
+    def _chat_info(self, name: str) -> ModelInfo:
+        """Info for a chat model on this plugin's target, Mistral's or OpenAI's."""
+        if self._targets_mistral():
+            known = SUPPORTED_MISTRAL_MODELS.get(name)
+            return ModelInfo(
+                label=known.label if known is not None else f'Mistral - {name}',
+                supports=self._mistral_supports(name),
+            )
+        return _chat_model_info(name)
 
     def _targets_mistral(self) -> bool:
         """Whether calls go to Mistral's API: ``provider='mistral'`` or a Mistral base URL."""
@@ -477,32 +695,15 @@ class OpenAI(Plugin):
         of supported OpenAI-compatible models or provides default information.
 
         Returns:
-            A dictionary containing the model's 'name' and 'supports' features,
-            or None if no information can be found (though typically, a default
-            is provided). The 'supports' key contains a dictionary representing
+            A dictionary containing the model's 'label' and 'supports'
+            features, or None if no information can be found (though typically,
+            a default is provided). The 'supports' key contains a dictionary representing
             the model's capabilities (e.g., tools, streaming).
         """
-        if self._targets_mistral():
-            known = SUPPORTED_MISTRAL_MODELS.get(name)
-            return {
-                'label': known.label if known is not None else f'Mistral - {name}',
-                'supports': self._mistral_supports(name).model_dump(by_alias=True, exclude_none=True),
-            }
-        if model_supported := SUPPORTED_OPENAI_MODELS.get(cast(KnownGpt, name)):
-            supports = (
-                model_supported.supports.model_dump(by_alias=True, exclude_none=True)
-                if model_supported.supports
-                else {}
-            )
-            return {
-                'label': model_supported.label,
-                'supports': supports,
-            }
-
-        model_info = get_default_openai_model_info(name)
-        supports = model_info.supports.model_dump(by_alias=True, exclude_none=True) if model_info.supports else {}
+        info = self._chat_info(name)
+        supports = info.supports.model_dump(by_alias=True, exclude_none=True) if info.supports else {}
         return {
-            'label': model_info.label,
+            'label': info.label,
             'supports': supports,
         }
 
@@ -573,18 +774,13 @@ class OpenAI(Plugin):
         project when the tenant is a member. ``base_url``, timeouts, retries
         and other headers carry over.
         """
-        if self._pins_authorization:
-            raise GenkitError(
-                status='FAILED_PRECONDITION',
-                message=(
-                    "OpenAI(client_options={'default_headers': ...}) pins an Authorization header, which would replace "
-                    'the context.secrets key. Drop that header to serve per-request keys.'
-                ),
-            )
-        tenant = client.with_options(api_key=key, set_default_headers=self._tenant_headers)
-        tenant.organization = None
-        tenant.project = None
-        return tenant
+        return _with_tenant_key(
+            client,
+            key,
+            tenant_headers=self._tenant_headers,
+            pins_authorization=self._pins_authorization,
+            plugin='OpenAI',
+        )
 
     def _embed_client(self, context: dict[str, Any]) -> AsyncOpenAI:
         """Same key order as models: ``context.secrets``, then the plugin key.
@@ -602,17 +798,19 @@ class OpenAI(Plugin):
         Returns:
             Action object for the model.
         """
-        model_info = self.get_model_info(name) or {}
+        info = self._chat_info(name)
 
         async def _generate(request: ModelRequest[OpenAIConfig], ctx: ModelContext) -> ModelResponse:
-            if self._targets_mistral():
-                supports = self._mistral_supports(name)
-            else:
-                catalog = SUPPORTED_OPENAI_MODELS.get(cast(KnownGpt, name))
-                supports = catalog.supports if catalog is not None else get_default_openai_model_info(name).supports
             client = self._client_for_call(request, ctx)
             openai_model = OpenAIModelHandler(
-                OpenAIModel(name, client, supports=supports, mistral=self._uses_mistral_names(client))
+                OpenAIModel(
+                    name,
+                    client,
+                    supports=info.supports,
+                    mistral=self._uses_mistral_names(client),
+                    # Only OpenAI requires an object root.
+                    object_schema_root=not self._uses_mistral_names(client),
+                )
             )
             return await openai_model.generate(request, ctx)
 
@@ -620,7 +818,7 @@ class OpenAI(Plugin):
             self._action_name(name),
             _generate,
             config_schema=OpenAIConfig,
-            metadata={'model': model_info},
+            info=info,
         )
 
     def _create_multimodal_action(
@@ -647,12 +845,15 @@ class OpenAI(Plugin):
             model_instance = model_class(name, self._client_for_call(request, ctx))
             return await model_instance.generate(request, ctx)
 
-        return Model(
+        action = Model(
             self._action_name(name),
             _generate,
             config_schema=config_schema,
             info=info,
         )
+        if config_schema is OpenAIGptImageConfig:
+            _limit_quality_options(name, cast(dict[str, Any], action.metadata['model'])['customOptions'])
+        return action
 
     def _create_embedder_action(self, name: str) -> Action:
         """Create an Action object for an OpenAI embedder.
@@ -680,52 +881,8 @@ class OpenAI(Plugin):
 
         async def embed_fn(request: EmbedRequest, ctx: EmbedContext) -> EmbedResponse:
             """Embedder function that calls OpenAI embeddings API."""
-            # Extract text from document content
-            texts = []
-            for doc in request.input:
-                doc_text = ''.join(  # type: ignore[arg-type]
-                    part.text for part in doc.content if part.text is not None and part.text
-                )
-                texts.append(doc_text)
-
-            # Get optional parameters (omit when None; OpenAI create() uses Omit, not None)
-            dimensions: int | None = None
-            encoding_format: Literal['float'] | None = None
-            dim_val = request.options.get('dimensions')
-            if dim_val is not None:
-                # bool is an int subclass, so True would otherwise pass as 1.
-                if not isinstance(dim_val, int) or isinstance(dim_val, bool):
-                    raise GenkitError(
-                        status='INVALID_ARGUMENT',
-                        message=f'dimensions must be an int, got {dim_val!r}',
-                    )
-                dimensions = dim_val
-            # 'base64' is deliberately not forwarded: the SDK sends base64 either
-            # way and only decodes the response when it was not asked explicitly.
-            if request.options.get('encodingFormat') == 'float':
-                encoding_format = 'float'
-
-            # Only set options go out; the SDK's sentinel for an unset one
-            # differs across the openai versions this package supports.
             client = self._embed_client(ctx.context)
-            create_kwargs: dict[str, Any] = {}
-            if dimensions is not None:
-                if self._uses_mistral_names(client):
-                    # Mistral names it output_dimension and rejects dimensions.
-                    # The SDK has no output_dimension kwarg, so it rides in extra_body.
-                    create_kwargs['extra_body'] = {'output_dimension': dimensions}
-                else:
-                    create_kwargs['dimensions'] = dimensions
-            if encoding_format is not None:
-                create_kwargs['encoding_format'] = encoding_format
-            try:
-                response = await client.embeddings.create(model=name, input=texts, **create_kwargs)
-            except APIError as e:
-                reraise_openai_error(e)
-
-            # Convert OpenAI response to Genkit format
-            embeddings = [Embedding(embedding=item.embedding) for item in response.data]
-            return EmbedResponse(embeddings=embeddings)
+            return await embed_texts(client, name, request, mistral=self._uses_mistral_names(client))
 
         return Embedder(
             self._action_name(name),
@@ -759,8 +916,10 @@ class OpenAI(Plugin):
             return self._list_actions_cache
 
         actions: list[Action] = []
+        client = self._runtime_client()
+        on_openai = _is_openai_host(client.base_url.host)
         try:
-            models_ = await self._runtime_client().models.list()
+            models_ = await client.models.list()
         except APIError as e:
             reraise_openai_error(e)
         models: list[OpenAIModelEntry] = models_.data
@@ -770,9 +929,9 @@ class OpenAI(Plugin):
             return actions
         for model in models:
             name = model.id
-            if _is_known_unsupported(name):
-                continue
             model_type = _classify_model(name)
+            if not _is_listed(name, model_type, on_openai=on_openai):
+                continue
             if model_type == _ModelType.EMBEDDER:
                 actions.append(self._create_embedder_action(name))
             elif model_type in _DEFAULT_SUPPORTS:

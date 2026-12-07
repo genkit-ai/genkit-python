@@ -189,6 +189,29 @@ def _usage_from_completion(usage: CompletionUsage | None) -> GenerationUsage:
     )
 
 
+def _tool_call_key(tool_call: Any, accumulated: dict[int, Any]) -> int:  # noqa: ANN401
+    """The slot a streamed tool call fragment accumulates into.
+
+    OpenAI sends an ``index`` on every fragment. Some OpenAI-compatible endpoints
+    (Gemini) omit it. Match fragments with an id to their existing slot or
+    start a new call. Without an id, a function name starts a new call and
+    other fragments continue the latest one.
+    """
+    if tool_call.index is not None:
+        return tool_call.index
+    if not accumulated:
+        return 0
+    latest = max(accumulated)
+    if tool_call.id:
+        for key, call in accumulated.items():
+            if call.id == tool_call.id:
+                return key
+        return latest + 1
+    if tool_call.function and tool_call.function.name:
+        return latest + 1
+    return latest
+
+
 def _failure_message(extras: dict[str, Any] | None) -> str | None:
     """The message of an error object a provider attached to a choice.
 
@@ -382,6 +405,26 @@ def _wrap_tool_inputs(messages: list[Message], wrapped: frozenset[str]) -> list[
 def _unwrap_tool_inputs(message: Message, wrapped: frozenset[str]) -> Message:
     """Hand scalar-input tools their bare value, not ``{'input': value}``."""
     return _map_tool_requests(message, wrapped, wrap=False)
+
+
+def _effective_tool_choice(request: ModelRequest) -> str | None:
+    """The request's tool_choice, with 'required' relaxed to 'auto' once tools have answered.
+
+    'required' forces the first tool call of a user turn. Keeping it after the
+    tool results forbids a text answer, so the run loops until max_turns. If any
+    message after the most recent model turn carries a tool response, later
+    turns may answer.
+    """
+    choice = request.tool_choice
+    if choice != 'required':
+        return choice
+    saw_tool_response = False
+    for msg in reversed(request.messages):
+        if msg.role == Role.MODEL:
+            return 'auto' if saw_tool_response else choice
+        if msg.role == Role.TOOL or any(p.tool_response is not None for p in msg.content):
+            saw_tool_response = True
+    return choice
 
 
 class OpenAIModel:
@@ -636,8 +679,9 @@ class OpenAIModel:
             # Genkit's auto/required/none are OpenAI's values. OpenAI rejects
             # tool_choice without tools, so it rides only with them. Core's
             # max_turns bounds a 'required' run that never answers.
-            if request.tool_choice:
-                openai_config['tool_choice'] = request.tool_choice
+            tool_choice = _effective_tool_choice(request)
+            if tool_choice:
+                openai_config['tool_choice'] = tool_choice
         if request.output_format:
             response_format = self._get_response_format(request)
             if response_format:
@@ -810,14 +854,15 @@ class OpenAIModel:
             if delta.tool_calls:
                 for tool_call in delta.tool_calls:
                     fragment = (tool_call.function.arguments or '') if tool_call.function else ''
+                    key = _tool_call_key(tool_call, tool_calls)
                     # Accumulate fragmented tool call arguments
-                    if tool_call.index not in tool_calls:
-                        tool_calls[tool_call.index] = tool_call
+                    if key not in tool_calls:
+                        tool_calls[key] = tool_call
                     else:
-                        existing = tool_calls[tool_call.index]
+                        existing = tool_calls[key]
                         if hasattr(existing, 'function') and existing.function and tool_call.function:
                             existing.function.arguments = (existing.function.arguments or '') + fragment
-                    call = tool_calls[tool_call.index]
+                    call = tool_calls[key]
                     if call.function and call.function.name in wrapped:
                         # Fragments are pieces of '{"input": ...}'; sent unwrapped once complete.
                         continue

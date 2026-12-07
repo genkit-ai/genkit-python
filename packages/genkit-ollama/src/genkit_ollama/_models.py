@@ -936,9 +936,11 @@ def _convert_parameters(input_schema: dict[str, object]) -> ollama_api.Tool.Func
     properties_raw = input_schema.get('properties', {})
     if isinstance(properties_raw, dict):
         properties = cast(dict[str, dict[str, Any]], properties_raw)
-        for key in properties:
+        for key, prop in properties.items():
             schema.properties[key] = ollama_api.Tool.Function.Parameters.Property(
-                type=_property_type(properties[key]), description=properties[key].get('description', '')
+                type=_property_type(prop),
+                description=prop.get('description', ''),
+                enum=_property_enum(prop),
             )
 
     return schema
@@ -968,4 +970,22 @@ def _property_type(prop: dict[str, Any]) -> str | list[str] | None:
                     types.extend(t for t in entry_type if isinstance(t, str))
         if types:
             return list(dict.fromkeys(types))  # order-preserving dedup
+    return None
+
+
+def _property_enum(prop: dict[str, Any]) -> list[Any] | None:
+    """Resolves a JSON-schema property's enum choices, including optional Literals.
+
+    ``Literal['north', 'south'] | None`` serializes as an ``anyOf`` pairing the
+    enum branch with ``{'type': 'null'}``. Lift the enum only when all other
+    union branches are ``null`` so non-null unions like ``Literal['a', 'b'] | int``
+    stay unconstrained.
+    """
+    if 'enum' in prop:
+        return cast(list[Any] | None, prop['enum'])
+    union = prop.get('anyOf') or prop.get('oneOf')
+    if isinstance(union, list) and all(isinstance(entry, dict) for entry in union):
+        non_null = [entry for entry in union if entry.get('type') != 'null']
+        if len(non_null) == 1 and isinstance(non_null[0].get('enum'), list):
+            return cast(list[Any], non_null[0]['enum'])
     return None

@@ -1,7 +1,7 @@
 # Genkit OpenAI Plugin
 
-OpenAI-compatible model provider for Genkit (OpenAI, Azure OpenAI, and other
-compatible endpoints).
+OpenAI model provider for Genkit, plus `OpenAICompatible` for any other server
+that speaks the OpenAI API.
 
 > **Building with a coding agent? Install the Genkit Python skill first.**
 >
@@ -43,17 +43,19 @@ if __name__ == '__main__':
 ```
 
 Set `OPENAI_API_KEY` in the environment, or pass `api_key=` to `OpenAI()`.
-`base_url=` points the plugin at another OpenAI-compatible server. Pass the URL
-up to and including `/v1`; the SDK appends `/chat/completions`. Any other
+`base_url=` points the plugin at a proxy or gateway in front of OpenAI. Pass the
+URL up to and including `/v1`; the SDK appends `/chat/completions`. Any other
 `AsyncOpenAI` setting goes in `client_options`:
 
 ```python
 OpenAI(
     api_key=key,
-    base_url='https://openrouter.ai/api/v1',
+    base_url='https://llm-gateway.example.com/v1',
     client_options={'organization': 'org-123', 'timeout': 30, 'max_retries': 5},
 )
 ```
+
+For a server that isn't OpenAI, use `OpenAICompatible` below.
 
 ## Tools on reasoning models
 
@@ -93,6 +95,110 @@ a `str` Enum or `{'type': 'array', 'items': {'type': 'string'}}`) as the
 `value` property of an object and unwraps the reply. `response.output` and
 the streamed chunks hold the value itself. Requests to Mistral are sent
 unwrapped.
+
+## Any OpenAI-compatible server
+
+`OpenAICompatible` connects any server that speaks the OpenAI API (OpenRouter,
+Together, Groq, vLLM, LiteLLM, a local model server) under a name you pick.
+Models register as `<name>/<id>`, and `<id>` is sent exactly as the server
+spells it.
+
+```python
+from genkit import Genkit
+from genkit_openai import OpenAI, OpenAICompatible
+
+# 1. Name the server; its models become openrouter/<id>
+openrouter = OpenAICompatible(name='openrouter', base_url='https://openrouter.ai/api/v1', api_key=key)
+
+# 2. Run it beside OpenAI's own API
+ai = Genkit(plugins=[OpenAI(), openrouter])
+
+# 3. Use the server's own ids, slashes and all
+res = await ai.generate(model=openrouter.model('meta-llama/llama-3.3-70b-instruct'), prompt='Name a bakery.')
+print(res.text)
+# => Rise & Shine Bakehouse
+
+# 4. Embedders resolve the same way
+vectors = await ai.embed(embedder='openrouter/openai/text-embedding-3-small', content='Mushroom Risotto')
+```
+
+- There's no built-in model list. Any id resolves when you call it, and the
+  Dev UI lists what the server's `/models` returns. A server without `/models`
+  lists nothing; calls still work.
+- Give each server its own `name`. Several `OpenAICompatible` plugins and an
+  `OpenAI()` can run in one app.
+- `api_key=None` is for servers that need no key. `OPENAI_API_KEY`,
+  `OPENAI_ORG_ID`, and `OPENAI_PROJECT_ID` are never read, so OpenAI account
+  credentials and headers don't go to another server.
+- `model(id)` never strips `<name>/` from `id`, so provider-prefixed server ids
+  such as `openrouter.model('openrouter/auto')` go out unchanged.
+- For a token that expires, pass an async function as `api_key`. The SDK
+  awaits it before each request:
+
+  ```python
+  async def gateway_token() -> str:
+      return await token_cache.get()
+
+  OpenAICompatible(name='gateway', base_url='https://llm-gateway.example.com/v1', api_key=gateway_token)
+  ```
+
+- A per-request key in `context={'secrets': {'api_key': ...}}` replaces the
+  plugin key for that call.
+- `OpenAIConfig` is the config for every model. A server may ignore fields it
+  doesn't support, or reject them.
+
+### Model Garden on Google Cloud
+
+Instead of wiring `base_url=` and a token function by hand, pass
+`backend=GoogleCloud()` to serve Model Garden's OpenAI-compatible models
+(Llama, Mistral, and others) billed to your Google Cloud project with
+application default credentials.
+
+```bash
+uv add 'genkit-openai[google-cloud]'
+```
+
+```python
+from genkit import Genkit
+from genkit_openai import GoogleCloud, OpenAICompatible
+
+# 1. Model Garden through your gcloud login; the endpoint and token are handled
+garden = OpenAICompatible(backend=GoogleCloud(project='bistro-prod', location='us-central1'))
+ai = Genkit(plugins=[garden])
+
+# 2. The ref helper gives the ref for any Model Garden model on the OpenAI-compatible endpoint
+res = await ai.generate(model=garden.model('meta/llama-3.3-70b-instruct-maas'), prompt='Suggest a dish.')
+print(res.text)
+# => Grilled salmon with lemon and dill
+```
+
+First-time setup:
+
+1. Log in and pick a project with billing: `gcloud auth login`, then
+   `gcloud config set project YOUR_PROJECT_ID`.
+2. Turn on the API: `gcloud services enable aiplatform.googleapis.com`.
+3. Enable the model on its Model Garden card in the Google Cloud console, and
+   accept its terms. You do this once per model, per project.
+4. Give your code access to your login: `gcloud auth application-default login`.
+
+- `project` comes from `GoogleCloud(project=...)`, then `GCLOUD_PROJECT`,
+  `GOOGLE_CLOUD_PROJECT`, then your credentials. `location` comes from
+  `GoogleCloud(location=...)`, then `GOOGLE_CLOUD_LOCATION` (not
+  `GOOGLE_CLOUD_REGION`), then `us-central1`; most open models are regional.
+- Pass `base_url=` to override the derived endpoint (for example, Private
+  Service Connect) while keeping Google Cloud credentials; `project` is not
+  required when `base_url=` is set.
+- `name` defaults to `modelgarden` (refs are `modelgarden/<publisher>/<model>`).
+  Pass another `name=` to use a different namespace, for example to run two
+  regions or projects side by side.
+- Model Garden has no model list endpoint, so the Dev UI lists nothing for
+  this plugin. Any model id resolves when you call it.
+- A missing or stale login fails the call with `FAILED_PRECONDITION` and the
+  `gcloud` command that fixes it. The next call retries after you log in.
+- A key in `context={'secrets': {'api_key': ...}}` fails with
+  `FAILED_PRECONDITION`: every call bills the project.
+- For Claude on Google Cloud, use `Anthropic(backend=GoogleCloud())` from
+  `genkit-anthropic[google-cloud]`.
 
 ## Mistral
 
@@ -248,3 +354,6 @@ res = await ai.generate(
 - Embedders read the same key:
   `ai.embed(..., context={'secrets': {'api_key': tenant_key}})`. A call
   without one runs on the plugin's key.
+- `OpenAICompatible(backend=GoogleCloud())` refuses `context.secrets` keys with
+  `FAILED_PRECONDITION`: every call authenticates with Google Cloud credentials
+  and bills the project.

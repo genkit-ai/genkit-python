@@ -307,6 +307,236 @@ class TestToolResponseToGemini:
         if blob.data != b'abc':
             pytest.fail(f"data = {blob.data!r}, want b'abc'")
 
+    @pytest.mark.asyncio
+    async def test_output_none_with_part_objects_omits_content_key(self) -> None:
+        """Multipart Part objects fold text/resource/inline-text into response['text'] and omit 'content'."""
+        part = Part(
+            tool_response=ToolResponse(
+                name='files',
+                ref='f1',
+                output=None,
+                content=[
+                    Part.from_text('first line'),
+                    Part.model_validate({'resource': {'uri': 'demo://resource/1'}}),
+                    Part.from_media('data:text/plain;charset=utf-8;base64,aGVsbG8gd29ybGQ=', content_type='text/plain'),
+                    Part.from_media('data:text/plain,percent%20encoded', content_type='text/plain'),
+                    Part.from_media('data:application/gzip;base64,H4sI', content_type='application/gzip'),
+                    Part.from_media('data:application/pdf;base64,JVBERi0=', content_type='application/pdf'),
+                ],
+            )
+        )
+        got = await PartConverter.to_gemini(part)
+        assert isinstance(got, genai.types.Part)
+        assert got.function_response is not None
+        assert got.function_response.id == 'f1'
+        assert got.function_response.response == {
+            'name': 'files',
+            'text': '\n'.join([
+                'first line',
+                'Resource: demo://resource/1',
+                'hello world',
+                'percent encoded',
+                '[application/gzip content omitted: not supported by the model]',
+            ]),
+        }
+        fr_parts = got.function_response.parts or []
+        assert len(fr_parts) == 1
+        assert fr_parts[0].inline_data is not None
+        assert fr_parts[0].inline_data.mime_type == 'application/pdf'
+        assert fr_parts[0].inline_data.data == b'%PDF-'
+
+    @pytest.mark.asyncio
+    async def test_wire_dicts_and_csv_media_and_gs_uri(self) -> None:
+        """Runtime camelCase wire dicts work identically; text/csv and gs:// stay in FunctionResponse.parts."""
+        part = Part(
+            tool_response=ToolResponse(
+                name='report',
+                ref='r1',
+                output=None,
+                content=[
+                    {'text': 'summary'},
+                    {'resource': {'uri': 'demo://doc/2'}},
+                    {'media': {'contentType': 'text/csv', 'url': 'data:text/csv;base64,YSxiCjEsMg=='}},
+                    {'media': {'contentType': 'audio/wav', 'url': 'gs://bucket/clip.wav'}},
+                ],
+            )
+        )
+        got = await PartConverter.to_gemini(part)
+        assert isinstance(got, genai.types.Part)
+        assert got.function_response is not None
+        assert got.function_response.response == {
+            'name': 'report',
+            'text': 'summary\nResource: demo://doc/2',
+        }
+        fr_parts = got.function_response.parts or []
+        assert len(fr_parts) == 2
+        assert fr_parts[0].inline_data is not None
+        assert fr_parts[0].inline_data.mime_type == 'text/csv'
+        assert fr_parts[0].inline_data.data == b'a,b\n1,2'
+        assert fr_parts[1].file_data is not None
+        assert fr_parts[1].file_data.file_uri == 'gs://bucket/clip.wav'
+        assert fr_parts[1].file_data.mime_type == 'audio/wav'
+
+    @pytest.mark.asyncio
+    async def test_malformed_data_urls_and_invalid_items_degrade_to_text_notes(self) -> None:
+        """Malformed data URLs and unparseable content items degrade to text without raising."""
+        part = Part(
+            tool_response=ToolResponse(
+                name='messy',
+                output=None,
+                content=[
+                    Part.from_media('data:image/png;base64,!!!not-valid-base64!!!', content_type='image/png'),
+                    Part.from_media('data:text/plain;base64GARBAGE', content_type='text/plain'),
+                    Part.from_media('data:;base64,!!!'),
+                    Part.from_media('data:text/plain;base64,//8=', content_type='text/plain'),
+                    {'unexpected': 42},
+                ],
+            )
+        )
+        got = await PartConverter.to_gemini(part)
+        assert isinstance(got, genai.types.Part)
+        assert got.function_response is not None
+        assert not got.function_response.parts
+        assert got.function_response.response == {
+            'name': 'messy',
+            'text': '\n'.join([
+                '[image/png content omitted: not supported by the model]',
+                '[text/plain content omitted: not supported by the model]',
+                '[media content omitted: not supported by the model]',
+                '\ufffd\ufffd',
+                '{"unexpected": 42}',
+            ]),
+        }
+
+    @pytest.mark.asyncio
+    async def test_dict_output_with_content_key_preserved_when_text_only_tool_content_present(self) -> None:
+        """Legacy output['content'] lifting must not mutate output when tool_response.content is non-empty."""
+        original_output = {
+            'status': 'ok',
+            'content': [{'media': {'contentType': 'image/png', 'url': 'data:image/png;base64,YWJj'}}],
+        }
+        part = Part(
+            tool_response=ToolResponse(
+                name='inspect',
+                output=original_output,
+                content=[Part.from_text('extra note')],
+            )
+        )
+        got = await PartConverter.to_gemini(part)
+        assert isinstance(got, genai.types.Part)
+        assert got.function_response is not None
+        assert got.function_response.response == {
+            'name': 'inspect',
+            'content': original_output,
+            'text': 'extra note',
+        }
+        assert not got.function_response.parts
+
+    @pytest.mark.asyncio
+    async def test_legacy_output_content_lifting_still_runs_when_tool_content_empty(self) -> None:
+        """When tool_response.content is absent, legacy output['content'] media still lifts to parts."""
+        part = Part(
+            tool_response=ToolResponse(
+                name='legacy_shot',
+                output={
+                    'status': 'ok',
+                    'content': [
+                        {'media': {'contentType': 'image/png; charset=binary', 'url': 'DATA:image/png;BASE64,YWJj'}}
+                    ],
+                },
+            )
+        )
+        got = await PartConverter.to_gemini(part)
+        assert isinstance(got, genai.types.Part)
+        assert got.function_response is not None
+        assert got.function_response.response == {'name': 'legacy_shot', 'content': {'status': 'ok'}}
+        fr_parts = got.function_response.parts or []
+        assert len(fr_parts) == 1
+        assert fr_parts[0].inline_data is not None
+        assert fr_parts[0].inline_data.mime_type == 'image/png'
+        assert fr_parts[0].inline_data.data == b'abc'
+
+    @pytest.mark.asyncio
+    async def test_data_url_edge_cases_empty_base64_empty_mime_case_charset_and_params(self) -> None:
+        """Covers empty base64, empty MIME, uppercase DATA:, charset=latin-1, and parameterized contentType."""
+        part = Part(
+            tool_response=ToolResponse(
+                name='edges',
+                output=None,
+                content=[
+                    Part.from_media('data:image/png;base64,', content_type='image/png'),
+                    Part.from_media('data:,hello%20world'),
+                    Part.from_media('data:;charset=utf-8,caf%C3%A9'),
+                    Part.from_media('data:charset=utf-8,bare-param'),
+                    Part.from_media('data:text/plain;charset=latin-1,caf%E9', content_type='text/plain'),
+                    Part.from_media('data:text/plain;charset=no-such-encoding,fallback', content_type='text/plain'),
+                    Part.from_media('data:text/plain;base64,', content_type='text/plain'),
+                    Part.from_media('data:;base64,YWJj'),
+                    Part.from_media('DATA:image/png;BASE64,YWJj'),
+                    Part.from_media('data:text/csv;base64,YSxi', content_type='text/csv; charset=utf-8'),
+                ],
+            )
+        )
+        got = await PartConverter.to_gemini(part)
+        assert isinstance(got, genai.types.Part)
+        assert got.function_response is not None
+        assert got.function_response.response == {
+            'name': 'edges',
+            'text': '\n'.join([
+                '[image/png content omitted: not supported by the model]',
+                'hello world',
+                'café',
+                'bare-param',
+                'café',
+                'fallback',
+                '',
+                '[media content omitted: not supported by the model]',
+            ]),
+        }
+        fr_parts = got.function_response.parts or []
+        assert len(fr_parts) == 2
+        assert fr_parts[0].inline_data is not None
+        assert fr_parts[0].inline_data.mime_type == 'image/png'
+        assert fr_parts[0].inline_data.data == b'abc'
+        assert fr_parts[1].inline_data is not None
+        assert fr_parts[1].inline_data.mime_type == 'text/csv'
+        assert fr_parts[1].inline_data.data == b'a,b'
+
+    @pytest.mark.asyncio
+    async def test_remote_http_tool_media_normalizes_and_checks_downloaded_content_type(self) -> None:
+        """Remote HTTP media in tool_response.content normalizes Content-Type and degrades unsupported types."""
+        part = Part(
+            tool_response=ToolResponse(
+                name='fetch',
+                output=None,
+                content=[
+                    Part.from_media('https://example.com/asset/1'),
+                    Part.from_media('https://example.com/asset/2'),
+                ],
+            )
+        )
+        with patch.object(
+            PartConverter,
+            '_download_image',
+            new_callable=AsyncMock,
+            side_effect=[
+                (b'pngbytes', 'Image/PNG; charset=binary'),
+                (b'gzbytes', 'application/gzip; charset=binary'),
+            ],
+        ):
+            got = await PartConverter.to_gemini(part)
+        assert isinstance(got, genai.types.Part)
+        assert got.function_response is not None
+        assert got.function_response.response == {
+            'name': 'fetch',
+            'text': '[media content omitted: not supported by the model]',
+        }
+        fr_parts = got.function_response.parts or []
+        assert len(fr_parts) == 1
+        assert fr_parts[0].inline_data is not None
+        assert fr_parts[0].inline_data.mime_type == 'image/png'
+        assert fr_parts[0].inline_data.data == b'pngbytes'
+
 
 class TestToolResponseFromGemini:
     """Inbound peels the dict wrap and keeps FunctionResponse.parts on the same tool."""
@@ -362,6 +592,98 @@ class TestToolResponseFromGemini:
             pytest.fail(f'output = {tr.output!r}')
         if tr.content != [{'media': {'url': 'data:image/png;base64,YWJj', 'contentType': 'image/png'}}]:
             pytest.fail(f'content = {tr.content!r}')
+
+    def test_unwraps_name_only_envelope(self) -> None:
+        part = genai.types.Part(
+            function_response=genai.types.FunctionResponse(
+                name='shot',
+                response={'name': 'shot'},
+                parts=[genai.types.FunctionResponsePart.from_bytes(data=b'abc', mime_type='image/png')],
+            )
+        )
+        got = PartConverter.from_gemini(part)
+        assert got.tool_response is not None
+        assert got.tool_response.output is None
+        assert got.tool_response.content == [
+            {'media': {'url': 'data:image/png;base64,YWJj', 'contentType': 'image/png'}}
+        ]
+
+    def test_unwraps_name_and_text_envelope(self) -> None:
+        part = genai.types.Part(
+            function_response=genai.types.FunctionResponse(
+                name='notes',
+                response={'name': 'notes', 'text': 'hello\nworld'},
+            )
+        )
+        got = PartConverter.from_gemini(part)
+        assert got.tool_response is not None
+        assert got.tool_response.output is None
+        assert got.tool_response.content == [{'text': 'hello\nworld'}]
+
+    def test_unwraps_name_content_and_text_envelope_losslessly(self) -> None:
+        part = genai.types.Part(
+            function_response=genai.types.FunctionResponse(
+                name='shot',
+                id='s2',
+                response={'name': 'shot', 'content': {'ok': True}, 'text': 'captured'},
+                parts=[genai.types.FunctionResponsePart.from_bytes(data=b'abc', mime_type='image/png')],
+            )
+        )
+        got = PartConverter.from_gemini(part)
+        assert got.tool_response is not None
+        assert got.tool_response.output == {'ok': True}
+        assert got.tool_response.content == [
+            {'text': 'captured'},
+            {'media': {'url': 'data:image/png;base64,YWJj', 'contentType': 'image/png'}},
+        ]
+
+    def test_leaves_non_envelope_dict_untouched(self) -> None:
+        part = genai.types.Part(
+            function_response=genai.types.FunctionResponse(
+                name='shot',
+                response={'name': 'shot', 'extra': 123},
+            )
+        )
+        got = PartConverter.from_gemini(part)
+        assert got.tool_response is not None
+        assert got.tool_response.output == {'name': 'shot', 'extra': 123}
+        assert got.tool_response.content is None
+
+    def test_preserves_empty_response_dict_when_name_is_none(self) -> None:
+        """An empty dict response with name=None must not be mistaken for our envelope."""
+        part = genai.types.Part(
+            function_response=genai.types.FunctionResponse(
+                name=None,
+                response={},
+            )
+        )
+        got = PartConverter.from_gemini(part)
+        assert got.tool_response is not None
+        assert got.tool_response.output == {}
+        assert got.tool_response.content is None
+
+    @pytest.mark.asyncio
+    async def test_round_trip_output_none_with_text_and_media(self) -> None:
+        part = Part(
+            tool_response=ToolResponse(
+                name='shot',
+                ref='s3',
+                output=None,
+                content=[
+                    Part.from_text('caption'),
+                    Part.from_media('data:image/png;base64,YWJj', content_type='image/png'),
+                ],
+            )
+        )
+        outbound = await PartConverter.to_gemini(part)
+        assert isinstance(outbound, genai.types.Part)
+        got = PartConverter.from_gemini(outbound)
+        assert got.tool_response is not None
+        assert got.tool_response.output is None
+        assert got.tool_response.content == [
+            {'text': 'caption'},
+            {'media': {'url': 'data:image/png;base64,YWJj', 'contentType': 'image/png'}},
+        ]
 
 
 class TestDownloadMediaErrors:

@@ -18,10 +18,19 @@
 
 from __future__ import annotations
 
+import base64
 import copy
 import json
 from typing import Any, Literal, cast
 
+from genkit_google_genai._tool_response_content import (
+    decode_data_url_text,
+    is_data_url,
+    media_mime_type,
+    normalize_tool_content_item,
+    parse_data_url,
+    tool_content_note,
+)
 from google.genai.interactions import (
     AudioContent,
     CodeExecutionCallStep,
@@ -42,6 +51,7 @@ from google.genai.interactions import (
     GoogleSearchResultStep,
     GoogleSearchResultStepParam,
     ImageContent,
+    ImageContentParam,
     Interaction,
     ModelOutputStep,
     ModelOutputStepParam,
@@ -87,6 +97,17 @@ SERVER_FUNCTION_RESULT = 'serverFunctionResult'
 THOUGHT_CUSTOM = 'thought'
 # Wire function_result.content is only text/image blocks, not a JSON array.
 CONTENT_BLOCK_TYPES = frozenset({'text', 'image'})
+# Image MIME types accepted by google-genai Interactions ImageContentParam.
+_INTERACTION_IMAGE_MIME_TYPES: frozenset[str] = frozenset({
+    'image/png',
+    'image/jpeg',
+    'image/webp',
+    'image/heic',
+    'image/heif',
+    'image/gif',
+    'image/bmp',
+    'image/tiff',
+})
 # Code execution only ever runs Python, and the wire rejects any other value.
 CODE_LANGUAGE: Literal['python'] = 'python'
 
@@ -294,7 +315,7 @@ def to_interaction_media(part: Part) -> ContentParam:
     block: dict[str, Any] = {'type': block_type, 'mime_type': content_type}
     # Inline data URLs travel as base64; anything else is a reference the API fetches.
     url = part.media.url
-    if url.startswith('data:'):
+    if is_data_url(url):
         if ',' not in url:
             raise GenkitError(
                 status='INVALID_ARGUMENT',
@@ -396,6 +417,33 @@ def metadata_flag(metadata: dict[str, Any] | None, *keys: str) -> object:
     return None
 
 
+def _is_tool_error(metadata: dict[str, Any] | None) -> bool:
+    """True when metadata marks a tool response as an error (top-level or under mcp)."""
+    if metadata_flag(metadata, 'isError', 'is_error'):
+        return True
+    mcp_meta = metadata.get('mcp') if isinstance(metadata, dict) else None
+    if isinstance(mcp_meta, dict) and metadata_flag(mcp_meta, 'isError', 'is_error'):
+        return True
+    return False
+
+
+def _to_interaction_tool_image(part: Part, mime_type: str) -> ImageContentParam | None:
+    """Build an Interactions image block from a tool-response media part, or None if malformed."""
+    if part.media is None:
+        return None
+    url = part.media.url
+    block: dict[str, Any] = {'type': 'image', 'mime_type': mime_type}
+    if is_data_url(url):
+        parsed = parse_data_url(url)
+        if parsed is None or not parsed[1]:
+            return None
+        _, raw = parsed
+        block['data'] = base64.b64encode(raw).decode('ascii')
+    else:
+        block['uri'] = url
+    return cast(ImageContentParam, block)
+
+
 def to_function_result_step(
     response: ToolResponse,
     metadata: dict[str, Any] | None = None,
@@ -407,7 +455,46 @@ def to_function_result_step(
     content. A failed result keeps ``is_error`` so the model sees the miss.
     """
     output = plain(response.output)
-    if isinstance(output, (str, dict)):
+    if response.content:
+        # Vertex AI Interactions parses a JSON-shaped text block as the whole
+        # function response and drops subsequent text blocks in the array, so
+        # coalesce structured output and all text/notes into one leading text
+        # block ahead of image blocks.
+        texts: list[str] = []
+        images: list[ImageContentParam] = []
+        if output is not None:
+            texts.append(output if isinstance(output, str) else json.dumps(output, default=str))
+        for item in response.content:
+            normalized = normalize_tool_content_item(item)
+            if isinstance(normalized, str):
+                texts.append(normalized)
+                continue
+            part = normalized
+            if part.text is not None:
+                texts.append(part.text)
+            elif part.media is not None:
+                mime_type = media_mime_type(part.media)
+                url = part.media.url
+                if mime_type.startswith('text/') and is_data_url(url):
+                    decoded = decode_data_url_text(url)
+                    texts.append(decoded if decoded is not None else tool_content_note(part))
+                elif mime_type in _INTERACTION_IMAGE_MIME_TYPES:
+                    image_block = _to_interaction_tool_image(part, mime_type)
+                    if image_block is not None:
+                        images.append(image_block)
+                    else:
+                        texts.append(tool_content_note(part))
+                else:
+                    # Native audio/video/document blocks in Interactions function_result await #105.
+                    texts.append(tool_content_note(part))
+            else:
+                texts.append(tool_content_note(part))
+        blocks: list[TextContentParam | ImageContentParam] = []
+        if texts:
+            blocks.append({'type': 'text', 'text': '\n\n'.join(texts)})
+        blocks.extend(images)
+        result = cast(FunctionResultStepResultUnionParam, blocks)
+    elif isinstance(output, (str, dict)):
         result = cast(FunctionResultStepResultUnionParam, output)
     elif is_content_block_list(output):
         result = cast(FunctionResultStepResultUnionParam, output)
@@ -421,7 +508,7 @@ def to_function_result_step(
         'result': result,
         'call_id': response.ref or '',
     }
-    if metadata_flag(metadata, 'isError', 'is_error'):
+    if _is_tool_error(metadata):
         step['is_error'] = True
     return step
 

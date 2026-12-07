@@ -55,6 +55,17 @@ from typing import Any, cast
 from urllib.parse import urlparse, urlsplit, urlunsplit
 
 import httpx
+from genkit_google_genai._tool_response_content import (
+    decode_data_url_text,
+    is_data_url,
+    is_gemini_tool_result_mime_type,
+    is_inline_text_media,
+    media_mime_type,
+    normalize_mime_type,
+    normalize_tool_content_item,
+    parse_data_url,
+    tool_content_note,
+)
 from google import genai
 
 from genkit import GenkitError, Part, get_logger
@@ -125,7 +136,7 @@ def _function_response_part(part: genai.types.Part) -> genai.types.FunctionRespo
     if part.file_data and part.file_data.file_uri:
         return genai.types.FunctionResponsePart.from_uri(
             file_uri=part.file_data.file_uri,
-            mime_type=part.file_data.mime_type,
+            mime_type=normalize_mime_type(part.file_data.mime_type) or None,
         )
     logger.debug('Skipping non-media part for FunctionResponse.parts: %s', part)
     return None
@@ -235,28 +246,80 @@ class PartConverter:
             tool_response = part.tool_response
             tool_output = tool_response.output
 
-            # Media next to structured output lives on FunctionResponse.parts
-            # so the model sees one function result, not a loose follow-on part.
+            # `FunctionResponse.parts` only accepts inline/file media: media
+            # Gemini accepts goes there, while text, inline text/* files,
+            # resources, and unsupported/malformed media fold into
+            # `response['text']` so the model sees everything in one result.
             fn_media: list[genai.types.FunctionResponsePart] = []
+            content_texts: list[str] = []
             if tool_response.content:
                 for item in tool_response.content:
-                    try:
-                        genkit_part = Part.model_validate(item)
-                        converted = await cls.to_gemini(genkit_part)
-                        items = converted if isinstance(converted, list) else [converted]
-                        for gemini_part in items:
-                            media = _function_response_part(gemini_part)
-                            if media is not None:
-                                fn_media.append(media)
-                    except Exception as exc:
-                        logger.debug('Skipping unrecognised tool-response content part: %s', exc)
+                    normalized = normalize_tool_content_item(item)
+                    if isinstance(normalized, str):
+                        content_texts.append(normalized)
+                        continue
+                    genkit_part = normalized
+                    if genkit_part.text is not None:
+                        content_texts.append(genkit_part.text)
+                    elif genkit_part.media is not None:
+                        mime_type = media_mime_type(genkit_part.media)
+                        url = genkit_part.media.url
+                        if is_inline_text_media(mime_type, url):
+                            decoded = decode_data_url_text(url)
+                            content_texts.append(decoded if decoded is not None else tool_content_note(genkit_part))
+                        elif is_data_url(url):
+                            if not mime_type or not is_gemini_tool_result_mime_type(mime_type):
+                                content_texts.append(tool_content_note(genkit_part))
+                            else:
+                                parsed = parse_data_url(url)
+                                if parsed is None or not parsed[1]:
+                                    content_texts.append(tool_content_note(genkit_part))
+                                else:
+                                    url_mime, raw = parsed
+                                    fn_media.append(
+                                        genai.types.FunctionResponsePart.from_bytes(
+                                            data=raw,
+                                            mime_type=mime_type or url_mime,
+                                        )
+                                    )
+                        elif is_gemini_tool_result_mime_type(mime_type):
+                            try:
+                                converted = await cls.to_gemini(genkit_part)
+                                items = converted if isinstance(converted, list) else [converted]
+                                added = False
+                                for gemini_part in items:
+                                    if gemini_part.inline_data and gemini_part.inline_data.data is not None:
+                                        resolved_mime = normalize_mime_type(gemini_part.inline_data.mime_type)
+                                        if not gemini_part.inline_data.data or not is_gemini_tool_result_mime_type(
+                                            resolved_mime
+                                        ):
+                                            continue
+                                        if resolved_mime != gemini_part.inline_data.mime_type:
+                                            gemini_part = genai.types.Part(
+                                                inline_data=genai.types.Blob(
+                                                    mime_type=resolved_mime or 'application/octet-stream',
+                                                    data=gemini_part.inline_data.data,
+                                                )
+                                            )
+                                    media = _function_response_part(gemini_part)
+                                    if media is not None:
+                                        fn_media.append(media)
+                                        added = True
+                                if not added:
+                                    content_texts.append(tool_content_note(genkit_part))
+                            except Exception as exc:
+                                logger.debug('Degrading tool-response media part to note: %s', exc)
+                                content_texts.append(tool_content_note(genkit_part))
+                        else:
+                            content_texts.append(tool_content_note(genkit_part))
+                    else:
+                        content_texts.append(tool_content_note(genkit_part))
 
             # Older tools that don't fill in tool_response.content stash media
-            # as data URLs inside output['content'] instead. Only runs when
-            # the primary path came up empty: lift the data URLs onto
-            # FunctionResponse.parts and strip 'content' from the dict so the
-            # model doesn't see the same media twice.
-            if not fn_media and isinstance(tool_output, dict) and 'content' in tool_output:
+            # as data URLs inside output['content'] instead. Gated on
+            # `not tool_response.content` so a text-only tool_response.content
+            # alongside a dict output holding 'content' is not mutated.
+            if not tool_response.content and isinstance(tool_output, dict) and 'content' in tool_output:
                 content_list = tool_output['content']
                 if isinstance(content_list, list):
                     clean_output = {k: v for k, v in tool_output.items() if k != 'content'}
@@ -264,37 +327,45 @@ class PartConverter:
                         if isinstance(item, dict) and 'media' in item:
                             media_info = item['media']
                             url = media_info.get('url') or ''
-                            content_type = media_info.get('contentType') or media_info.get('content_type')
-                            if url.startswith(cls.DATA):
-                                _, data_str = url.split(',', 1)
-                                data = base64.b64decode(data_str)
-                                fn_media.append(
-                                    genai.types.FunctionResponsePart.from_bytes(
-                                        data=data,
-                                        mime_type=content_type or 'application/octet-stream',
+                            content_type = normalize_mime_type(
+                                media_info.get('contentType') or media_info.get('content_type')
+                            )
+                            if is_data_url(url):
+                                parsed = parse_data_url(url)
+                                if parsed is not None and parsed[1]:
+                                    url_mime, data = parsed
+                                    fn_media.append(
+                                        genai.types.FunctionResponsePart.from_bytes(
+                                            data=data,
+                                            mime_type=content_type or url_mime or 'application/octet-stream',
+                                        )
                                     )
-                                )
                     if fn_media:
                         tool_output = clean_output
 
             # Gemini's FunctionResponse requires a dict-shaped ``response``,
             # but a tool can legitimately hand back any JSON value (string,
-            # list, int, None, ...). Envelope it as ``{name, content}`` so
-            # the wire payload is always a dict; the inbound converter
-            # unwraps the same envelope so callers see the original value.
+            # list, int, None, ...). Envelope it as ``{name, content?, text?}``
+            # so the wire payload is always a dict; the inbound converter
+            # unwraps the same envelope so callers see the original values.
             response_entry = tools.for_original(tool_response.name) if tools else None
             gemini_tool_name = response_entry.wire_name if response_entry else tool_response.name.replace('/', '__')
+            response_payload: dict[str, Any] = {'name': gemini_tool_name}
+            if tool_output is not None or not tool_response.content:
+                response_payload['content'] = tool_output
+            if content_texts:
+                response_payload['text'] = '\n'.join(content_texts)
             return genai.types.Part(
                 function_response=genai.types.FunctionResponse(
                     id=tool_response.ref,
                     name=gemini_tool_name,
-                    response={'name': gemini_tool_name, 'content': tool_output},
+                    response=response_payload,
                     parts=fn_media or None,
                 )
             )
         if part.media is not None:
             url = part.media.url
-            if url.startswith(cls.DATA):
+            if is_data_url(url):
                 # Extract mime type and data from data:mime_type;base64,data
                 metadata, data_str = url.split(',', 1)
                 mime_type = part.media.content_type or metadata.split(':', 1)[1].split(';', 1)[0]
@@ -326,7 +397,9 @@ class PartConverter:
                 # The Gemini API cannot fetch arbitrary HTTP URLs via file_uri,
                 # so we must download the content and send it as inline_data.
                 data, mime_type = await cls._download_image(url)
-                mime_type = mime_type or part.media.content_type or 'image/jpeg'
+                mime_type = (
+                    normalize_mime_type(mime_type) or normalize_mime_type(part.media.content_type) or 'image/jpeg'
+                )
                 return genai.types.Part(
                     inline_data=genai.types.Blob(
                         mime_type=mime_type,
@@ -428,14 +501,25 @@ class PartConverter:
                 metadata=cls._encode_thought_signature(part.thought_signature),
             )
         if part.function_response:
-            # If the model echoes back the ``{name, content}`` envelope we
-            # used on the outbound side, peel it off so the caller sees the
-            # original tool output.
-            output = part.function_response.response
-            if isinstance(output, dict) and output.get('name') == part.function_response.name and 'content' in output:
-                output = output['content']
+            # If the model echoes back the ``{name, content?, text?}`` envelope
+            # we used on the outbound side, peel it off losslessly so callers
+            # see the original output and any folded text in content.
+            raw_response = part.function_response.response
+            content: list[dict[str, object]] = []
+            if (
+                isinstance(raw_response, dict)
+                and 'name' in raw_response
+                and part.function_response.name is not None
+                and raw_response.get('name') == part.function_response.name
+                and set(raw_response.keys()) <= {'name', 'content', 'text'}
+                and ('text' not in raw_response or isinstance(raw_response['text'], str))
+            ):
+                output = raw_response.get('content')
+                if 'text' in raw_response:
+                    content.append({'text': raw_response['text']})
+            else:
+                output = raw_response
             # FunctionResponse.parts stay on the same tool result as content.
-            content = []
             for fr_part in part.function_response.parts or []:
                 media = _media_from_function_response_part(fr_part)
                 if media is not None:

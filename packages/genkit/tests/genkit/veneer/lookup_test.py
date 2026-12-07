@@ -3,8 +3,9 @@
 # Copyright 2026 Google LLC
 # SPDX-License-Identifier: Apache-2.0
 
-"""What app code and middleware get back from lookup_model, lookup_tool, lookup_value, and define_value."""
+"""What app code and middleware get back from lookup_model, lookup_tool, list_tools, lookup_value, and define_value."""
 
+import asyncio
 import re
 from collections.abc import Awaitable, Callable
 
@@ -163,6 +164,264 @@ async def test_lookup_tool_wraps_plain_tool_action_via_from_action() -> None:
     assert found.definition().output_schema == {'type': 'string'}
     assert await found('T4') == 'table T4: seated'
     assert Tool.from_action(found) is found
+
+
+class ToolPlugin(Plugin):
+    """Registers `catalog/stock` from init, the way a plugin ships tools."""
+
+    name = 'catalog'
+
+    async def init(self) -> list[Action]:
+        async def stock(sku: str) -> int:
+            return 3
+
+        return [Tool(stock, name='catalog/stock')]
+
+    async def resolve(self, action_type: ActionKind, name: str) -> Action | None:
+        return None
+
+    async def list_actions(self) -> list[Action]:
+        return []
+
+
+@pytest.mark.asyncio
+async def test_list_tools_returns_every_defined_tool_as_a_callable_tool() -> None:
+    """`ai.list_tools()` gives one Tool per defined tool, each describing and running like the decorated one."""
+    ai = Genkit()
+
+    @ai.tool()
+    async def menu_price(dish: str) -> float:
+        """Price of a dish in dollars."""
+        return 14.5
+
+    @ai.tool()
+    async def opening_hours() -> str:
+        """When the restaurant is open."""
+        return '9-5'
+
+    tools = {tool.name: tool for tool in await ai.list_tools()}
+
+    assert sorted(tools) == ['menu_price', 'opening_hours']
+    assert tools['menu_price'] is menu_price
+    assert await tools['menu_price']('ramen') == 14.5
+
+
+@pytest.mark.asyncio
+async def test_list_tools_on_an_app_without_tools_is_empty() -> None:
+    """An app that defines no tools lists none."""
+    assert await Genkit().list_tools() == []
+
+
+@pytest.mark.asyncio
+async def test_list_tools_reads_the_app_again_on_every_call() -> None:
+    """A tool defined after one listing is in the next one."""
+    ai = Genkit()
+
+    @ai.tool()
+    async def menu_price(dish: str) -> float:
+        return 14.5
+
+    assert [tool.name for tool in await ai.list_tools()] == ['menu_price']
+
+    @ai.tool()
+    async def opening_hours() -> str:
+        return '9-5'
+
+    assert {tool.name for tool in await ai.list_tools()} == {'menu_price', 'opening_hours'}
+
+
+@pytest.mark.asyncio
+async def test_list_tools_includes_interrupts_with_restartable_false() -> None:
+    """An interrupt is a tool marked non-restartable, so `list_tools` lists it and callers can distinguish it."""
+    ai = Genkit()
+    interrupt = ai.define_interrupt('confirm_order', description='Ask the diner to confirm.')
+
+    listed = await ai.list_tools()
+
+    assert [tool.name for tool in listed] == ['confirm_order']
+    assert listed[0] is interrupt
+    assert interrupt.metadata['tool'] == {'restartable': False}
+
+
+@pytest.mark.asyncio
+async def test_list_tools_includes_plain_tool_v2_actions() -> None:
+    """Hand-registered `ActionKind.TOOL_V2` actions are listed and usable in `generate()`."""
+    ai = Genkit()
+
+    async def table_fn(table_id: str) -> str:
+        return f'table {table_id}'
+
+    ai._registry.register_action_from_instance(
+        Action(kind=ActionKind.TOOL_V2, name='table_status', fn=table_fn, description='Check table status.')
+    )
+
+    tools = {tool.name: tool for tool in await ai.list_tools()}
+
+    assert set(tools) == {'table_status'}
+    assert await tools['table_status']('T4') == 'table T4'
+
+    # The wrapped plain tool action is accepted directly by ai.generate(tools=...).
+    seen_tool_names: list[str] = []
+
+    async def capture_model(request: ModelRequest, ctx: ModelContext) -> ModelResponse:
+        seen_tool_names.extend(t.name for t in (request.tools or []))
+        return _answer('ok')
+
+    ai.define_model(name='test/capture', fn=capture_model)
+    await ai.generate(model='test/capture', prompt='hi', tools=[tools['table_status']])
+    assert seen_tool_names == ['table_status']
+
+
+@pytest.mark.asyncio
+async def test_list_tools_includes_tools_a_plugin_registers_at_init() -> None:
+    """A plugin's tools are listed before anything has used the plugin."""
+    ai = Genkit(plugins=[ToolPlugin()])
+
+    assert [tool.name for tool in await ai.list_tools()] == ['catalog/stock']
+
+
+class FailingPlugin(Plugin):
+    """Fails to start, as a plugin with a bad API key does."""
+
+    name = 'failing'
+
+    async def init(self) -> list[Action]:
+        raise RuntimeError('no API key')
+
+    async def resolve(self, action_type: ActionKind, name: str) -> Action | None:
+        return None
+
+    async def list_actions(self) -> list[Action]:
+        return []
+
+
+@pytest.mark.asyncio
+async def test_list_tools_raises_when_a_plugin_fails_to_start() -> None:
+    """A listing that silently dropped a plugin's tools would look complete, so a failed start raises."""
+    ai = Genkit(plugins=[FailingPlugin()])
+
+    @ai.tool()
+    async def menu_price(dish: str) -> float:
+        return 14.5
+
+    with pytest.raises(RuntimeError, match='no API key'):
+        await ai.list_tools()
+
+
+@pytest.mark.asyncio
+async def test_plugin_init_failure_and_cancellation_do_not_poison_future_list_tools() -> None:
+    """A failed or caller-cancelled plugin init does not permanently poison later `list_tools()` calls."""
+    attempts = 0
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class FlakyPlugin(Plugin):
+        name = 'flaky'
+
+        async def init(self) -> list[Action]:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise RuntimeError('transient outage')
+            started.set()
+            await release.wait()
+
+            async def ping() -> str:
+                return 'pong'
+
+            return [Tool(ping, name='flaky/ping')]
+
+        async def resolve(self, action_type: ActionKind, name: str) -> Action | None:
+            return None
+
+        async def list_actions(self) -> list[Action]:
+            return []
+
+    ai = Genkit(plugins=[FlakyPlugin()])
+
+    # First call fails; the failed task must be evicted so retry works.
+    with pytest.raises(RuntimeError, match='transient outage'):
+        await ai.list_tools()
+
+    # Second call starts; cancel one waiter while another awaits the same shielded init.
+    waiter_a = asyncio.create_task(ai.list_tools())
+    waiter_b = asyncio.create_task(ai.list_tools())
+    await started.wait()
+    waiter_a.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter_a
+
+    release.set()
+    listed = await waiter_b
+    assert [tool.name for tool in listed] == ['flaky/ping']
+    assert attempts == 2
+
+
+class AdvertisingToolPlugin(Plugin):
+    """Lists `shelf/count` in `list_actions()`; the registry gets it only when resolved."""
+
+    name = 'shelf'
+
+    def __init__(self) -> None:
+        self.list_actions_calls = 0
+
+    async def init(self) -> list[Action]:
+        return []
+
+    async def resolve(self, action_type: ActionKind, name: str) -> Action | None:
+        if action_type != ActionKind.TOOL_V2 or name != 'count':
+            return None
+        return _shelf_count()
+
+    async def list_actions(self) -> list[Action]:
+        self.list_actions_calls += 1
+        return [_shelf_count()]
+
+
+def _shelf_count() -> Tool:
+    async def count(sku: str) -> int:
+        return 7
+
+    return Tool(count, name='shelf/count')
+
+
+@pytest.mark.asyncio
+async def test_list_tools_includes_an_advertised_plugin_tool_only_once_looked_up() -> None:
+    """Listing does not call `list_actions()` or resolve advertised tools; a lookup registers them."""
+    plugin = AdvertisingToolPlugin()
+    ai = Genkit(plugins=[plugin])
+
+    assert await ai.list_tools() == []
+    assert plugin.list_actions_calls == 0
+    assert await ai.lookup_tool('shelf/count') is not None
+    assert [tool.name for tool in await ai.list_tools()] == ['shelf/count']
+    assert plugin.list_actions_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_list_tools_leaves_out_dynamic_action_provider_tools() -> None:
+    """A provider's tools are not registered on the app, so listing never reaches the provider, even after a lookup."""
+    ai = Genkit()
+    listed = 0
+
+    async def provide() -> dict[str, list[Action]]:
+        nonlocal listed
+        listed += 1
+
+        async def remote_search(query: str) -> str:
+            return query
+
+        return {'tool': [Tool(remote_search, name='remote_search')]}
+
+    ai.define_dynamic_action_provider('remote', provide)
+
+    assert await ai.list_tools() == []
+    assert listed == 0
+
+    found = await ai.lookup_tool('remote:tool/remote_search')
+    assert found is not None
+    assert await found('ramen') == 'ramen'
+    assert await ai.list_tools() == []
 
 
 def test_define_value_then_lookup_value_returns_it() -> None:
@@ -410,3 +669,27 @@ async def test_middleware_ctx_ai_lookup_value_sees_app_value() -> None:
     await ai.generate(model='test/echo', prompt='hi', use=[ReadValue()])
 
     assert seen == ['hello', None]
+
+
+@pytest.mark.asyncio
+async def test_middleware_ctx_ai_list_tools_sees_app_tools() -> None:
+    """Middleware calling `await ctx.ai.list_tools()` gets the app's registered tools."""
+    ai = Genkit()
+    _define_answering_model(ai, 'test/echo', 'from echo')
+
+    @ai.tool()
+    async def menu_price(dish: str) -> float:
+        return 14.5
+
+    seen: list[str] = []
+
+    class ListToolsMiddleware(Middleware):
+        async def wrap_model(
+            self, params: ModelHookParams, ctx: MiddlewareContext, next_fn: NextModel
+        ) -> ModelResponse:
+            seen.extend(tool.name for tool in await ctx.ai.list_tools())
+            return await next_fn(params, ctx)
+
+    await ai.generate(model='test/echo', prompt='hi', use=[ListToolsMiddleware()])
+
+    assert seen == ['menu_price']

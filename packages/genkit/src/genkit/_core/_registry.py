@@ -550,9 +550,9 @@ class Registry:
         Used before enumerating registered actions so plugin-registered entries exist in ``_entries``.
         """
         loop = asyncio.get_running_loop()
-        if self._all_plugins_initialized.get(loop):
-            return
         with self._lock:
+            if self._all_plugins_initialized.get(loop):
+                return
             plugin_names = list(self._plugins.keys())
         for name in plugin_names:
             await self._ensure_plugin_initialized(name)
@@ -601,7 +601,20 @@ class Registry:
                 task = asyncio.create_task(run_init())
                 loop_tasks[plugin_name] = task
 
-        await task
+                def _evict_on_failure(done: asyncio.Task[None]) -> None:
+                    # Retrieve any exception so asyncio never logs it unretrieved
+                    # if every shielded caller was cancelled, and evict failed
+                    # attempts so a later call can retry initialization.
+                    failed = done.cancelled() or done.exception() is not None
+                    if failed:
+                        with self._lock:
+                            if loop_tasks.get(plugin_name) is done:
+                                del loop_tasks[plugin_name]
+
+                task.add_done_callback(_evict_on_failure)
+
+        # Shield so cancelling one caller does not cancel init for other waiters.
+        await asyncio.shield(task)
 
     def register_action_instance(self, action: Action, *, namespace: str | None = None) -> None:
         """Register an existing Action instance with optional namespace normalization.

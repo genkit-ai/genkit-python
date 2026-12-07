@@ -483,13 +483,16 @@ def define_interrupt(
         raise Interrupt(meta)
 
     # The handler stays annotated ``Any`` so the model is told it may return anything.
-    return cast(
-        _Tool[Any, NoReturn],
-        _define_tool(
-            registry,
-            interrupt_wrapper,
-            name=name,
-            description=description,
-            input_schema=input_schema,
-        ),
+    tool = _define_tool(
+        registry,
+        interrupt_wrapper,
+        name=name,
+        description=description,
+        input_schema=input_schema,
     )
+    existing_tool_meta = tool.metadata.get('tool')
+    tool.metadata['tool'] = {
+        **(existing_tool_meta if isinstance(existing_tool_meta, dict) else {}),
+        'restartable': False,
+    }
+    return cast(_Tool[Any, NoReturn], tool)

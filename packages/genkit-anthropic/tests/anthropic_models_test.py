@@ -22,9 +22,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from anthropic import AsyncAnthropic, AsyncAnthropicVertex
 from genkit_anthropic import Anthropic, _models as anthropic_models
+from genkit_anthropic._anthropic_api import BETA_APIS
 from genkit_anthropic._config import AnthropicConfig
 from genkit_anthropic._models import (
-    BETA_APIS,
     AnthropicModel,
     _to_anthropic_output_config,
     _to_anthropic_thinking,
@@ -41,6 +41,8 @@ from genkit.model import (
     ModelSupports,
     OutputConfig,
     ToolDefinition,
+    ToolRequest,
+    ToolResponse,
 )
 
 
@@ -81,7 +83,7 @@ async def test_generate_basic() -> None:
 
     mock_client.messages.create = AsyncMock(return_value=mock_response)
 
-    model = AnthropicModel(model_name='claude-sonnet-4', client=mock_client)
+    model = AnthropicModel(model_name='claude-sonnet-4-6', client=mock_client)
     response = await model.generate(sample_request)
 
     assert response.message is not None
@@ -113,7 +115,7 @@ async def test_generate_with_tools() -> None:
 
     mock_client.messages.create = AsyncMock(return_value=mock_response)
 
-    model = AnthropicModel(model_name='claude-sonnet-4', client=mock_client)
+    model = AnthropicModel(model_name='claude-sonnet-4-6', client=mock_client)
     response = await model.generate(sample_request)
 
     assert response.message is not None
@@ -161,7 +163,7 @@ async def test_generate_defaults_empty_tool_input_schema() -> None:
     mock_response.stop_reason = 'end_turn'
     mock_client.messages.create = AsyncMock(return_value=mock_response)
 
-    model = AnthropicModel(model_name='claude-sonnet-4', client=mock_client)
+    model = AnthropicModel(model_name='claude-sonnet-4-6', client=mock_client)
     await model.generate(request)
 
     sent_tools = mock_client.messages.create.call_args.kwargs['tools']
@@ -183,7 +185,7 @@ async def test_generate_with_config() -> None:
 
     mock_client.messages.create = AsyncMock(return_value=mock_response)
 
-    model = AnthropicModel(model_name='claude-sonnet-4', client=mock_client)
+    model = AnthropicModel(model_name='claude-sonnet-4-6', client=mock_client)
 
     request = ModelRequest(
         messages=[Message(role=Role.USER, content=[Part.from_text('Test')])],
@@ -209,7 +211,7 @@ async def test_generate_with_config() -> None:
 def test_extract_system() -> None:
     """Test system prompt extraction."""
     mock_client = MagicMock()
-    model = AnthropicModel(model_name='claude-sonnet-4', client=mock_client)
+    model = AnthropicModel(model_name='claude-sonnet-4-6', client=mock_client)
 
     messages = [
         Message(role=Role.SYSTEM, content=[Part.from_text('You are helpful.')]),
@@ -220,10 +222,30 @@ def test_extract_system() -> None:
     assert system == 'You are helpful.'
 
 
+def test_extract_system_keeps_cache_control_on_system_parts() -> None:
+    """cache_control on a system part reaches the API as a text block."""
+    mock_client = MagicMock()
+    model = AnthropicModel(model_name='claude-sonnet-4', client=mock_client)
+    cache = {'type': 'ephemeral'}
+
+    messages = [
+        Message(
+            role=Role.SYSTEM,
+            content=[Part.from_text('Long reference.', metadata={'cache_control': cache}), Part.from_text('Be brief.')],
+        ),
+        Message(role=Role.USER, content=[Part.from_text('Hello')]),
+    ]
+
+    assert model._extract_system(messages) == [
+        {'type': 'text', 'text': 'Long reference.', 'cache_control': cache},
+        {'type': 'text', 'text': 'Be brief.'},
+    ]
+
+
 def test_extract_system_keeps_all_system_messages() -> None:
     """Every system message is sent, not only the first."""
     mock_client = MagicMock()
-    model = AnthropicModel(model_name='claude-sonnet-4', client=mock_client)
+    model = AnthropicModel(model_name='claude-sonnet-4-6', client=mock_client)
 
     messages = [
         Message(role=Role.SYSTEM, content=[Part.from_text('You are helpful.')]),
@@ -237,7 +259,7 @@ def test_extract_system_keeps_all_system_messages() -> None:
 def test_to_anthropic_messages() -> None:
     """Test message conversion."""
     mock_client = MagicMock()
-    model = AnthropicModel(model_name='claude-sonnet-4', client=mock_client)
+    model = AnthropicModel(model_name='claude-sonnet-4-6', client=mock_client)
 
     messages = [
         Message(role=Role.USER, content=[Part.from_text('Hello')]),
@@ -304,7 +326,7 @@ async def test_streaming_generation() -> None:
     mock_stream = MockStreamManager(chunks, final_content=final_content)
     mock_client.messages.stream.return_value = mock_stream
 
-    model = AnthropicModel(model_name='claude-sonnet-4', client=mock_client)
+    model = AnthropicModel(model_name='claude-sonnet-4-6', client=mock_client)
 
     ctx = MagicMock()
     ctx.is_streaming = True
@@ -375,7 +397,7 @@ async def test_streaming_tool_request() -> None:
     mock_stream = MockStreamManager(chunks, final_content=final_content)
     mock_client.messages.stream.return_value = mock_stream
 
-    model = AnthropicModel(model_name='claude-sonnet-4', client=mock_client)
+    model = AnthropicModel(model_name='claude-sonnet-4-6', client=mock_client)
 
     ctx = MagicMock()
     ctx.is_streaming = True
@@ -486,7 +508,7 @@ class TestMaybeStripFences:
 def test_cache_control_on_text_block() -> None:
     """Test that cache_control metadata is forwarded to Anthropic blocks."""
     mock_client = MagicMock()
-    model = AnthropicModel(model_name='claude-sonnet-4', client=mock_client)
+    model = AnthropicModel(model_name='claude-sonnet-4-6', client=mock_client)
 
     messages = [
         Message(
@@ -517,7 +539,7 @@ def test_cache_control_on_text_block() -> None:
 def test_cache_control_not_applied_without_metadata() -> None:
     """Test that no cache_control is applied when metadata is absent."""
     mock_client = MagicMock()
-    model = AnthropicModel(model_name='claude-sonnet-4', client=mock_client)
+    model = AnthropicModel(model_name='claude-sonnet-4-6', client=mock_client)
 
     messages = [
         Message(
@@ -547,7 +569,7 @@ async def test_cache_token_tracking_in_usage() -> None:
 
     mock_client.messages.create = AsyncMock(return_value=mock_response)
 
-    model = AnthropicModel(model_name='claude-sonnet-4', client=mock_client)
+    model = AnthropicModel(model_name='claude-sonnet-4-6', client=mock_client)
     request = ModelRequest(
         messages=[Message(role=Role.USER, content=[Part.from_text('Test')])],
     )
@@ -577,7 +599,7 @@ async def test_no_cache_tokens_when_caching_not_used() -> None:
 
     mock_client.messages.create = AsyncMock(return_value=mock_response)
 
-    model = AnthropicModel(model_name='claude-sonnet-4', client=mock_client)
+    model = AnthropicModel(model_name='claude-sonnet-4-6', client=mock_client)
     request = ModelRequest(
         messages=[Message(role=Role.USER, content=[Part.from_text('Test')])],
     )
@@ -590,7 +612,7 @@ async def test_no_cache_tokens_when_caching_not_used() -> None:
 def test_pdf_base64_becomes_document_block() -> None:
     """Test that a base64 PDF MediaPart converts to Anthropic document block."""
     mock_client = MagicMock()
-    model = AnthropicModel(model_name='claude-sonnet-4', client=mock_client)
+    model = AnthropicModel(model_name='claude-sonnet-4-6', client=mock_client)
 
     pdf_data = 'data:application/pdf;base64,JVBERi0xLjQ='
     messages = [
@@ -618,7 +640,7 @@ def test_pdf_base64_becomes_document_block() -> None:
 def test_pdf_url_becomes_document_block() -> None:
     """Test that a URL-based PDF converts to Anthropic document block."""
     mock_client = MagicMock()
-    model = AnthropicModel(model_name='claude-sonnet-4', client=mock_client)
+    model = AnthropicModel(model_name='claude-sonnet-4-6', client=mock_client)
 
     messages = [
         Message(
@@ -640,7 +662,7 @@ def test_pdf_url_becomes_document_block() -> None:
 def test_image_still_works() -> None:
     """Test that non-document images still produce image blocks."""
     mock_client = MagicMock()
-    model = AnthropicModel(model_name='claude-sonnet-4', client=mock_client)
+    model = AnthropicModel(model_name='claude-sonnet-4-6', client=mock_client)
 
     messages = [
         Message(
@@ -661,7 +683,7 @@ def test_image_still_works() -> None:
 def test_pdf_with_cache_control() -> None:
     """Test that cache_control can be applied to document blocks."""
     mock_client = MagicMock()
-    model = AnthropicModel(model_name='claude-sonnet-4', client=mock_client)
+    model = AnthropicModel(model_name='claude-sonnet-4-6', client=mock_client)
 
     pdf_data = 'data:application/pdf;base64,JVBERi0xLjQ='
     messages = [
@@ -684,7 +706,17 @@ def test_pdf_with_cache_control() -> None:
     assert blocks[0]['cache_control'] == {'type': 'ephemeral'}
 
 
-@pytest.mark.parametrize('model_name', ['claude-opus-4-6', 'claude-opus-4-7', 'claude-opus-4-8'])
+@pytest.mark.parametrize(
+    'model_name',
+    [
+        'claude-opus-4-6',
+        'claude-opus-4-7',
+        'claude-opus-4-8',
+        'claude-opus-5-5',
+        'claude-sonnet-5-5',
+        'claude-fable-5-2',
+    ],
+)
 def test_structured_output_uses_native_output_config(model_name: str) -> None:
     """Test that JSON schema uses native output_config when model supports it."""
     mock_client = MagicMock()
@@ -761,12 +793,22 @@ def test_structured_output_falls_back_when_unconstrained(output_constrained: boo
     assert '"name"' in params['system']
 
 
-def test_structured_output_falls_back_for_unsupported_models() -> None:
-    """Test that JSON with schema falls back to system prompt for unsupported models."""
+@pytest.mark.parametrize(
+    'model_name',
+    [
+        'claude-unknown-model',
+        'claude-mythos-5',
+        'claude-sonnet-4-5',
+        'claude-haiku-4-5-20251001',
+        'claude-sonnet-4-5@20250929',
+        'claude-sonnet-4-20250514',
+        'claude-3-7-sonnet-20250219',
+    ],
+)
+def test_structured_output_uses_prompt_for_unlisted_models(model_name: str) -> None:
+    """Ids not in the catalog get the text-only fallback, so the schema goes in the system prompt."""
     mock_client = MagicMock()
-    # Unknown models resolve to the generic fallback in model_info.py, whose
-    # supports.constrained is unset — no native constrained-output support.
-    model = AnthropicModel(model_name='claude-unknown-model', client=mock_client)
+    model = AnthropicModel(model_name=model_name, client=mock_client)
 
     request = ModelRequest(
         messages=[Message(role=Role.USER, content=[Part.from_text('Generate a cat')])],
@@ -780,7 +822,6 @@ def test_structured_output_falls_back_for_unsupported_models() -> None:
     params = model._build_params(request)
 
     assert 'output_config' not in params
-    assert 'system' in params
     assert 'Output valid JSON' in params['system']
     assert 'Follow this JSON schema' in params['system']
     assert '"name"' in params['system']
@@ -853,10 +894,6 @@ def _mock_client_for_generate() -> MagicMock:
     mock_response.stop_reason = 'end_turn'
     mock_client.messages.create = AsyncMock(return_value=mock_response)
     mock_client.beta.messages.create = AsyncMock(return_value=mock_response)
-    # The real client only gains these on instantiation; _client_for_key reads them.
-    mock_client.auth_token = None
-    mock_client._custom_headers = {}
-    mock_client.copy = MagicMock(return_value=mock_client)
     return mock_client
 
 
@@ -910,7 +947,7 @@ def _tool_request(config: Any) -> ModelRequest:
 def test_api_surface_resolution(config: dict[str, Any], default_api_version: Any, expected: bool) -> None:
     """Resolve request override, feature signals, plugin default, then stable."""
     model = AnthropicModel(
-        model_name='claude-sonnet-4',
+        model_name='claude-sonnet-4-6',
         client=MagicMock(),
         default_api_version=default_api_version,
     )
@@ -935,7 +972,7 @@ async def test_api_surface_resolution_routes_create(
     """The resolved API surface selects the matching SDK create method."""
     mock_client = _mock_client_for_generate()
     model = AnthropicModel(
-        model_name='claude-sonnet-4',
+        model_name='claude-sonnet-4-6',
         client=mock_client,
         default_api_version=default_api_version,
     )
@@ -958,9 +995,10 @@ async def test_default_api_version_beta_routes_streaming() -> None:
     final_content = [MagicMock(type='text', text='ok')]
     mock_client.beta.messages.stream.return_value = MockStreamManager([], final_content=final_content)
     model = AnthropicModel(
-        model_name='claude-sonnet-4',
+        model_name='claude-sonnet-4-6',
         client=mock_client,
         default_api_version='beta',
+        default_betas=BETA_APIS,
     )
     ctx = MagicMock()
     ctx.is_streaming = True
@@ -974,9 +1012,9 @@ async def test_default_api_version_beta_routes_streaming() -> None:
 
 @pytest.mark.asyncio
 async def test_beta_surface_sends_default_betas() -> None:
-    """Beta calls send the same default beta headers as the JS plugin."""
+    """Beta calls send the backend's default beta headers; the Anthropic API's match the JS plugin."""
     mock_client = _mock_client_for_generate()
-    model = AnthropicModel(model_name='claude-sonnet-4', client=mock_client)
+    model = AnthropicModel(model_name='claude-sonnet-4-6', client=mock_client, default_betas=BETA_APIS)
 
     await model.generate(_text_request({'apiVersion': 'beta'}))
 
@@ -993,7 +1031,7 @@ async def test_beta_surface_sends_default_betas() -> None:
 async def test_beta_surface_preserves_empty_betas_opt_out() -> None:
     """An explicit empty list opts out of the default beta headers."""
     mock_client = _mock_client_for_generate()
-    model = AnthropicModel(model_name='claude-sonnet-4', client=mock_client)
+    model = AnthropicModel(model_name='claude-sonnet-4-6', client=mock_client)
 
     await model.generate(_text_request({'apiVersion': 'beta', 'betas': []}))
 
@@ -1004,9 +1042,9 @@ async def test_beta_surface_preserves_empty_betas_opt_out() -> None:
 
 @pytest.mark.asyncio
 async def test_resold_surface_omits_default_betas() -> None:
-    """Resold surfaces do not offer every default beta, so none are assumed."""
+    """A model built without default betas (Google Cloud's backend) sends none."""
     mock_client = _mock_vertex_client_for_generate()
-    model = AnthropicModel(model_name='claude-sonnet-4', client=mock_client)
+    model = AnthropicModel(model_name='claude-sonnet-4-6', client=mock_client)
 
     await model.generate(_text_request({'apiVersion': 'beta'}))
 
@@ -1015,15 +1053,26 @@ async def test_resold_surface_omits_default_betas() -> None:
 
 
 @pytest.mark.asyncio
-async def test_resold_surface_beta_only_field_routes_beta_without_defaults() -> None:
-    """A beta-only field still selects the beta surface without assuming default headers."""
+async def test_resold_surface_task_budget_sends_its_own_beta() -> None:
+    """task_budget routes to beta and brings its header; Vertex rejects the field without it."""
     mock_client = _mock_vertex_client_for_generate()
-    model = AnthropicModel(model_name='claude-sonnet-4', client=mock_client)
+    model = AnthropicModel(model_name='claude-sonnet-4-6', client=mock_client)
 
     await model.generate(_text_request({'taskBudget': 20000}))
 
     mock_client.beta.messages.create.assert_awaited_once()
     mock_client.messages.create.assert_not_called()
+    assert mock_client.beta.messages.create.call_args.kwargs['betas'] == ['task-budgets-2026-03-13']
+
+
+@pytest.mark.asyncio
+async def test_resold_surface_explicit_betas_replace_task_budget_beta() -> None:
+    """An explicit betas list wins over the derived header, as it does over the direct-API defaults."""
+    mock_client = _mock_vertex_client_for_generate()
+    model = AnthropicModel(model_name='claude-sonnet-4', client=mock_client)
+
+    await model.generate(_text_request({'taskBudget': 20000, 'betas': []}))
+
     assert 'betas' not in mock_client.beta.messages.create.call_args.kwargs
 
 
@@ -1031,7 +1080,7 @@ async def test_resold_surface_beta_only_field_routes_beta_without_defaults() -> 
 async def test_resold_surface_forwards_explicit_betas() -> None:
     """An explicit betas list is still forwarded on resold surfaces."""
     mock_client = _mock_vertex_client_for_generate()
-    model = AnthropicModel(model_name='claude-sonnet-4', client=mock_client)
+    model = AnthropicModel(model_name='claude-sonnet-4-6', client=mock_client)
 
     await model.generate(_text_request({'apiVersion': 'beta', 'betas': ['context-1m-2025-08-07']}))
 
@@ -1044,7 +1093,7 @@ async def test_beta_streaming_omits_empty_betas_opt_out() -> None:
     mock_client = MagicMock()
     final_content = [MagicMock(type='text', text='ok')]
     mock_client.beta.messages.stream.return_value = MockStreamManager([], final_content=final_content)
-    model = AnthropicModel(model_name='claude-sonnet-4', client=mock_client)
+    model = AnthropicModel(model_name='claude-sonnet-4-6', client=mock_client)
     ctx = MagicMock()
     ctx.is_streaming = True
 
@@ -1059,7 +1108,7 @@ async def test_beta_streaming_omits_empty_betas_opt_out() -> None:
 async def test_camelcase_sampling_aliases_normalized() -> None:
     """CamelCase sampling aliases become SDK kwargs without leaking."""
     mock_client = _mock_client_for_generate()
-    model = AnthropicModel(model_name='claude-sonnet-4', client=mock_client)
+    model = AnthropicModel(model_name='claude-sonnet-4-6', client=mock_client)
 
     await model.generate(
         _text_request({
@@ -1089,7 +1138,7 @@ async def test_sampling_params_reach_streaming_request() -> None:
         [],
         final_content=[MagicMock(type='text', text='ok')],
     )
-    model = AnthropicModel(model_name='claude-sonnet-4', client=mock_client)
+    model = AnthropicModel(model_name='claude-sonnet-4-6', client=mock_client)
     ctx = MagicMock()
     ctx.is_streaming = True
 
@@ -1115,7 +1164,7 @@ async def test_sampling_params_reach_streaming_request() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('model_name', ['claude-opus-4-8', 'claude-fable-5'])
+@pytest.mark.parametrize('model_name', ['claude-opus-4-8', 'claude-fable-5', 'claude-opus-5-5', 'claude-fable-5-2'])
 async def test_sampling_params_pass_through_for_newest_models(model_name: str) -> None:
     """Newest models keep local pass-through for API-enforced sampling rules."""
     mock_client = _mock_client_for_generate()
@@ -1133,7 +1182,7 @@ async def test_sampling_params_pass_through_for_newest_models(model_name: str) -
 def test_build_params_default_max_tokens() -> None:
     """An empty config uses the plugin's default output-token limit."""
     mock_client = MagicMock()
-    model = AnthropicModel(model_name='claude-sonnet-4', client=mock_client)
+    model = AnthropicModel(model_name='claude-sonnet-4-6', client=mock_client)
 
     params = model._build_params(_text_request({}))
 
@@ -1171,7 +1220,7 @@ def test_build_params_sends_only_create_kwargs_from_config() -> None:
     class TaggedConfig(AnthropicConfig):
         menu_tag: str | None = None
 
-    model = AnthropicModel(model_name='claude-sonnet-4', client=MagicMock())
+    model = AnthropicModel(model_name='claude-sonnet-4-6', client=MagicMock())
 
     params = model._build_params(
         _text_request({}), config=TaggedConfig(menu_tag='brunch', temperature=0.2, stop_sequences=['END'])
@@ -1186,7 +1235,7 @@ def test_build_params_sends_only_create_kwargs_from_config() -> None:
 async def test_dict_config_extra_reaches_sdk() -> None:
     """Keys under `extra` in a dict config pass through the SDK body escape hatch."""
     mock_client = _mock_client_for_generate()
-    model = AnthropicModel(model_name='claude-sonnet-4', client=mock_client)
+    model = AnthropicModel(model_name='claude-sonnet-4-6', client=mock_client)
 
     await model.generate(_text_request({'temperature': 0.3, 'extra': {'future_option': 'x'}}))
 
@@ -1199,7 +1248,7 @@ async def test_dict_config_extra_reaches_sdk() -> None:
 async def test_typed_config_thinking_translated_for_sdk() -> None:
     """The flat thinking fields become Anthropic's thinking object."""
     mock_client = _mock_client_for_generate()
-    model = AnthropicModel(model_name='claude-sonnet-4', client=mock_client)
+    model = AnthropicModel(model_name='claude-sonnet-4-6', client=mock_client)
 
     config = AnthropicConfig(thinking='enabled', thinking_budget=2048)
     await model.generate(_text_request(config))
@@ -1235,7 +1284,7 @@ async def test_typed_config_thinking_variants_translated_for_sdk(
 ) -> None:
     """Advertised thinking variants are translated to the SDK shape."""
     mock_client = _mock_client_for_generate()
-    model = AnthropicModel(model_name='claude-sonnet-4', client=mock_client)
+    model = AnthropicModel(model_name='claude-sonnet-4-6', client=mock_client)
 
     config = AnthropicConfig.model_validate(thinking)
     await model.generate(_text_request(config))
@@ -1248,7 +1297,7 @@ async def test_typed_config_thinking_variants_translated_for_sdk(
 async def test_beta_config_uses_beta_sdk_and_sends_betas() -> None:
     """apiVersion / betas route through the beta SDK surface."""
     mock_client = _mock_client_for_generate()
-    model = AnthropicModel(model_name='claude-sonnet-4', client=mock_client)
+    model = AnthropicModel(model_name='claude-sonnet-4-6', client=mock_client)
 
     config = AnthropicConfig.model_validate({
         'apiVersion': 'beta',
@@ -1263,24 +1312,10 @@ async def test_beta_config_uses_beta_sdk_and_sends_betas() -> None:
     assert kwargs['betas'] == ['token-efficient-tools-2025']
 
 
-def test_secrets_key_copy_keeps_client_settings_and_transport() -> None:
-    """A per-request key yields a request-scoped copy that keeps client settings and transport."""
-    base_client = AsyncAnthropic(api_key='base-key', default_headers={'X-Custom': 'yes'})
-    model = AnthropicModel(model_name='claude-sonnet-4', client=base_client)
-
-    client = model._client_for_key('request-key')
-
-    assert client is not base_client
-    assert isinstance(client, AsyncAnthropic)
-    assert client.api_key == 'request-key'
-    assert client.default_headers.get('X-Custom') == 'yes'
-    assert client._client is base_client._client
-
-
 def test_build_params_consumes_client_level_keys_silently() -> None:
     """apiVersion is honored elsewhere and must not be logged as ignored."""
     mock_client = MagicMock()
-    model = AnthropicModel(model_name='claude-sonnet-4', client=mock_client)
+    model = AnthropicModel(model_name='claude-sonnet-4-6', client=mock_client)
 
     with patch.object(anthropic_models, 'logger') as mock_logger:
         params = model._build_params(_text_request({'apiVersion': 'beta'}))
@@ -1293,7 +1328,7 @@ def test_build_params_consumes_client_level_keys_silently() -> None:
 async def test_invalid_config_raises_from_generate() -> None:
     """An invalid dict config is INVALID_ARGUMENT, carrying the validation error."""
     mock_client = _mock_client_for_generate()
-    model = AnthropicModel(model_name='claude-sonnet-4', client=mock_client)
+    model = AnthropicModel(model_name='claude-sonnet-4-6', client=mock_client)
 
     with pytest.raises(GenkitError) as exc_info:
         await model.generate(_text_request({'thinkingBudget': 512}))
@@ -1307,7 +1342,7 @@ async def test_invalid_config_raises_from_generate() -> None:
 async def test_merged_config_rule_raises_from_generate() -> None:
     """A merged config that breaks a cross-field rule is INVALID_ARGUMENT before anything is sent."""
     mock_client = _mock_client_for_generate()
-    model = AnthropicModel(model_name='claude-sonnet-4', client=mock_client)
+    model = AnthropicModel(model_name='claude-sonnet-4-6', client=mock_client)
 
     with pytest.raises(GenkitError, match="thinking_budget is required when thinking is 'enabled'") as exc_info:
         await model.generate(_text_request({'thinking': 'enabled'}))
@@ -1320,7 +1355,7 @@ async def test_merged_config_rule_raises_from_generate() -> None:
 async def test_config_metadata_reaches_sdk() -> None:
     """user_id reaches the SDK kwargs as metadata.user_id."""
     mock_client = _mock_client_for_generate()
-    model = AnthropicModel(model_name='claude-sonnet-4', client=mock_client)
+    model = AnthropicModel(model_name='claude-sonnet-4-6', client=mock_client)
 
     config = AnthropicConfig(user_id='user-123')
     await model.generate(_tool_request(config))
@@ -1334,7 +1369,7 @@ async def test_config_metadata_reaches_sdk() -> None:
 async def test_config_tool_choice_raises_pointing_to_generate_option() -> None:
     """A dict config with the removed tool_choice key fails before the SDK call."""
     mock_client = _mock_client_for_generate()
-    model = AnthropicModel(model_name='claude-sonnet-4', client=mock_client)
+    model = AnthropicModel(model_name='claude-sonnet-4-6', client=mock_client)
 
     with pytest.raises(GenkitError, match=r'ai\.generate\(tool_choice='):
         await model.generate(_tool_request({'tool_choice': {'type': 'none'}}))
@@ -1368,7 +1403,7 @@ def test_structured_output_merges_existing_output_config() -> None:
 def test_config_version_overrides_model_name() -> None:
     """Per-request version maps to the Anthropic model parameter."""
     mock_client = MagicMock()
-    model = AnthropicModel(model_name='claude-sonnet-4', client=mock_client)
+    model = AnthropicModel(model_name='claude-sonnet-4-6', client=mock_client)
 
     params = model._build_params(_text_request({'version': 'claude-sonnet-4-20260101'}))
 
@@ -1378,7 +1413,7 @@ def test_config_version_overrides_model_name() -> None:
 def test_backward_compat_plain_model_config() -> None:
     """A plain ModelConfig still maps to the same SDK params (no behavior change)."""
     mock_client = MagicMock()
-    model = AnthropicModel(model_name='claude-sonnet-4', client=mock_client)
+    model = AnthropicModel(model_name='claude-sonnet-4-6', client=mock_client)
 
     params = model._build_params(_text_request(ModelConfig(temperature=0.7, max_output_tokens=100, top_p=0.9)))
 
@@ -1399,7 +1434,7 @@ def test_backward_compat_plain_model_config() -> None:
 async def test_beta_only_params_select_beta_surface(config: dict, kwarg: str) -> None:
     """Beta-only params in `extra` route to the beta surface instead of crashing the stable one."""
     mock_client = _mock_client_for_generate()
-    model = AnthropicModel(model_name='claude-sonnet-4', client=mock_client)
+    model = AnthropicModel(model_name='claude-sonnet-4-6', client=mock_client)
 
     await model.generate(_text_request({'extra': config}))
 
@@ -1413,7 +1448,7 @@ async def test_beta_only_params_select_beta_surface(config: dict, kwarg: str) ->
 async def test_task_budget_selects_beta_surface() -> None:
     """task_budget is beta-only and must not ship on the stable surface."""
     mock_client = _mock_client_for_generate()
-    model = AnthropicModel(model_name='claude-sonnet-4', client=mock_client)
+    model = AnthropicModel(model_name='claude-sonnet-4-6', client=mock_client)
 
     await model.generate(_text_request({'taskBudget': 20000}))
 
@@ -1426,7 +1461,7 @@ async def test_task_budget_selects_beta_surface() -> None:
 async def test_unknown_params_still_route_to_extra_body_on_beta() -> None:
     """The escape hatch keeps working once the beta surface is selected."""
     mock_client = _mock_client_for_generate()
-    model = AnthropicModel(model_name='claude-sonnet-4', client=mock_client)
+    model = AnthropicModel(model_name='claude-sonnet-4-6', client=mock_client)
 
     await model.generate(_text_request({'extra': {'speed': 'fast', 'future_option': 'x'}}))
 
@@ -1438,7 +1473,7 @@ async def test_unknown_params_still_route_to_extra_body_on_beta() -> None:
 async def test_config_stream_does_not_reach_sdk() -> None:
     """Genkit owns streaming: a flat `stream` is an unknown key, and `extra` can't set it."""
     mock_client = _mock_client_for_generate()
-    model = AnthropicModel(model_name='claude-sonnet-4', client=mock_client)
+    model = AnthropicModel(model_name='claude-sonnet-4-6', client=mock_client)
 
     with pytest.raises(GenkitError, match='stream'):
         await model.generate(_text_request({'stream': True}))
@@ -1465,7 +1500,7 @@ async def test_finish_reason_mapping(stop_reason: str, expected: FinishReason) -
     """Anthropic stop reasons map onto Genkit finish reasons."""
     mock_client = _mock_client_for_generate()
     mock_client.messages.create.return_value.stop_reason = stop_reason
-    model = AnthropicModel(model_name='claude-sonnet-4', client=mock_client)
+    model = AnthropicModel(model_name='claude-sonnet-4-6', client=mock_client)
 
     response = await model.generate(_text_request({}))
 
@@ -1511,7 +1546,7 @@ def test_output_config_built_from_flat_fields(config: AnthropicConfig, expected:
 
 def test_extra_nested_object_replaces_the_built_one() -> None:
     """extra={'thinking': ...} and extra={'metadata': ...} replace the object built from the flat fields."""
-    model = AnthropicModel(model_name='claude-sonnet-4', client=MagicMock())
+    model = AnthropicModel(model_name='claude-sonnet-4-6', client=MagicMock())
     config = AnthropicConfig(
         thinking='enabled',
         thinking_budget=2048,
@@ -1546,7 +1581,7 @@ async def test_generate_with_thinking_block() -> None:
     mock_response.stop_reason = 'end_turn'
     mock_client.messages.create = AsyncMock(return_value=mock_response)
 
-    model = AnthropicModel(model_name='claude-sonnet-4', client=mock_client)
+    model = AnthropicModel(model_name='claude-sonnet-4-6', client=mock_client)
     response = await model.generate(sample_request)
 
     assert response.message is not None
@@ -1573,7 +1608,7 @@ async def test_generate_thinking_block_without_signature_omits_metadata() -> Non
     mock_response.stop_reason = 'end_turn'
     mock_client.messages.create = AsyncMock(return_value=mock_response)
 
-    model = AnthropicModel(model_name='claude-sonnet-4', client=mock_client)
+    model = AnthropicModel(model_name='claude-sonnet-4-6', client=mock_client)
     response = await model.generate(sample_request)
 
     assert response.message is not None
@@ -1595,7 +1630,7 @@ async def test_generate_with_redacted_thinking_block() -> None:
     mock_response.stop_reason = 'end_turn'
     mock_client.messages.create = AsyncMock(return_value=mock_response)
 
-    model = AnthropicModel(model_name='claude-sonnet-4', client=mock_client)
+    model = AnthropicModel(model_name='claude-sonnet-4-6', client=mock_client)
     response = await model.generate(sample_request)
 
     assert response.message is not None
@@ -1624,7 +1659,7 @@ async def test_streaming_thinking_deltas() -> None:
     ]
     mock_client.messages.stream.return_value = MockStreamManager(chunks, final_content=final_content)
 
-    model = AnthropicModel(model_name='claude-sonnet-4', client=mock_client)
+    model = AnthropicModel(model_name='claude-sonnet-4-6', client=mock_client)
 
     ctx = MagicMock()
     ctx.is_streaming = True
@@ -1675,7 +1710,7 @@ async def test_streaming_redacted_thinking_block() -> None:
     ]
     mock_client.messages.stream.return_value = MockStreamManager(chunks, final_content=final_content)
 
-    model = AnthropicModel(model_name='claude-sonnet-4', client=mock_client)
+    model = AnthropicModel(model_name='claude-sonnet-4-6', client=mock_client)
 
     ctx = MagicMock()
     ctx.is_streaming = True
@@ -1736,7 +1771,7 @@ async def test_streaming_thinking_then_tool_use_interleave() -> None:
     ]
     mock_client.messages.stream.return_value = MockStreamManager(chunks, final_content=final_content)
 
-    model = AnthropicModel(model_name='claude-sonnet-4', client=mock_client)
+    model = AnthropicModel(model_name='claude-sonnet-4-6', client=mock_client)
 
     ctx = MagicMock()
     ctx.is_streaming = True
@@ -1777,7 +1812,7 @@ async def test_streaming_thinking_then_tool_use_interleave() -> None:
 def test_reasoning_part_encodes_as_thinking_block() -> None:
     """Test that signed ReasoningPart values encode as Anthropic thinking blocks."""
     mock_client = MagicMock()
-    model = AnthropicModel(model_name='claude-sonnet-4', client=mock_client)
+    model = AnthropicModel(model_name='claude-sonnet-4-6', client=mock_client)
 
     messages = [
         Message(
@@ -1813,14 +1848,14 @@ async def test_generate_claude_drops_thinking_part_without_thought_signature(
     # The plugin checks the client for a credential before each call.
     mock_client.api_key = 'test-key'
     plugin = Anthropic(api_key='test-key')
-    plugin._runtime_client = lambda: mock_client
+    plugin._backend.client = lambda: mock_client
     ai = Genkit(plugins=[plugin])
     history = [
         Message(role=Role.USER, content=[Part.from_text('what is 17 * 23?')]),
         Message(role=Role.MODEL, content=[Part.from_reasoning('because', metadata=metadata), Part.from_text('391')]),
     ]
 
-    response = await ai.generate(model='anthropic/claude-sonnet-4', messages=history, prompt='now add 100')
+    response = await ai.generate(model='anthropic/claude-sonnet-4-6', messages=history, prompt='now add 100')
 
     assert response.text == 'ok'
     create = mock_client.messages.create if mock_client.messages.create.called else mock_client.beta.messages.create
@@ -1828,10 +1863,10 @@ async def test_generate_claude_drops_thinking_part_without_thought_signature(
     assert sent[1] == {'role': 'assistant', 'content': [{'type': 'text', 'text': '391'}]}
 
 
-def test_empty_reasoning_part_is_skipped() -> None:
-    """Test that empty reasoning parts produce no Anthropic block."""
+def test_empty_signed_reasoning_part_encodes_as_thinking_block() -> None:
+    """Claude can sign a thinking block with empty text; it must be sent back, not dropped."""
     mock_client = MagicMock()
-    model = AnthropicModel(model_name='claude-sonnet-4', client=mock_client)
+    model = AnthropicModel(model_name='claude-sonnet-4-6', client=mock_client)
 
     messages = [
         Message(
@@ -1841,13 +1876,57 @@ def test_empty_reasoning_part_is_skipped() -> None:
     ]
 
     anthropic_messages = model._to_anthropic_messages(messages)
+    assert anthropic_messages[0]['content'] == [{'type': 'thinking', 'thinking': '', 'signature': 'sig-abc'}]
+
+
+def test_empty_unsigned_reasoning_part_is_skipped() -> None:
+    """Test that empty reasoning without a signature produces no Anthropic block."""
+    mock_client = MagicMock()
+    model = AnthropicModel(model_name='claude-sonnet-4', client=mock_client)
+
+    messages = [Message(role=Role.MODEL, content=[Part.from_reasoning('')])]
+
+    anthropic_messages = model._to_anthropic_messages(messages)
     assert anthropic_messages[0]['content'] == []
+
+
+@pytest.mark.asyncio
+async def test_generate_claude_sends_back_empty_signed_thinking_before_tool_use() -> None:
+    """An empty signed thinking block from a tool-call turn stays at the start of that turn."""
+    mock_client = _mock_client_for_generate()
+    # The plugin checks the client for a credential before each call.
+    mock_client.api_key = 'test-key'
+    plugin = Anthropic(api_key='test-key')
+    plugin._backend.client = lambda: mock_client
+    ai = Genkit(plugins=[plugin])
+    history = [
+        Message(role=Role.USER, content=[Part.from_text('what is the weather in Paris?')]),
+        Message(
+            role=Role.MODEL,
+            content=[
+                Part.from_reasoning('', metadata={'thoughtSignature': 'sig-abc'}),
+                Part(tool_request=ToolRequest(ref='toolu_1', name='getWeather', input={'city': 'Paris'})),
+            ],
+        ),
+        Message(
+            role=Role.TOOL,
+            content=[Part(tool_response=ToolResponse(ref='toolu_1', name='getWeather', output='sunny'))],
+        ),
+    ]
+
+    await ai.generate(model='anthropic/claude-sonnet-4', messages=history)
+
+    # No beta config here, so this must go through the standard endpoint.
+    mock_client.messages.create.assert_awaited_once()
+    sent = mock_client.messages.create.call_args.kwargs['messages']
+    assert sent[1]['content'][0] == {'type': 'thinking', 'thinking': '', 'signature': 'sig-abc'}
+    assert sent[1]['content'][1]['type'] == 'tool_use'
 
 
 def test_redacted_thinking_part_round_trips() -> None:
     """Test that redacted thinking custom data encodes as a redacted block."""
     mock_client = MagicMock()
-    model = AnthropicModel(model_name='claude-sonnet-4', client=mock_client)
+    model = AnthropicModel(model_name='claude-sonnet-4-6', client=mock_client)
 
     messages = [
         Message(
@@ -1866,7 +1945,7 @@ def test_redacted_thinking_part_round_trips() -> None:
 def test_thinking_blocks_do_not_get_cache_control() -> None:
     """Test that cache_control metadata is not applied to thinking blocks."""
     mock_client = MagicMock()
-    model = AnthropicModel(model_name='claude-sonnet-4', client=mock_client)
+    model = AnthropicModel(model_name='claude-sonnet-4-6', client=mock_client)
 
     cache_meta = {'cache_control': {'type': 'ephemeral'}}
     messages = [
@@ -1893,7 +1972,7 @@ def test_thinking_blocks_do_not_get_cache_control() -> None:
 def test_deserialized_reasoning_part_round_trips() -> None:
     """Test that reasoning history parsed from JSON encodes as a thinking block."""
     mock_client = MagicMock()
-    model = AnthropicModel(model_name='claude-sonnet-4', client=mock_client)
+    model = AnthropicModel(model_name='claude-sonnet-4-6', client=mock_client)
 
     messages = [
         Message.model_validate({
@@ -1914,7 +1993,7 @@ def test_deserialized_reasoning_part_round_trips() -> None:
 def test_deserialized_redacted_thinking_part_round_trips() -> None:
     """Test that redacted thinking history parsed from JSON encodes as a redacted block."""
     mock_client = MagicMock()
-    model = AnthropicModel(model_name='claude-sonnet-4', client=mock_client)
+    model = AnthropicModel(model_name='claude-sonnet-4-6', client=mock_client)
 
     messages = [
         Message.model_validate({

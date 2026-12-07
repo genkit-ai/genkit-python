@@ -23,6 +23,7 @@ from that publisher is resolved or called.
 
 import asyncio
 import os
+import warnings
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -46,6 +47,19 @@ if TYPE_CHECKING:
     from openai import AsyncOpenAI
 
 MODELGARDEN_PLUGIN_NAME = 'modelgarden'
+
+
+# FutureWarning, not DeprecationWarning: Python's default filters hide
+# DeprecationWarning outside __main__ (PEP 565), which would silence it in web
+# servers and imported modules. Same choice as the evaluators deprecation.
+DEPRECATION_MESSAGE = (
+    'genkit-vertexai is deprecated and will be removed in the next release. '
+    "For Claude, use the Anthropic plugin on Google Cloud: uv add 'genkit-anthropic[google-cloud]', "
+    "then Anthropic(backend=GoogleCloud()) and model=Anthropic.claude('claude-sonnet-5-5') "
+    "in place of model='modelgarden/anthropic/claude-sonnet-5-5'. "
+    "For Llama, Mistral and the other OpenAI-compatible models: uv add 'genkit-openai[google-cloud]', "
+    'then OpenAICompatible(backend=GoogleCloud()); refs stay modelgarden/<publisher>/<model>.'
+)
 
 
 @dataclass(frozen=True)
@@ -208,6 +222,11 @@ class ModelGarden(Plugin):
     enabling the use of Vertex AI models and services within the Genkit
     framework. It handles initialization of the Model Garden client and
     registration of model actions.
+
+    Deprecated: genkit-vertexai will be removed in the next release. For
+    Claude, use ``Anthropic(backend=GoogleCloud())`` from
+    ``genkit-anthropic[google-cloud]``. Constructing ``ModelGarden`` raises a
+    ``FutureWarning``; every model keeps working until the removal.
     """
 
     name = MODELGARDEN_PLUGIN_NAME
@@ -233,6 +252,7 @@ class ModelGarden(Plugin):
                 Google Cloud regions. This overrides the default `location` for the
                 specified models.
         """
+        warnings.warn(DEPRECATION_MESSAGE, FutureWarning, stacklevel=2)
         self.project = (
             project if project is not None else os.getenv(const.GCLOUD_PROJECT) or os.getenv('GOOGLE_CLOUD_PROJECT')
         )

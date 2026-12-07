@@ -16,16 +16,24 @@
 
 """OpenAI Compatible Models for Genkit."""
 
+import copy
 import json
 from collections.abc import Callable
 from typing import Any, cast
 
 from genkit_openai._models._mistral import is_mistral, mistral_chat_body, refuse_non_image_media
+from genkit_openai._models._output_root import (
+    OutputStreamUnwrapper,
+    has_object_root,
+    unwrap_output_text,
+    wrap_schema_root,
+)
 from genkit_openai._models._utils import (
     OPENAI_CALL_ERRORS,
     DictMessageAdapter,
     MessageAdapter,
     MessageConverter,
+    _base_id,
     check_extra_body,
     extract_response_metadata,
     merge_streamed_reasoning,
@@ -75,13 +83,10 @@ def _uses_max_completion_tokens(model: str | None) -> bool:
     """Whether a model requires the reasoning-model token-limit parameter."""
     if not model:
         return False
-    model_id = model.rsplit('/', 1)[-1].lower()
-    # Fine-tuned OpenAI model ids are prefixed with ``ft:`` and custom
-    # deployment names may put the base model after an arbitrary prefix.
-    if model_id.startswith('ft:'):
-        parts = model_id.split(':')
-        if len(parts) > 1:
-            model_id = parts[1]
+    # Custom deployment names may put the base model after an arbitrary prefix.
+    model_id = _base_id(model.rsplit('/', 1)[-1].lower())
+    if model_id == 'chat-latest':
+        return True
     reasoning_prefixes = ('o1', 'o3', 'o4', 'gpt-5', 'gpt-6')
     return model_id.startswith(reasoning_prefixes) or any(f'-{prefix}' in model_id for prefix in reasoning_prefixes)
 
@@ -185,6 +190,29 @@ def _usage_from_completion(usage: CompletionUsage | None) -> GenerationUsage:
     )
 
 
+def _tool_call_key(tool_call: Any, accumulated: dict[int, Any]) -> int:  # noqa: ANN401
+    """The slot a streamed tool call fragment accumulates into.
+
+    OpenAI sends an ``index`` on every fragment. Some OpenAI-compatible endpoints
+    (Gemini) omit it. Match fragments with an id to their existing slot or
+    start a new call. Without an id, a function name starts a new call and
+    other fragments continue the latest one.
+    """
+    if tool_call.index is not None:
+        return tool_call.index
+    if not accumulated:
+        return 0
+    latest = max(accumulated)
+    if tool_call.id:
+        for key, call in accumulated.items():
+            if call.id == tool_call.id:
+                return key
+        return latest + 1
+    if tool_call.function and tool_call.function.name:
+        return latest + 1
+    return latest
+
+
 def _failure_message(extras: dict[str, Any] | None) -> str | None:
     """The message of an error object a provider attached to a choice.
 
@@ -274,6 +302,9 @@ def _root_ref_target(schema: dict[str, Any]) -> dict[str, Any] | None:
 def _is_wrapped_tool_schema(schema: dict[str, Any] | None) -> bool:
     """True for a non-empty schema that is not an object (``{'type': 'string'}``).
 
+    OpenAI takes only an object for a function's parameters, so such a
+    schema is sent wrapped.
+
     A root ``$ref`` is judged by its target: Pydantic emits one for an Enum
     input, which is a string, not an object.
     """
@@ -343,6 +374,43 @@ def _unwrapped_args_text(arguments: str) -> str:
     return arguments
 
 
+def _strict_view(schema: dict[str, Any]) -> dict[str, Any]:
+    """``schema`` as the strict pass sends it, or as given if that pass fails.
+
+    The pass inlines a ``$ref`` that has sibling keywords, so such a root goes
+    out as the object it points to and needs no wrapper.
+    """
+    view = copy.deepcopy(schema)
+    try:
+        return _ensure_strict_json_schema(view, path=(), root=view)
+    except Exception:
+        return schema
+
+
+def _unwrap_output(message: Message) -> Message:
+    """Replace a wrapped reply's text with the wrapped value.
+
+    The text parts are read as one text, as a streamed reply arrives in many
+    of them, and the value goes in the first. Text beside a tool call is a
+    preamble, not the output, and is left alone.
+    """
+    if any(part.tool_request is not None for part in message.content):
+        return message
+    texts = [i for i, part in enumerate(message.content) if part.text is not None]
+    if not texts:
+        return message
+    text = ''.join(message.content[i].text or '' for i in texts)
+    value = unwrap_output_text(text)
+    if value == text:
+        return message
+    content = [
+        part.model_copy(update={'text': value}) if i == texts[0] else part
+        for i, part in enumerate(message.content)
+        if i == texts[0] or i not in texts
+    ]
+    return message.model_copy(update={'content': content})
+
+
 def _wrap_tool_inputs(messages: list[Message], wrapped: frozenset[str]) -> list[Message]:
     """Replay earlier calls to scalar-input tools in the wrapped wire shape."""
     return [_map_tool_requests(m, wrapped, wrap=True) for m in messages]
@@ -351,6 +419,26 @@ def _wrap_tool_inputs(messages: list[Message], wrapped: frozenset[str]) -> list[
 def _unwrap_tool_inputs(message: Message, wrapped: frozenset[str]) -> Message:
     """Hand scalar-input tools their bare value, not ``{'input': value}``."""
     return _map_tool_requests(message, wrapped, wrap=False)
+
+
+def _effective_tool_choice(request: ModelRequest) -> str | None:
+    """The request's tool_choice, with 'required' relaxed to 'auto' once tools have answered.
+
+    'required' forces the first tool call of a user turn. Keeping it after the
+    tool results forbids a text answer, so the run loops until max_turns. If any
+    message after the most recent model turn carries a tool response, later
+    turns may answer.
+    """
+    choice = request.tool_choice
+    if choice != 'required':
+        return choice
+    saw_tool_response = False
+    for msg in reversed(request.messages):
+        if msg.role == Role.MODEL:
+            return 'auto' if saw_tool_response else choice
+        if msg.role == Role.TOOL or any(p.tool_response is not None for p in msg.content):
+            saw_tool_response = True
+    return choice
 
 
 class OpenAIModel:
@@ -363,6 +451,7 @@ class OpenAIModel:
         *,
         supports: ModelSupports | None = None,
         mistral: bool | None = None,
+        object_schema_root: bool = False,
     ) -> None:
         """Initializes the OpenAIModel instance with the specified model and OpenAI client parameters.
 
@@ -375,11 +464,16 @@ class OpenAIModel:
                 ``json_object`` so a fine-tune keeps working.
             mistral: Send Mistral's field names (see ``_mistral.py``).
                 ``None`` decides from the client's host.
+            object_schema_root: The host takes a ``json_schema`` response
+                format only with an object root (OpenAI). Any other output
+                schema is sent as the ``value`` property of an object, and
+                the reply is unwrapped.
         """
         self._model = model
         self._openai_client = client
         self._supports = supports
         self._mistral = is_mistral(client) if mistral is None else mistral
+        self._object_schema_root = object_schema_root
 
     @property
     def name(self) -> str:
@@ -463,6 +557,16 @@ class OpenAIModel:
         # DeepSeek models use json_object mode — schema never reaches the API.
         return self._model.startswith('deepseek')
 
+    def _wraps_output(self, request: ModelRequest) -> bool:
+        """Whether the output schema goes out wrapped, so the reply must be unwrapped."""
+        return (
+            self._object_schema_root
+            and request.output_format == 'json'
+            and not self._model.startswith('deepseek')
+            and bool(request.output_schema)
+            and not has_object_root(_strict_view(request.output_schema))
+        )
+
     def _get_response_format(self, request: ModelRequest) -> dict | None:
         """Determines the response format configuration based on the output settings.
 
@@ -473,8 +577,8 @@ class OpenAIModel:
             A dictionary representing the response format, which may include:
             - 'type': 'json_schema' and a validated JSON Schema if a schema is provided.
             - 'type': 'json_object' if the model supports JSON mode, or the id
-              is not in the catalog (fine-tune, dated snapshot), and no schema
-              is provided.
+              is not in the catalog (such as a fine-tune), and no schema is
+              provided.
             - 'type': 'text' as the default fallback.
         """
         if request.output_format == 'json':
@@ -483,13 +587,14 @@ class OpenAIModel:
             if self._model.startswith('deepseek'):
                 return {'type': 'json_object'}
             if request.output_schema:
+                schema = request.output_schema
+                if self._wraps_output(request):
+                    schema = wrap_schema_root(schema)
                 return {
                     'type': 'json_schema',
                     'json_schema': {
                         'name': request.output_schema.get('title', 'Response'),
-                        'schema': _ensure_strict_json_schema(
-                            request.output_schema, path=(), root=request.output_schema
-                        ),
+                        'schema': _ensure_strict_json_schema(schema, path=(), root=schema),
                         'strict': True,
                     },
                 }
@@ -588,8 +693,9 @@ class OpenAIModel:
             # Genkit's auto/required/none are OpenAI's values. OpenAI rejects
             # tool_choice without tools, so it rides only with them. Core's
             # max_turns bounds a 'required' run that never answers.
-            if request.tool_choice:
-                openai_config['tool_choice'] = request.tool_choice
+            tool_choice = _effective_tool_choice(request)
+            if tool_choice:
+                openai_config['tool_choice'] = tool_choice
         if request.output_format:
             response_format = self._get_response_format(request)
             if response_format:
@@ -652,6 +758,8 @@ class OpenAIModel:
         )
 
         genkit_message = _unwrap_tool_inputs(MessageConverter.to_genkit(message), _wrapped_tool_names(request.tools))
+        if self._wraps_output(request):
+            genkit_message = _unwrap_output(genkit_message)
         # An empty message is the answer when the model was blocked or cut off; at a clean stop it is unreadable.
         if not genkit_message.content and finish_reason is FinishReason.STOP:
             raise ValueError('Unable to determine content part')
@@ -696,6 +804,13 @@ class OpenAIModel:
 
         tool_calls: dict[int, Any] = {}
         wrapped = _wrapped_tool_names(request.tools)
+        # A wrapped reply streams as '{"value": ...}'; chunks are unwrapped as
+        # they arrive. The final message is built from the raw text and
+        # unwrapped as a full reply is, so it can't disagree with a full reply.
+        # Chunks can still differ from it when the reply turns out not to be
+        # a lone wrapper (keys beside the value, or a tool call after it),
+        # which would take buffering the whole stream to tell.
+        unwrapper = OutputStreamUnwrapper() if self._wraps_output(request) else None
         # As a full reply is read (MessageConverter.to_genkit): reasoning from
         # its own field (DeepSeek's reasoning_content) first, then the
         # content's reasoning and text in the order they arrived (Mistral's
@@ -737,24 +852,34 @@ class OpenAIModel:
                 field_reasoning.append(reasoning_part)
                 parts.append(reasoning_part)
 
+            # Text before a tool call is a preamble, not the output: whatever
+            # was held back goes out as it streamed, and so does the rest.
+            if unwrapper is not None and delta.tool_calls and (held_text := unwrapper.pass_through()):
+                parts.append(MessageConverter.text_part_to_genkit(held_text))
+
             # Text content; Mistral's reasoning models stream reasoning in it too.
             for item in reply_content(delta.content):
                 part = MessageConverter.text_part_to_genkit(item) if isinstance(item, str) else item
                 content_parts.append(part)
+                if isinstance(item, str) and unwrapper is not None:
+                    if chunk_text := unwrapper.push(item):
+                        parts.append(MessageConverter.text_part_to_genkit(chunk_text))
+                    continue
                 parts.append(part)
 
             # Tool calls (partial function calls)
             if delta.tool_calls:
                 for tool_call in delta.tool_calls:
                     fragment = (tool_call.function.arguments or '') if tool_call.function else ''
+                    key = _tool_call_key(tool_call, tool_calls)
                     # Accumulate fragmented tool call arguments
-                    if tool_call.index not in tool_calls:
-                        tool_calls[tool_call.index] = tool_call
+                    if key not in tool_calls:
+                        tool_calls[key] = tool_call
                     else:
-                        existing = tool_calls[tool_call.index]
+                        existing = tool_calls[key]
                         if hasattr(existing, 'function') and existing.function and tool_call.function:
                             existing.function.arguments = (existing.function.arguments or '') + fragment
-                    call = tool_calls[tool_call.index]
+                    call = tool_calls[key]
                     if call.function and call.function.name in wrapped:
                         # Fragments are pieces of '{"input": ...}'; sent unwrapped once complete.
                         continue
@@ -762,6 +887,9 @@ class OpenAIModel:
 
             if parts:
                 callback(ModelResponseChunk(role=Role.MODEL, content=parts))
+
+        if unwrapper is not None and (rest := unwrapper.flush()):
+            callback(ModelResponseChunk(role=Role.MODEL, content=[MessageConverter.text_part_to_genkit(rest)]))
 
         if not saw_choice:
             raise GenkitError(
@@ -800,9 +928,12 @@ class OpenAIModel:
             failure_message=failure_message,
         )
 
+        final_message = Message(role=Role.MODEL, content=accumulated_content)
+        if unwrapper is not None:
+            final_message = _unwrap_output(final_message)
         result = ModelResponse(
             request=request,
-            message=Message(role=Role.MODEL, content=accumulated_content),
+            message=final_message,
             finish_reason=finish_reason,
             finish_message=finish_message,
             usage=_usage_from_completion(usage),

@@ -96,6 +96,21 @@ def test_unwrap_output_text_passes_through_anything_else(text: str) -> None:
     assert unwrap_output_text(text) == text
 
 
+@pytest.mark.parametrize(
+    ('text', 'expected'),
+    [
+        ('{"value":[1,2,3', '[1,2,3'),
+        ('{ "value": {"a": 1', '{"a": 1'),
+        ('{"value":', ''),
+    ],
+)
+def test_unwrap_output_text_unwraps_a_cut_off_reply_as_far_as_it_goes(text: str, expected: str) -> None:
+    """A reply cut off before it parses is unwrapped as it would be when streamed."""
+    assert unwrap_output_text(text) == expected
+    unwrapper = OutputStreamUnwrapper()
+    assert unwrapper.push(text) + unwrapper.flush() == expected
+
+
 def test_unwrap_output_reads_streamed_text_parts_as_one() -> None:
     """A streamed reply's text parts are unwrapped together, and the value goes in the first."""
     answer = _unwrap_output(
@@ -243,16 +258,15 @@ def test_has_object_root(schema: dict[str, Any], expected: bool) -> None:
     assert has_object_root(schema) is expected
 
 
-def test_response_format_wraps_a_root_ref_with_sibling_keywords() -> None:
-    """OpenAI rejects keywords beside a root $ref, so such a root is wrapped."""
+def test_response_format_sends_a_root_ref_with_sibling_keywords_unwrapped() -> None:
+    """The SDK's strict pass inlines a $ref that has siblings, so such a root goes out as the object."""
     model = OpenAIModel(model='gpt-4o', client=MagicMock(), object_schema_root=True)
     schema = {'$ref': '#/$defs/Foo', 'description': 'A person', '$defs': {'Foo': {'type': 'object', 'properties': {}}}}
     request = _json_request(schema)
-    assert model._wraps_output(request)
-    # The SDK's strict pass inlines a $ref that has siblings.
-    value = _sent_schema(model, request)['properties']['value']
-    assert value['type'] == 'object'
-    assert value['description'] == 'A person'
+    assert not model._wraps_output(request)
+    sent = _sent_schema(model, request)
+    assert sent['type'] == 'object'
+    assert sent['description'] == 'A person'
 
 
 def test_response_format_wraps_a_root_ref_to_an_enum() -> None:
@@ -262,6 +276,15 @@ def test_response_format_wraps_a_root_ref_to_an_enum() -> None:
     sent = _sent_schema(model, _json_request(schema))
     assert sent['properties']['value'] == {'$ref': '#/$defs/Color'}
     assert sent['$defs'] == schema['$defs']
+
+
+def test_wrap_schema_root_closes_a_nullable_object_root() -> None:
+    """The strict pass closes only type "object", and OpenAI never picks an open object under a type list."""
+    model = OpenAIModel(model='gpt-4o', client=MagicMock(), object_schema_root=True)
+    schema = {'type': ['object', 'null'], 'properties': {'a': {'type': 'string'}}, 'required': ['a']}
+    assert _sent_schema(model, _json_request(schema))['properties']['value']['additionalProperties'] is False
+    # One the caller set is kept.
+    assert wrap_schema_root({**schema, 'additionalProperties': True})['properties']['value']['additionalProperties']
 
 
 def test_wrap_schema_root_hoists_a_root_reference() -> None:
@@ -484,8 +507,16 @@ async def test_plugin_pointed_at_another_host_still_wraps() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('reply', ['{"value":[1,2],"extra":2}', '{"extra":2,"value":[1,2]}'])
-async def test_plugin_leaves_a_reply_with_other_keys_alone(reply: str) -> None:
+@pytest.mark.parametrize(
+    ('reply', 'streamed'),
+    [
+        # Chunks can't know keys follow the value until they arrive, so they
+        # are unwrapped as far as the reply looks like a wrapper.
+        ('{"value":[1,2],"extra":2}', '[1,2],"extra":2'),
+        ('{"extra":2,"value":[1,2]}', '{"extra":2,"value":[1,2]}'),
+    ],
+)
+async def test_plugin_leaves_a_reply_with_other_keys_alone(reply: str, streamed: str) -> None:
     """A host that ignored the wrapper keeps its reply, streamed or not."""
     schema = {'type': 'array', 'items': {'type': 'integer'}}
     response = await _genkit(_Server(reply)).generate(model='openai/gpt-4o', prompt='?', output_schema=schema)
@@ -494,8 +525,22 @@ async def test_plugin_leaves_a_reply_with_other_keys_alone(reply: str) -> None:
     frames = [_delta({'content': reply[i : i + 4]}) for i in range(0, len(reply), 4)]
     frames.append(_delta({}, 'stop'))
     stream = _genkit(_Server(frames=frames)).generate_stream(model='openai/gpt-4o', prompt='?', output_schema=schema)
-    [_ async for _ in stream.stream]
+    chunks = [chunk.text async for chunk in stream.stream]
+    assert ''.join(chunks) == streamed
     assert (await stream.response).text == reply
+
+
+@pytest.mark.asyncio
+async def test_plugin_unwraps_a_reply_cut_off_by_the_token_limit() -> None:
+    """The final text of a cut-off reply matches its streamed chunks."""
+    frames = [_delta({'content': '{"value":'}), _delta({'content': '[1,2,3'}), _delta({}, 'length')]
+    stream = _genkit(_Server(frames=frames)).generate_stream(
+        model='openai/gpt-4o', prompt='?', output_schema={'type': 'array', 'items': {'type': 'integer'}}
+    )
+    chunks = [chunk.text async for chunk in stream.stream]
+    response = await stream.response
+    assert ''.join(chunks) == '[1,2,3'
+    assert response.text == '[1,2,3'
 
 
 @pytest.mark.asyncio

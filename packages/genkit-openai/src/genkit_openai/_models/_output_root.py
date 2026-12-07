@@ -105,6 +105,12 @@ def wrap_schema_root(schema: dict[str, Any]) -> dict[str, Any]:
                 wrapped[key] = value
         else:
             inner[key] = value
+    # The SDK's strict pass closes only a `type: "object"` schema. OpenAI
+    # takes an open one under a type list such as ['object', 'null'], but then
+    # never picks the object, so it is closed here.
+    root_type = inner.get('type')
+    if isinstance(root_type, list) and 'object' in root_type:
+        inner.setdefault('additionalProperties', False)
     wrapped['properties'] = {OUTPUT_VALUE_FIELD: hoister.walk(inner, '#')}
     if hoister.defs:
         wrapped['$defs'] = hoister.defs
@@ -249,12 +255,17 @@ def unwrap_output_text(text: str) -> str:
     The value's text is kept as sent, so it reads the same as when streamed.
     Text that is not an object whose only key is ``value`` is returned as is:
     a host that ignored the schema may reply with the bare value, or with an
-    object that has a ``value`` property of its own.
+    object that has a ``value`` property of its own. A reply cut off before
+    it parses, such as one that hit the token limit, is unwrapped as far as
+    it goes when it starts like the wrapper, as it is when streamed.
     """
     try:
         parsed = json.loads(text)
     except ValueError:
-        return text
+        if not _match_prefix(text):
+            return text
+        unwrapper = OutputStreamUnwrapper()
+        return unwrapper.push(text) + unwrapper.flush()
     if not isinstance(parsed, dict) or OUTPUT_VALUE_FIELD not in parsed:
         return text
     if len(cast(dict[str, Any], parsed)) > 1:

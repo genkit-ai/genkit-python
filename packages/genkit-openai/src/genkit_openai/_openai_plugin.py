@@ -808,7 +808,7 @@ class OpenAI(Plugin):
                     client,
                     supports=info.supports,
                     mistral=self._uses_mistral_names(client),
-                    # Only OpenAI requires an object root; Mistral requests go as before.
+                    # Only OpenAI requires an object root.
                     object_schema_root=not self._uses_mistral_names(client),
                 )
             )

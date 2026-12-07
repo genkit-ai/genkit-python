@@ -16,6 +16,7 @@
 
 """OpenAI Compatible Models for Genkit."""
 
+import copy
 import json
 from collections.abc import Callable
 from typing import Any, cast
@@ -373,6 +374,19 @@ def _unwrapped_args_text(arguments: str) -> str:
     return arguments
 
 
+def _strict_view(schema: dict[str, Any]) -> dict[str, Any]:
+    """``schema`` as the strict pass sends it, or as given if that pass fails.
+
+    The pass inlines a ``$ref`` that has sibling keywords, so such a root goes
+    out as the object it points to and needs no wrapper.
+    """
+    view = copy.deepcopy(schema)
+    try:
+        return _ensure_strict_json_schema(view, path=(), root=view)
+    except Exception:
+        return schema
+
+
 def _unwrap_output(message: Message) -> Message:
     """Replace a wrapped reply's text with the wrapped value.
 
@@ -550,7 +564,7 @@ class OpenAIModel:
             and request.output_format == 'json'
             and not self._model.startswith('deepseek')
             and bool(request.output_schema)
-            and not has_object_root(request.output_schema)
+            and not has_object_root(_strict_view(request.output_schema))
         )
 
     def _get_response_format(self, request: ModelRequest) -> dict | None:
@@ -792,7 +806,10 @@ class OpenAIModel:
         wrapped = _wrapped_tool_names(request.tools)
         # A wrapped reply streams as '{"value": ...}'; chunks are unwrapped as
         # they arrive. The final message is built from the raw text and
-        # unwrapped as a full reply is, so the two paths can't disagree.
+        # unwrapped as a full reply is, so it can't disagree with a full reply.
+        # Chunks can still differ from it when the reply turns out not to be
+        # a lone wrapper (keys beside the value, or a tool call after it),
+        # which would take buffering the whole stream to tell.
         unwrapper = OutputStreamUnwrapper() if self._wraps_output(request) else None
         # As a full reply is read (MessageConverter.to_genkit): reasoning from
         # its own field (DeepSeek's reasoning_content) first, then the

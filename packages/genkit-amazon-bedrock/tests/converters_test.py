@@ -38,7 +38,7 @@ from genkit_amazon_bedrock._converters import (
 )
 
 from genkit import FinishReason, GenkitError, Message, Part, Role
-from genkit.model import ModelConfig, ModelRequest, ToolDefinition
+from genkit.model import ModelConfig, ModelRequest, ToolDefinition, ToolResponse
 
 PNG_BYTES = b'\x89PNG\r\n\x1a\nfakeimagedata'
 PNG_B64 = base64.b64encode(PNG_BYTES).decode()
@@ -844,3 +844,258 @@ def test_usage_maps_cache_read_tokens_only() -> None:
 
 def test_usage_none_when_absent() -> None:
     assert usage_from_response(None) is None
+
+
+# --- Multipart tool responses -----------------------------------------------
+
+
+def _tool_result_from_part(part: Part) -> dict:
+    request = ModelRequest(messages=[Message(role=Role.TOOL, content=[part])])
+    kwargs = build_converse_request('amazon.nova-lite-v1:0', request)
+    return kwargs['messages'][0]['content'][0]['toolResult']
+
+
+def test_tool_response_multipart_wire_dicts_and_parts_match() -> None:
+    pdf_bytes = b'%PDF-1.4 fake'
+    pdf_b64 = base64.b64encode(pdf_bytes).decode()
+    wire_part = Part.from_tool_response(
+        'inspect',
+        output={'ok': True},
+        ref='call-wire',
+        content=[
+            Part.from_text('summary'),
+            Part.from_media(f'data:image/png;base64,{PNG_B64}', content_type='image/png'),
+            Part.from_media(f'data:application/pdf;base64,{pdf_b64}', content_type='application/pdf'),
+        ],
+    )
+    direct_part = Part(
+        tool_response=ToolResponse(
+            ref='call-wire',
+            name='inspect',
+            output={'ok': True},
+            content=[
+                Part.from_text('summary'),
+                Part.from_media(f'data:image/png;base64,{PNG_B64}', content_type='image/png'),
+                Part.from_media(f'data:application/pdf;base64,{pdf_b64}', content_type='application/pdf'),
+            ],
+        )
+    )
+    expected = {
+        'toolUseId': 'call-wire',
+        'status': 'success',
+        'content': [
+            {'text': '{"ok": true}'},
+            {'text': 'summary'},
+            {'image': {'format': 'png', 'source': {'bytes': PNG_BYTES}}},
+            {'document': {'format': 'pdf', 'name': 'document', 'source': {'bytes': pdf_bytes}}},
+        ],
+    }
+    assert _tool_result_from_part(wire_part) == expected
+    assert _tool_result_from_part(direct_part) == expected
+
+
+def test_tool_response_omits_output_when_none_and_content_present() -> None:
+    part = Part.from_tool_response(
+        'screenshot',
+        output=None,
+        ref='call-1',
+        content=[Part.from_media(f'data:image/png;base64,{PNG_B64}', content_type='image/png')],
+    )
+    result = _tool_result_from_part(part)
+    assert result['content'] == [{'image': {'format': 'png', 'source': {'bytes': PNG_BYTES}}}]
+
+
+@pytest.mark.parametrize(
+    'content',
+    [
+        None,
+        [],
+        [Part.from_reasoning('ignored')],
+    ],
+    ids=['none', 'empty_list', 'yields_no_blocks'],
+)
+def test_tool_response_never_emits_empty_content(content: list[Part] | None) -> None:
+    part = Part(tool_response=ToolResponse(ref='call-empty', name='noop', output=None, content=content))
+    result = _tool_result_from_part(part)
+    assert result['content'] == [{'text': ''}]
+
+
+def test_tool_response_multiple_documents_get_unique_names() -> None:
+    pdf_a = base64.b64encode(b'%PDF-a').decode()
+    pdf_b = base64.b64encode(b'%PDF-b').decode()
+    docx_c = base64.b64encode(b'PK-docx').decode()
+    part = Part.from_tool_response(
+        'fetch_docs',
+        output=None,
+        ref='call-docs',
+        content=[
+            Part.from_media(f'data:application/pdf;base64,{pdf_a}', content_type='application/pdf'),
+            Part.from_media(f'data:application/pdf;base64,{pdf_b}', content_type='application/pdf'),
+            Part.from_media(
+                f'data:application/vnd.openxmlformats-officedocument.wordprocessingml.document;base64,{docx_c}',
+                content_type='application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+            ),
+        ],
+    )
+    result = _tool_result_from_part(part)
+    assert [block['document']['name'] for block in result['content']] == ['document', 'document-2', 'document-3']
+    assert [block['document']['format'] for block in result['content']] == ['pdf', 'pdf', 'docx']
+
+
+@pytest.mark.parametrize(
+    'url,content_type,expected_text',
+    [
+        (
+            f'data:text/plain;base64,{base64.b64encode(b"hello base64").decode()}',
+            None,
+            'hello base64',
+        ),
+        (
+            f'data:text/plain;charset=utf-8;base64,{base64.b64encode("café".encode()).decode()}',
+            None,
+            'café',
+        ),
+        ('data:text/plain,hello%20world', None, 'hello world'),
+        ('data:text/plain;charset=latin-1,caf%E9', None, 'café'),
+        ('data:text/markdown;charset=utf-8,%23%20Title', None, '# Title'),
+        ('data:,default%20plain', None, 'default plain'),
+        (
+            f'data:text/html;base64,{base64.b64encode(b"<p>hi</p>").decode()}',
+            'text/html',
+            '<p>hi</p>',
+        ),
+    ],
+    ids=[
+        'base64_plain',
+        'multi_param_charset_base64',
+        'percent_encoded_plain',
+        'percent_encoded_latin1',
+        'percent_encoded_markdown',
+        'default_text_plain',
+        'inline_html_not_document',
+    ],
+)
+def test_tool_response_decodes_inline_text_media_directly_to_text(
+    url: str, content_type: str | None, expected_text: str
+) -> None:
+    part = Part.from_tool_response(
+        'read_file',
+        output=None,
+        ref='call-txt',
+        content=[Part.from_media(url, content_type=content_type)],
+    )
+    result = _tool_result_from_part(part)
+    assert result['content'] == [{'text': expected_text}]
+
+
+@pytest.mark.parametrize(
+    'url,content_type,expected_mime',
+    [
+        ('https://example.com/cat.png', 'image/png', 'image/png'),
+        ('http://example.com/doc.pdf', 'application/pdf', 'application/pdf'),
+        ('data:image/png,rawdata', 'image/png', 'image/png'),
+        (f'data:audio/mpeg;base64,{PNG_B64}', 'audio/mpeg', 'audio/mpeg'),
+        (f'data:video/mp4;base64,{PNG_B64}', 'video/mp4', 'video/mp4'),
+        (f'data:application/octet-stream;base64,{PNG_B64}', None, 'application/octet-stream'),
+    ],
+    ids=['https_image', 'http_pdf', 'non_base64_binary', 'audio', 'video', 'octet_stream'],
+)
+def test_tool_response_degrades_unsupported_media(url: str, content_type: str | None, expected_mime: str) -> None:
+    part = Part.from_tool_response(
+        'fetch',
+        output=None,
+        ref='call-degrade',
+        content=[Part.from_media(url, content_type=content_type)],
+    )
+    result = _tool_result_from_part(part)
+    assert result['content'] == [{'text': f'[{expected_mime} content omitted: not supported by the model]'}]
+
+
+@pytest.mark.parametrize(
+    'url,content_type',
+    [
+        ('data:image/png;base64,!!!not-base64!!!', 'image/png'),
+        ('data:text/plain;base64,!!!not-base64!!!', 'text/plain'),
+        ('data:image/png;base64', 'image/png'),
+    ],
+    ids=['bad_image_b64', 'bad_text_b64', 'missing_comma'],
+)
+def test_tool_response_malformed_data_url_degrades_without_raising(url: str, content_type: str) -> None:
+    part = Part.from_tool_response(
+        'fetch',
+        output=None,
+        ref='call-bad',
+        content=[Part.from_media(url, content_type=content_type)],
+    )
+    result = _tool_result_from_part(part)
+    assert len(result['content']) == 1
+    assert 'text' in result['content'][0]
+    assert content_type in result['content'][0]['text']
+
+
+@pytest.mark.parametrize(
+    'url,content_type',
+    [
+        ('data:image/png;base64,', 'image/png'),
+        ('data:image/png;base64,   \n  ', 'image/png'),
+        ('data:application/pdf;base64,', 'application/pdf'),
+    ],
+    ids=['empty_png', 'whitespace_png', 'empty_pdf'],
+)
+def test_tool_response_empty_base64_binary_omits_instead_of_empty_bytes(url: str, content_type: str) -> None:
+    part = Part.from_tool_response(
+        'fetch',
+        output=None,
+        ref='call-empty-b64',
+        content=[Part.from_media(url, content_type=content_type)],
+    )
+    result = _tool_result_from_part(part)
+    assert result['content'] == [{'text': f'[{content_type} content omitted: empty media payload]'}]
+
+
+def test_tool_response_line_wrapped_base64_image_decodes() -> None:
+    wrapped = f'{PNG_B64[:8]}\n{PNG_B64[8:16]}\r\n{PNG_B64[16:]}'
+    part = Part.from_tool_response(
+        'screenshot',
+        output=None,
+        ref='call-wrapped',
+        content=[Part.from_media(f'data:image/png;base64,{wrapped}', content_type='image/png')],
+    )
+    result = _tool_result_from_part(part)
+    assert result['content'] == [{'image': {'format': 'png', 'source': {'bytes': PNG_BYTES}}}]
+
+
+def test_tool_response_resource_and_unrecognized_wire_dict() -> None:
+    part = Part(
+        tool_response=ToolResponse(
+            ref='call-res',
+            name='read',
+            output=None,
+            content=[
+                {'resource': {'uri': 'file:///tmp/report.txt'}},
+                {'unknownKind': {'x': 1}},
+            ],
+        )
+    )
+    result = _tool_result_from_part(part)
+    assert result['content'] == [
+        {'text': 'Resource: file:///tmp/report.txt'},
+        {'text': '{"unknownKind": {"x": 1}}'},
+    ]
+
+
+@pytest.mark.parametrize(
+    'metadata,expected_status',
+    [
+        (None, 'success'),
+        ({'mcp': {'isError': False}}, 'success'),
+        ({'isError': True}, 'error'),
+        ({'is_error': True}, 'error'),
+        ({'mcp': {'isError': True}}, 'error'),
+    ],
+    ids=['no_metadata', 'mcp_false', 'top_isError', 'top_is_error', 'mcp_isError'],
+)
+def test_tool_response_error_status_from_metadata(metadata: dict | None, expected_status: str) -> None:
+    part = Part.from_tool_response('run', output='failed', ref='call-err', metadata=metadata)
+    result = _tool_result_from_part(part)
+    assert result['status'] == expected_status

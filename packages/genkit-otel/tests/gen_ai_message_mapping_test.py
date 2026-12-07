@@ -62,6 +62,57 @@ def test_map_tool_response_part() -> None:
     }
 
 
+def test_map_tool_response_part_content_only() -> None:
+    long_b64 = 'A' * 200
+    part = Part.from_tool_response(
+        'screenshot',
+        output=None,
+        ref='call_2',
+        content=[
+            Part.from_text('captured'),
+            Part.from_media(f'data:image/png;base64,{long_b64}', content_type='image/png'),
+        ],
+    )
+    assert map_part(part) == {
+        'type': 'tool_call_response',
+        'id': 'call_2',
+        'response': [
+            {'type': 'text', 'content': 'captured'},
+            {
+                'type': 'media',
+                'content': 'data:image/png;base64,<omitted 200 bytes>',
+                'content_type': 'image/png',
+            },
+        ],
+    }
+
+
+def test_map_tool_response_part_output_and_content() -> None:
+    part = Part.from_tool_response(
+        'chart',
+        output={'status': 'ok'},
+        ref='call_3',
+        content=[Part.from_text('caption')],
+    )
+    assert map_part(part) == {
+        'type': 'tool_call_response',
+        'id': 'call_3',
+        'response': {
+            'output': {'status': 'ok'},
+            'content': [{'type': 'text', 'content': 'caption'}],
+        },
+    }
+
+
+def test_map_tool_response_part_empty_content_keeps_output() -> None:
+    part = Part.from_tool_response('weather', output={'temp': 20}, ref='call_4', content=[])
+    assert map_part(part) == {
+        'type': 'tool_call_response',
+        'id': 'call_4',
+        'response': {'temp': 20},
+    }
+
+
 def test_normalize_splits_system_instructions() -> None:
     result = normalize_messages([
         Message(role=Role.SYSTEM, content=[Part.from_text('Be helpful')]),
@@ -88,6 +139,34 @@ def test_map_part_opaque_fallback_is_json() -> None:
     mapped = map_part(part)
     assert mapped['type'] == 'text'
     assert json.loads(mapped['content']) == {'custom': {'foo': 'bar', 'n': 1}}
+
+
+def test_map_tool_response_preserves_non_dict_content_items() -> None:
+    part = {
+        'toolResponse': {
+            'ref': 'call_raw',
+            'name': 'echo',
+            'content': ['raw string', 42],
+        }
+    }
+    assert map_part(part) == {
+        'type': 'tool_call_response',
+        'id': 'call_raw',
+        'response': [
+            {'type': 'text', 'content': 'raw string'},
+            {'type': 'text', 'content': '42'},
+        ],
+    }
+
+
+def test_map_part_unknown_with_non_json_serializable_value_does_not_crash() -> None:
+    class _Opaque:
+        def __str__(self) -> str:
+            return 'opaque-value'
+
+    mapped = map_part({'custom': {'obj': _Opaque(), 'raw': b'bytes'}})
+    assert mapped['type'] == 'text'
+    assert json.loads(mapped['content']) == {'custom': {'obj': 'opaque-value', 'raw': "b'bytes'"}}
 
 
 def test_resolve_prefers_top_level_message() -> None:

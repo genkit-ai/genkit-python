@@ -18,11 +18,31 @@
 
 import copy
 import enum
+from collections.abc import Callable
 from typing import Any, Final, cast
 
-from genkit_openai._models._model import OpenAIModel, _strict_view, _token_count, _unwrap_output
-from genkit_openai._models._output_root import has_object_root, wrap_schema_root
-from genkit_openai._models._responses_items import OPENAI_METADATA_KEY, Item, input_from_messages, parts_from_output
+from genkit_openai._models._model import (
+    OpenAIModel,
+    _effective_tool_choice,
+    _is_wrapped_tool_schema,
+    _strict_view,
+    _token_count,
+    _unwrap_output,
+    _unwrap_tool_inputs,
+    _unwrapped_args_text,
+    _wrap_tool_inputs,
+    _wrap_tool_schema,
+    _wrapped_tool_names,
+)
+from genkit_openai._models._output_root import OutputStreamUnwrapper, has_object_root, wrap_schema_root
+from genkit_openai._models._responses_items import (
+    OPENAI_METADATA_KEY,
+    Item,
+    image_part,
+    input_from_messages,
+    parts_from_output,
+)
+from genkit_openai._models._transport import is_non_streaming
 from genkit_openai._models._utils import (
     OPENAI_CALL_ERRORS,
     check_extra_body,
@@ -33,8 +53,8 @@ from genkit_openai._typing import OpenAIConfig, ReasoningEffort
 from openai import AsyncOpenAI
 from openai.lib._pydantic import _ensure_strict_json_schema
 
-from genkit import FinishReason, GenkitError, Message, ModelResponse, Role, get_logger
-from genkit.model import GenerationUsage, ModelContext, ModelRequest, ModelSupports
+from genkit import FinishReason, GenkitError, Message, ModelResponse, ModelResponseChunk, Part, Role, get_logger
+from genkit.model import GenerationUsage, ModelContext, ModelRequest, ModelSupports, ToolDefinition, ToolRequest
 from genkit.plugin_api import StatusName
 
 logger = get_logger(__name__)
@@ -98,6 +118,21 @@ _INCOMPLETE_REASONS: dict[str, FinishReason] = {
 def _plain(value: object) -> object:
     """An enum config value as its string, so it serializes into the request body."""
     return value.value if isinstance(value, enum.Enum) else value
+
+
+def _function_tool(tool: ToolDefinition) -> dict[str, Any]:
+    parameters = copy.deepcopy(tool.input_schema or {})
+    if _is_wrapped_tool_schema(parameters):
+        parameters = _wrap_tool_schema(parameters)
+    if parameters:
+        parameters = _ensure_strict_json_schema(parameters, path=(), root=parameters)
+    return {
+        'type': 'function',
+        'name': tool.name,
+        'description': tool.description or '',
+        'parameters': parameters,
+        'strict': True,
+    }
 
 
 def _unimplemented(feature: str) -> GenkitError:
@@ -189,12 +224,8 @@ class OpenAIResponsesModel:
                     "that takes it, pass extra={'reasoning': {'effort': 'max'}}."
                 ),
             )
-        if request.tools or any(
-            part.tool_request is not None or part.tool_response is not None
-            for message in request.messages
-            for part in message.content
-        ):
-            raise _unimplemented('function tools')
+        if request.tool_choice not in (None, 'auto', 'required', 'none'):
+            raise GenkitError(status='INVALID_ARGUMENT', message=f'Unknown tool_choice {request.tool_choice!r}.')
         if config.tools is not None:
             raise _unimplemented('config tools')
         if config.previous_response_id is not None:
@@ -223,8 +254,13 @@ class OpenAIResponsesModel:
         if dropped:
             logger.debug('Chat Completions fields not sent to the Responses API', fields=dropped)
 
+        messages = request.messages
         store = config.store if config.store is not None else False
-        instructions, items = input_from_messages(request.messages)
+
+        wrapped_tools = _wrapped_tool_names(request.tools)
+        if wrapped_tools:
+            messages = _wrap_tool_inputs(messages, wrapped_tools)
+        instructions, items = input_from_messages(messages, stateless=not store)
 
         body: dict[str, Any] = {'model': self._wire_model(config), 'input': items, 'store': store}
         extra_instructions = extra.pop('instructions', None)
@@ -260,6 +296,13 @@ class OpenAIResponsesModel:
         if include:
             body['include'] = include
 
+        tools = [_function_tool(t) for t in request.tools or []]
+        if tools:
+            body['tools'] = tools
+            tool_choice = _effective_tool_choice(request)
+            if tool_choice:
+                body['tool_choice'] = tool_choice
+
         body.update(extra)
         return body, wraps_output
 
@@ -273,9 +316,11 @@ class OpenAIResponsesModel:
         if status in ('queued', 'in_progress'):
             raise GenkitError(status='INTERNAL', message=f'The response is still {status}.')
 
-        parts, refusal = parts_from_output(cast(list[Item], response.get('output') or []))
-        message = Message(role=Role.MODEL, content=parts)
-        if wraps_output:
+        output = cast(list[Item], response.get('output') or [])
+        parts, refusal = parts_from_output(output, response_completed=status in (None, 'completed'))
+        message = _unwrap_tool_inputs(Message(role=Role.MODEL, content=parts), _wrapped_tool_names(request.tools))
+        # Text beside any function_call item is a preamble.
+        if wraps_output and not any(item.get('type') == 'function_call' for item in output):
             message = _unwrap_output(message)
 
         finish_message: str | None = None
@@ -306,21 +351,117 @@ class OpenAIResponsesModel:
             raw=response,
         )
 
-    async def _create(self, body: dict[str, Any]) -> Any:  # noqa: ANN401
+    async def _create(self, body: dict[str, Any], *, stream: bool) -> Any:  # noqa: ANN401
         # The body rides in extra_body so every field is sent whatever keywords the installed SDK declares.
         rest = dict(body)
         model = rest.pop('model')
         items = rest.pop('input')
+        if stream:
+            return await self._client.responses.create(model=model, input=items, stream=True, extra_body=rest)
         return await self._client.responses.create(model=model, input=items, extra_body=rest)
 
     async def _generate(self, request: ModelRequest, body: dict[str, Any], wraps_output: bool) -> ModelResponse:
-        response = await self._create(body)
+        response = await self._create(body, stream=False)
         return self._to_model_response(
             response.to_dict(mode='json', warnings=False), request, wraps_output=wraps_output, stored=body['store']
         )
 
+    async def _generate_stream(
+        self,
+        request: ModelRequest,
+        body: dict[str, Any],
+        wraps_output: bool,
+        callback: Callable[[ModelResponseChunk], None],
+    ) -> ModelResponse:
+        stream = await self._create(body, stream=True)
+        wrapped = _wrapped_tool_names(request.tools)
+        unwrapper = OutputStreamUnwrapper() if wraps_output else None
+        calls: dict[int, dict[str, str]] = {}
+        final: dict[str, Any] | None = None
+
+        async with stream:
+            async for event_object in stream:
+                event = cast(dict[str, Any], event_object.to_dict(mode='json', warnings=False))
+                event_type = event.get('type')
+                parts: list[Part] = []
+                if event_type == 'response.output_text.delta':
+                    delta = event.get('delta') or ''
+                    if unwrapper is None:
+                        parts.append(Part(text=delta))
+                    elif chunk_text := unwrapper.push(delta):
+                        parts.append(Part(text=chunk_text))
+                elif event_type == 'response.reasoning_summary_text.delta':
+                    parts.append(Part(reasoning=event.get('delta') or ''))
+                elif event_type == 'response.output_item.added':
+                    item = cast(dict[str, Any], event.get('item') or {})
+                    if item.get('type') == 'function_call':
+                        calls[event.get('output_index', len(calls))] = {
+                            'name': item.get('name') or '',
+                            'call_id': item.get('call_id') or '',
+                            'arguments': '',
+                        }
+                        if unwrapper is not None and (held_text := unwrapper.pass_through()):
+                            parts.append(Part(text=held_text))
+                elif event_type == 'response.function_call_arguments.delta':
+                    call = calls.get(event.get('output_index', -1))
+                    if call is not None:
+                        fragment = event.get('delta') or ''
+                        call['arguments'] += fragment
+                        if call['name'] not in wrapped:
+                            parts.append(
+                                Part(tool_request=ToolRequest(ref=call['call_id'], name=call['name'], input=fragment))
+                            )
+                elif event_type == 'response.output_item.done':
+                    item = cast(dict[str, Any], event.get('item') or {})
+                    call = calls.get(event.get('output_index', -1))
+                    if item.get('type') == 'image_generation_call' and isinstance(item.get('result'), str):
+                        parts.append(image_part(item))
+                    elif item.get('type') == 'function_call' and call is not None and not call['arguments']:
+                        call['arguments'] = item.get('arguments') or ''
+                        if call['arguments'] and call['name'] not in wrapped:
+                            parts.append(
+                                Part(
+                                    tool_request=ToolRequest(
+                                        ref=call['call_id'], name=call['name'], input=call['arguments']
+                                    )
+                                )
+                            )
+                elif event_type in ('response.completed', 'response.incomplete', 'response.failed'):
+                    final = cast(dict[str, Any], event.get('response') or {})
+                elif event_type == 'error':
+                    raise _failure(event.get('code'), event.get('message'))
+                if parts:
+                    callback(ModelResponseChunk(role=Role.MODEL, content=parts))
+
+        if final is None:
+            raise GenkitError(status='UNAVAILABLE', message='The response stream ended before a terminal event.')
+        result = self._to_model_response(final, request, wraps_output=wraps_output, stored=body['store'])
+        if unwrapper is not None and (rest := unwrapper.flush()):
+            callback(ModelResponseChunk(role=Role.MODEL, content=[Part(text=rest)]))
+        requested = {
+            part.tool_request.ref
+            for part in (result.message.content if result.message is not None else [])
+            if part.tool_request is not None
+        }
+        held = [c for c in calls.values() if c['name'] in wrapped and c['call_id'] in requested]
+        if held:
+            callback(
+                ModelResponseChunk(
+                    role=Role.MODEL,
+                    content=[
+                        Part(
+                            tool_request=ToolRequest(
+                                ref=c['call_id'], name=c['name'], input=_unwrapped_args_text(c['arguments'])
+                            )
+                        )
+                        for c in held
+                    ],
+                )
+            )
+        return result
+
     async def generate(self, request: ModelRequest, ctx: ModelContext) -> ModelResponse:
-        """Run ``request`` on the Responses API.
+        """Run ``request`` on the Responses API, streaming when the caller streams.
 
         Args:
             request: The request containing messages and configurations.
@@ -328,16 +469,18 @@ class OpenAIResponsesModel:
 
         Returns:
             The model's response.
-
-        Raises:
-            GenkitError: UNIMPLEMENTED when the caller streams.
         """
         try:
             config = OpenAIModel._normalize_config(request.config or {})
             request.config = config
             body, wraps_output = self._body(request, config)
-            if ctx.is_streaming:
-                raise _unimplemented('streaming')
-            return await self._generate(request, body, wraps_output)
+            if not ctx.is_streaming:
+                return await self._generate(request, body, wraps_output)
+            if is_non_streaming(self._wire_model(config)):
+                response = await self._generate(request, body, wraps_output)
+                if response.message is not None and response.message.content:
+                    ctx.send_chunk(ModelResponseChunk(role=Role.MODEL, content=response.message.content))
+                return response
+            return await self._generate_stream(request, body, wraps_output, ctx.send_chunk)
         except OPENAI_CALL_ERRORS as e:
             reraise_openai_error(e)

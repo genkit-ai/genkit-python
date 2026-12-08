@@ -128,7 +128,8 @@ async def test_write_artifact_uses_current_session(ctx: MiddlewareContext) -> No
 
         write = tools['write_artifact']
         result = await write.run(input={'name': 'poem.txt', 'content': 'roses are red'})
-        assert result.response.status == 'Artifact "poem.txt" saved successfully.'
+        assert result.response.output is not None
+        assert result.response.output.status == 'Artifact "poem.txt" saved successfully.'
         arts = await session.get_artifacts()
         assert len(arts) == 1
         assert arts[0].name == 'poem.txt'
@@ -145,9 +146,10 @@ async def test_read_artifact_returns_found(ctx: MiddlewareContext) -> None:
         read = next(t for t in mw.tools(ctx) if t.name == 'read_artifact')
 
         result = await read.run(input={'name': 'notes.txt'})
-        assert result.response.name == 'notes.txt'
-        assert result.response.content == 'hello'
-        assert result.response.found is True
+        assert result.response.output is not None
+        assert result.response.output.name == 'notes.txt'
+        assert result.response.output.content == 'hello'
+        assert result.response.output.found is True
 
     await _run_in_agent_turn(check, artifacts=[Artifact(name='notes.txt', parts=[Part.from_text('hello')])])
 
@@ -157,9 +159,10 @@ async def test_read_artifact_without_session(ctx: MiddlewareContext) -> None:
     mw = Artifacts()
     read = next(t for t in mw.tools(ctx) if t.name == 'read_artifact')
     result = await read.run(input={'name': 'missing.txt'})
-    assert result.response.name == 'missing.txt'
-    assert 'no active agent session' in result.response.content.lower()
-    assert result.response.found is False
+    assert result.response.output is not None
+    assert result.response.output.name == 'missing.txt'
+    assert 'no active agent session' in result.response.output.content.lower()
+    assert result.response.output.found is False
 
 
 @pytest.mark.asyncio

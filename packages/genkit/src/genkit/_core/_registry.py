@@ -55,7 +55,6 @@ from genkit._core._model import (
 )
 from genkit._core._operation import Operation
 from genkit._core._plugin import Plugin, resolved_action_name
-from genkit._core._tool import Tool
 from genkit._core._typing import ActionMetadata, EmbedResponse
 
 logger = get_logger(__name__)
@@ -345,16 +344,11 @@ class Registry:
             self._store_locked(action, action.name)
 
     def _store_locked(self, action: Action, name: str) -> None:
-        """Store ``action`` under ``name``; a Tool also stores its ``tool.v2`` envelope action.
+        """Store ``action`` under ``name``.
 
         Caller holds ``self._lock``.
         """
         self._entries.setdefault(action.kind, {})[name] = action
-        wire = action.wire_action if isinstance(action, Tool) else None
-        if wire is not None:
-            # Keep the envelope action's name in step with a namespaced tool.
-            set_action_name(wire, name)
-            self._entries.setdefault(wire.kind, {})[name] = wire
 
     def registered_action(self, kind: ActionKind, name: str) -> Action | None:
         """Return an action that is already in this registry.
@@ -436,8 +430,7 @@ class Registry:
                 key = f'/{meta.action_type}/{name}'
                 catalog[key] = meta.model_copy(update={'key': key, 'name': name})
 
-        # 2. Concrete registered actions. A local tool is ``/tool/<name>`` plus its
-        #    ``/tool.v2/<name>`` envelope; the Dev UI shows the ``tool.v2`` row.
+        # 2. Concrete registered actions (tools live at ``/tool.v2/<name>``).
         for kind in ActionKind.__members__.values():
             for name, action in (await self.resolve_actions_by_kind(kind)).items():
                 key = create_action_key(kind, name)
@@ -557,9 +550,9 @@ class Registry:
         Used before enumerating registered actions so plugin-registered entries exist in ``_entries``.
         """
         loop = asyncio.get_running_loop()
-        if self._all_plugins_initialized.get(loop):
-            return
         with self._lock:
+            if self._all_plugins_initialized.get(loop):
+                return
             plugin_names = list(self._plugins.keys())
         for name in plugin_names:
             await self._ensure_plugin_initialized(name)
@@ -608,7 +601,20 @@ class Registry:
                 task = asyncio.create_task(run_init())
                 loop_tasks[plugin_name] = task
 
-        await task
+                def _evict_on_failure(done: asyncio.Task[None]) -> None:
+                    # Retrieve any exception so asyncio never logs it unretrieved
+                    # if every shielded caller was cancelled, and evict failed
+                    # attempts so a later call can retry initialization.
+                    failed = done.cancelled() or done.exception() is not None
+                    if failed:
+                        with self._lock:
+                            if loop_tasks.get(plugin_name) is done:
+                                del loop_tasks[plugin_name]
+
+                task.add_done_callback(_evict_on_failure)
+
+        # Shield so cancelling one caller does not cancel init for other waiters.
+        await asyncio.shield(task)
 
     def register_action_instance(self, action: Action, *, namespace: str | None = None) -> None:
         """Register an existing Action instance with optional namespace normalization.

@@ -593,13 +593,17 @@ class Genkit:
         description: str | None = None,
         input_schema: type[BaseModel] | dict[str, object] | None = None,
     ) -> _ToolDecorator | Tool[Any, Any, Any]:
-        """Decorator to register a function as a tool.
+        """Decorator to register a function as a single ``/tool.v2/<name>`` action.
 
         Can be used bare (``@ai.tool``) or with arguments (``@ai.tool()``,
         ``@ai.tool('custom_name', description='...')``).
 
-        The return annotation is what the model binds as ``outputSchema``.
-        Awaiting the tool directly returns what the function returned.
+        The return annotation is what the model and manifest bind as
+        ``outputSchema``. Calling ``await tool(x)`` directly returns what the
+        handler returns (``T`` for plain ``-> T`` handlers,
+        ``MultipartToolResponse[T]`` for multipart handlers). Calling
+        ``await tool.run(x)`` (used by ``generate()``, the Dev UI, and
+        reflection) always returns ``ActionResponse[MultipartToolResponse]``.
 
         A tool takes at most one input, and that input's type is the schema the
         model fills in. For several fields, use one Pydantic model. To read the
@@ -843,10 +847,36 @@ class Genkit:
             # => The ramen is $14.50.
             ```
         """
-        action = await self._registry.resolve_action(ActionKind.TOOL, name)
+        action = await self._registry.resolve_action(ActionKind.TOOL_V2, name)
         if action is None:
             return None
         return Tool.from_action(action)
+
+    async def list_tools(self) -> list[Tool]:
+        """Return every tool registered on this app.
+
+        Each is the same handle ``lookup_tool`` returns. Every plugin is initialized
+        first, so tools a plugin registers in ``init()`` are included, and a plugin
+        whose ``init()`` fails makes this raise. Tools a plugin only lists in
+        ``list_actions()`` are registered, and so included, once something has
+        looked them up. Tools a dynamic action provider serves are not registered
+        on the app and are left out; pass ``'<provider>:tool/*'`` in ``tools=[...]``
+        to use those.
+
+        Example:
+            ```python
+            @ai.tool()
+            async def menu_price(dish: str) -> float:
+                return 14.5
+
+
+            [tool.name for tool in await ai.list_tools()]
+            # => ['menu_price']
+            ```
+        """
+        await self._registry.initialize_all_plugins()
+        actions = await self._registry.resolve_actions_by_kind(ActionKind.TOOL_V2)
+        return [Tool.from_action(action) for action in actions.values()]
 
     def lookup_value(self, *, kind: str, name: str) -> object | None:
         """Return the value defined under ``kind`` and ``name``, or None."""

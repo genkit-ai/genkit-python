@@ -37,6 +37,7 @@ from genkit import (
     GenkitError,
     Message,
     ModelResponse,
+    MultipartToolResponse,
     Part,
     Role,
     StreamResponse,
@@ -119,6 +120,10 @@ async def test_typed_actions_require_input_while_unit_actions_omit_it() -> None:
         del ctx
         return ['tartine']
 
+    @ai.tool
+    async def photo_specials() -> MultipartToolResponse[list[str]]:
+        return MultipartToolResponse(output=['tartine'], content=[Part.from_text('fresh')])
+
     invoice = await create_invoice(OrderReq(dish='tartine'))
     assert_type(invoice, Invoice)
     assert invoice.total_cents == 1800
@@ -132,6 +137,9 @@ async def test_typed_actions_require_input_while_unit_actions_omit_it() -> None:
 
     assert_type(await kitchen_status(), str)
     assert_type(await list_specials(), list[str])
+    assert_type((await list_specials.run()).response, MultipartToolResponse[list[str]])
+    assert_type(await photo_specials(), MultipartToolResponse[list[str]])
+    assert_type((await photo_specials.run()).response, MultipartToolResponse[list[str]])
 
     with pytest.raises(GenkitError):
         await create_invoice()  # pyright: ignore[reportCallIssue]  # pyrefly: ignore[no-matching-overload]  # ty: ignore[invalid-argument-type]
@@ -170,6 +178,7 @@ async def test_defaulted_inputs_can_be_omitted() -> None:
     assert await suggest_dish.stream().response == 'french: tartine'
     assert await reprint_receipt() == 'last order'
     assert await todays_soup() == 'monday: bouillabaisse'
+    assert_type((await todays_soup.run()).response, MultipartToolResponse[str])
 
     with pytest.raises(GenkitError):
         await suggest_dish(3)  # pyright: ignore[reportArgumentType]  # pyrefly: ignore[no-matching-overload]  # ty: ignore[invalid-argument-type]

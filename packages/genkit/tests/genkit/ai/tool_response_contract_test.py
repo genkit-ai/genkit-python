@@ -730,15 +730,12 @@ async def test_multipart_tool_parses_and_validates_non_none_output_against_inner
     assert exc.value.reason is ErrorReason.INVALID_OUTPUT
 
 
-def test_part_from_resource_and_interrupt_respond_with_content() -> None:
-    """Part.from_resource builds a live resource part, and Part.respond carries multipart content."""
-    link = Part.from_resource('https://example.com/spec', metadata={'mcp': {'name': 'spec'}})
-    assert link.resource is not None
-    assert link.resource.uri == 'https://example.com/spec'
-    assert link.metadata == {'mcp': {'name': 'spec'}}
+def test_interrupt_respond_with_content() -> None:
+    """Part.respond carries multipart content and merges interruptResponse with tool metadata."""
+    note = Part.from_text('approved by kitchen')
 
     req = Part.from_tool_request('approve', {'order': 1}, ref='call-1')
-    ans = req.respond(content=[_png(), link])
+    ans = req.respond(content=[_png(), note])
     assert ans.tool_response is not None
     assert ans.tool_response.output is None
     assert ans.tool_response.content is not None
@@ -755,7 +752,7 @@ def test_part_from_resource_and_interrupt_respond_with_content() -> None:
     assert ans_merged.metadata == {'source': 'cache', 'interruptResponse': {'by': 'jeff'}}
 
     with pytest.raises(GenkitError) as exc:
-        req.respond(from_tool, content=[link])
+        req.respond(from_tool, content=[note])
     assert exc.value.status == 'INVALID_ARGUMENT'
 
 
@@ -785,12 +782,12 @@ async def test_interrupt_respond_with_content_reaches_model_on_resume() -> None:
 
     paused = await ai.generate(model='test/resume_scripted', prompt='buy ramen', tools=[approve])
     assert paused.interrupts
-    link = Part.from_resource('https://example.com/receipt')
+    note = Part.from_text('receipt attached')
     resumed = await ai.generate(
         model='test/resume_scripted',
         messages=paused.messages,
         tools=[approve],
-        resume_respond=[paused.interrupts[0].respond(content=[_png(), link])],
+        resume_respond=[paused.interrupts[0].respond(content=[_png(), note])],
     )
 
     assert resumed.text == 'approved'
@@ -802,7 +799,7 @@ async def test_interrupt_respond_with_content_reaches_model_on_resume() -> None:
     assert tr.output is None
     assert tr.content is not None
     assert len(tr.content) == 2
-    assert tr.content[1] == {'resource': {'uri': 'https://example.com/receipt'}}
+    assert tr.content[1] == {'text': 'receipt attached'}
 
 
 async def _generate_with_failing_tool(ai: Genkit, pm: ScriptedModel, *, name: str) -> ModelResponse:

@@ -727,10 +727,6 @@ class Part(GenkitModel):
     def from_reasoning(cls, reasoning: str, metadata: dict[str, Any] | None = None) -> Part:
         return cls(reasoning=reasoning, metadata=metadata)
 
-    @classmethod
-    def from_resource(cls, uri: str, metadata: dict[str, Any] | None = None) -> Part:
-        return cls(resource=Resource(uri=uri), metadata=metadata)
-
     def restart(
         self,
         *,

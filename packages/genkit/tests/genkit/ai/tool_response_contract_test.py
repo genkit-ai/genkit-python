@@ -109,7 +109,7 @@ async def test_await_tool_built_from_raw_action_returning_response_returns_multi
         return MultipartToolResponse(output=ShotOut(ok=True, label='lab'), content=[_png()], metadata={'src': 'cam'})
 
     ai = Genkit()
-    ai._registry.register_action_from_instance(Action(name='shot', kind=ActionKind.TOOL, fn=raw_shot))
+    ai._registry.register_action_from_instance(Action(name='shot', kind=ActionKind.TOOL_V2, fn=raw_shot))
     handle = await ai.lookup_tool('shot')
     assert isinstance(handle, Tool)
     out = await handle()
@@ -776,31 +776,6 @@ async def test_interrupt_respond_with_content_reaches_model_on_resume() -> None:
     assert tr.content is not None
     assert len(tr.content) == 2
     assert tr.content[1] == {'resource': {'uri': 'https://example.com/receipt'}}
-
-
-@pytest.mark.asyncio
-async def test_lookup_tool_prefers_tool_v2_and_falls_back_to_legacy_tool() -> None:
-    """lookup_tool resolves /tool.v2/<name> first and falls back to legacy /tool/<name>."""
-    ai = Genkit()
-
-    async def legacy_fn() -> str:
-        return 'legacy'
-
-    ai._registry.register_action_from_instance(Action(name='dual', kind=ActionKind.TOOL, fn=legacy_fn))
-    ai._registry.register_action_from_instance(Action(name='legacy_only', kind=ActionKind.TOOL, fn=legacy_fn))
-
-    @ai.tool(name='dual')
-    async def dual_v2() -> str:
-        return 'v2'
-
-    looked_up_dual = await ai.lookup_tool('dual')
-    assert looked_up_dual is dual_v2
-    assert await looked_up_dual() == MultipartToolResponse(output='v2')
-
-    looked_up_legacy = await ai.lookup_tool('legacy_only')
-    assert looked_up_legacy is not None
-    assert looked_up_legacy.kind == ActionKind.TOOL
-    assert await looked_up_legacy() == MultipartToolResponse(output='legacy')
 
 
 async def _generate_with_failing_tool(ai: Genkit, pm: ScriptedModel, *, name: str) -> ModelResponse:

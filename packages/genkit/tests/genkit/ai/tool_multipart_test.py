@@ -194,7 +194,7 @@ def test_output_schema_reflects_declared_schema_and_override() -> None:
     async def echo_fn(x: str) -> str:
         return x
 
-    raw_handle = Tool.from_action(Action(name='echo', kind=ActionKind.TOOL, fn=echo_fn))
+    raw_handle = Tool.from_action(Action(name='echo', kind=ActionKind.TOOL_V2, fn=echo_fn))
     assert raw_handle.output_schema == {'type': 'string'}
     assert raw_handle.definition().output_schema == {'type': 'string'}
 
@@ -220,7 +220,7 @@ def test_to_tool_definition_uses_declared_output_schema() -> None:
     async def echo_fn(x: str) -> str:
         return x
 
-    raw = Action(name='echo', kind=ActionKind.TOOL, fn=echo_fn, metadata={'name': 'echo'})
+    raw = Action(name='echo', kind=ActionKind.TOOL_V2, fn=echo_fn, metadata={'name': 'echo'})
     assert to_tool_definition(raw).output_schema == {'type': 'string'}
 
 
@@ -401,13 +401,14 @@ async def test_tool_registers_only_under_tool_v2() -> None:
     async def weather(city: str) -> str:
         return f'Sunny in {city}'
 
-    assert parse_action_key('/tool/weather') == (ActionKind.TOOL, 'weather')
     assert parse_action_key('/tool.v2/weather') == (ActionKind.TOOL_V2, 'weather')
+    with pytest.raises(ValueError, match='Invalid action kind: `tool`'):
+        parse_action_key('/tool/weather')
 
     assert await ai._registry.resolve_action(ActionKind.TOOL_V2, 'weather') is weather
     assert await ai._registry.resolve_action_by_key('/tool.v2/weather') is weather
-    assert await ai._registry.resolve_action(ActionKind.TOOL, 'weather') is None
-    assert await ai._registry.resolve_action_by_key('/tool/weather') is None
+    with pytest.raises(ValueError, match='Invalid action kind: `tool`'):
+        await ai._registry.resolve_action_by_key('/tool/weather')
     assert await ai.lookup_tool('weather') is weather
 
 

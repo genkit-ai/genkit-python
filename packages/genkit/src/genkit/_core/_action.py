@@ -198,8 +198,6 @@ class ActionKind(StrEnum):
     FLOW = 'flow'
     MODEL = 'model'
     PROMPT = 'prompt'
-    # Legacy v1 tool kind, kept as a lookup fallback for actions registered by other code.
-    TOOL = 'tool'
     # Tool action returning the MultipartToolResponse envelope (matches Dart and JS v2).
     TOOL_V2 = 'tool.v2'
     UTIL = 'util'
@@ -427,7 +425,7 @@ def _public_context_name(kind: ActionKind) -> str:
     (genkit.plugin_api) for custom/background actions, and FlowContext for
     flows and evaluators.
     """
-    if kind in (ActionKind.TOOL, ActionKind.TOOL_V2):
+    if kind == ActionKind.TOOL_V2:
         return 'ToolContext'
     if kind in _MODEL_CONTEXT_KINDS:
         return 'ModelContext'
@@ -506,7 +504,7 @@ def find_input_and_context(
     # A tool's input type is the schema the model sees, and a flow's is its
     # public API, so those need one. Other actions (models, embedders, ...)
     # get a fixed input from Genkit and may leave it unannotated.
-    if kind in (ActionKind.TOOL, ActionKind.TOOL_V2, ActionKind.FLOW) and input_param is not None:
+    if kind in (ActionKind.TOOL_V2, ActionKind.FLOW) and input_param is not None:
         if hints.get(input_param.name, input_param.annotation) is inspect.Parameter.empty:
             raise TypeError(
                 f"{owner} input '{input_param.name}' has no type annotation. "
@@ -1167,7 +1165,7 @@ def _context_cls_for_kind(kind: ActionKind) -> type[ActionContext[Any]]:
     # call_tool_fn wraps it into ToolContext (adding resumed_metadata and
     # original_input), and BidiAction hands init/stream to AgentRuntime.run,
     # which builds AgentContext.
-    if kind in (ActionKind.TOOL, ActionKind.TOOL_V2, ActionKind.AGENT, ActionKind.CUSTOM):
+    if kind in (ActionKind.TOOL_V2, ActionKind.AGENT, ActionKind.CUSTOM):
         return ActionContext
     return FlowContext
 
@@ -1468,7 +1466,7 @@ class Action(Generic[InputT, OutputT, ChunkT, InitT]):
         # turn null into NO_INPUT with input_from_json before calling here.
         # Models, embedders and the rest take a request object, where None
         # still means no input.
-        if input is None and not (self._strict_io or self._kind in (ActionKind.TOOL, ActionKind.TOOL_V2)):
+        if input is None and not (self._strict_io or self._kind == ActionKind.TOOL_V2):
             input = NO_INPUT
         # With a live input_stream, `input` isn't the payload — the stream
         # carries the per-turn inputs — so there's nothing to validate up front.
@@ -1948,7 +1946,7 @@ class Action(Generic[InputT, OutputT, ChunkT, InitT]):
             if on_trace_start:
                 await on_trace_start(trace_id, span_id)
 
-            is_tool = self._kind in (ActionKind.TOOL, ActionKind.TOOL_V2)
+            is_tool = self._kind == ActionKind.TOOL_V2
             tool_token = _inside_tool.set(True) if is_tool else None
             try:
                 if execute is not None:

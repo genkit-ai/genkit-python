@@ -923,8 +923,6 @@ class Genkit:
         """
         action = await self._registry.resolve_action(ActionKind.TOOL_V2, name)
         if action is None:
-            action = await self._registry.resolve_action(ActionKind.TOOL, name)
-        if action is None:
             return None
         return Tool.from_action(action)
 

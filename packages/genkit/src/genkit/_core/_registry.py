@@ -679,13 +679,7 @@ class Registry:
                 resolved = await dap.get_action(qualified.inner_kind, qualified.inner_name)
             except Exception as e:
                 raise ValueError(f'Dynamic action provider {dap_host!r} get_action failed for {kind} {name!r}') from e
-            if resolved is not None and (
-                resolved.kind == kind
-                or (
-                    kind in (ActionKind.TOOL, ActionKind.TOOL_V2)
-                    and resolved.kind in (ActionKind.TOOL, ActionKind.TOOL_V2)
-                )
-            ):
+            if resolved is not None and resolved.kind == kind:
                 return resolved
             if resolved is None:
                 raise ValueError(

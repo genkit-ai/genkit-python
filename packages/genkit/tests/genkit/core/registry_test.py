@@ -63,7 +63,7 @@ async def test_resolve_action_by_key_invalid_format() -> None:
 
 @pytest.mark.asyncio
 async def test_lookup_mcp_tool_echo_does_not_register_tool_v2_echo() -> None:
-    """resolve_action(TOOL, 'mcp:tool/echo') returns the Action. It does not write /tool/echo."""
+    """resolve_action(TOOL_V2, 'mcp:tool/echo') returns the Action. It does not write /tool.v2/echo."""
     registry = Registry()
 
     async def tool_fn(x: str) -> str:
@@ -71,7 +71,7 @@ async def test_lookup_mcp_tool_echo_does_not_register_tool_v2_echo() -> None:
 
     inner = Action(
         name='inner-tool',
-        kind=ActionKind.TOOL,
+        kind=ActionKind.TOOL_V2,
         fn=tool_fn,
         metadata={'name': 'inner-tool'},
     )
@@ -81,9 +81,9 @@ async def test_lookup_mcp_tool_echo_does_not_register_tool_v2_echo() -> None:
 
     define_dynamic_action_provider(registry, 'my-dap', dap_fn)
 
-    got = await registry.resolve_action(ActionKind.TOOL, 'my-dap:tool/inner-tool')
+    got = await registry.resolve_action(ActionKind.TOOL_V2, 'my-dap:tool/inner-tool')
     assert got is inner
-    assert 'inner-tool' not in registry._entries.get(ActionKind.TOOL, {})
+    assert 'inner-tool' not in registry._entries.get(ActionKind.TOOL_V2, {})
 
 
 @pytest.mark.asyncio
@@ -96,7 +96,7 @@ async def test_child_resolve_action_dap_tool_returns_action_without_catalog() ->
 
     inner = Action(
         name='inner-tool',
-        kind=ActionKind.TOOL,
+        kind=ActionKind.TOOL_V2,
         fn=tool_fn,
         metadata={'name': 'inner-tool'},
     )
@@ -107,10 +107,10 @@ async def test_child_resolve_action_dap_tool_returns_action_without_catalog() ->
     define_dynamic_action_provider(parent, 'my-dap', dap_fn)
     child = parent.new_child()
 
-    got = await child.resolve_action(ActionKind.TOOL, 'my-dap:tool/inner-tool')
+    got = await child.resolve_action(ActionKind.TOOL_V2, 'my-dap:tool/inner-tool')
     assert got is inner
-    assert 'inner-tool' not in child._entries.get(ActionKind.TOOL, {})
-    assert 'inner-tool' not in parent._entries.get(ActionKind.TOOL, {})
+    assert 'inner-tool' not in child._entries.get(ActionKind.TOOL_V2, {})
+    assert 'inner-tool' not in parent._entries.get(ActionKind.TOOL_V2, {})
 
 
 @pytest.mark.asyncio
@@ -123,7 +123,7 @@ async def test_resolve_action_by_key_dap_qualified() -> None:
 
     inner = Action(
         name='inner-tool',
-        kind=ActionKind.TOOL,
+        kind=ActionKind.TOOL_V2,
         fn=tool_fn,
         metadata={'name': 'inner-tool'},
     )
@@ -135,12 +135,12 @@ async def test_resolve_action_by_key_dap_qualified() -> None:
 
     got = await registry.resolve_action_by_key('/dynamic-action-provider/my-dap:tool/inner-tool')
     assert got is inner
-    assert 'inner-tool' not in registry._entries.get(ActionKind.TOOL, {})
+    assert 'inner-tool' not in registry._entries.get(ActionKind.TOOL_V2, {})
 
     catalog = await registry.list_actions()
     assert '/dynamic-action-provider/my-dap' in catalog
     assert '/dynamic-action-provider/my-dap:tool/inner-tool' in catalog
-    assert '/tool/inner-tool' not in catalog
+    assert '/tool.v2/inner-tool' not in catalog
 
 
 @pytest.mark.asyncio
@@ -369,7 +369,7 @@ async def test_child_resolvable_local_tool_shadows_parent_plugin_metadata() -> N
 
             return [
                 Action(
-                    kind=ActionKind.TOOL,
+                    kind=ActionKind.TOOL_V2,
                     name='parentplugin/shared-name',
                     fn=fn,
                     description='from parent plugin',
@@ -383,21 +383,21 @@ async def test_child_resolvable_local_tool_shadows_parent_plugin_metadata() -> N
     parent.register_plugin(ParentPlugin())
     child = parent.new_child()
     child.register_action(
-        kind=ActionKind.TOOL,
+        kind=ActionKind.TOOL_V2,
         name='parentplugin/shared-name',
         fn=local_tool,
         description='from child registry',
     )
 
     catalog = await child.list_actions()
-    entry = catalog['/tool/parentplugin/shared-name']
+    entry = catalog['/tool.v2/parentplugin/shared-name']
     assert entry.description == 'from child registry'
     assert entry.description != 'from parent plugin'
 
 
 @pytest.mark.asyncio
 async def test_child_dap_child_row_does_not_shadow_parent_plugin_metadata() -> None:
-    """A DAP child is its own catalog row; the plugin-advertised ``/tool/`` row is untouched."""
+    """A DAP child is its own catalog row; the plugin-advertised ``/tool.v2/`` row is untouched."""
 
     class ParentPlugin(Plugin):
         name = 'parentplugin'
@@ -414,7 +414,7 @@ async def test_child_dap_child_row_does_not_shadow_parent_plugin_metadata() -> N
 
             return [
                 Action(
-                    kind=ActionKind.TOOL,
+                    kind=ActionKind.TOOL_V2,
                     name='parentplugin/mcp-tool',
                     fn=fn,
                     description='stale parent schema',
@@ -425,7 +425,7 @@ async def test_child_dap_child_row_does_not_shadow_parent_plugin_metadata() -> N
         return 'mcp'
 
     mcp_tool = Action(
-        kind=ActionKind.TOOL,
+        kind=ActionKind.TOOL_V2,
         name='parentplugin/mcp-tool',
         fn=mcp_tool_fn,
         description='from mcp',
@@ -443,7 +443,7 @@ async def test_child_dap_child_row_does_not_shadow_parent_plugin_metadata() -> N
     catalog = await child.list_actions()
     qualified = create_action_key(ActionKind.DYNAMIC_ACTION_PROVIDER, 'mcp:tool/parentplugin/mcp-tool')
     assert catalog[qualified].description == 'from mcp'
-    assert catalog['/tool/parentplugin/mcp-tool'].description == 'stale parent schema'
+    assert catalog['/tool.v2/parentplugin/mcp-tool'].description == 'stale parent schema'
 
 
 @pytest.mark.asyncio
@@ -458,7 +458,7 @@ async def test_list_actions_registered_canonical_coexists_with_qualified_dap_row
         return 'dap'
 
     dap_nested = Action(
-        kind=ActionKind.TOOL,
+        kind=ActionKind.TOOL_V2,
         name=tool_name,
         fn=dap_nested_fn,
         description='from dap nested',
@@ -466,7 +466,7 @@ async def test_list_actions_registered_canonical_coexists_with_qualified_dap_row
 
     registry = Registry()
     registry.register_action(
-        kind=ActionKind.TOOL,
+        kind=ActionKind.TOOL_V2,
         name=tool_name,
         fn=registered_fn,
         description='from registry registration',
@@ -479,7 +479,7 @@ async def test_list_actions_registered_canonical_coexists_with_qualified_dap_row
 
     catalog = await registry.list_actions()
 
-    canonical = create_action_key(ActionKind.TOOL, tool_name)
+    canonical = create_action_key(ActionKind.TOOL_V2, tool_name)
     record_key = f'mcp:tool/{tool_name}'
     qualified = create_action_key(ActionKind.DYNAMIC_ACTION_PROVIDER, record_key)
     provider_key = create_action_key(ActionKind.DYNAMIC_ACTION_PROVIDER, 'mcp')
@@ -575,14 +575,14 @@ def _dap_child(name: str, description: str) -> Action:
     async def child_fn(x: str) -> str:
         return x
 
-    return Action(kind=ActionKind.TOOL, name=name, fn=child_fn, description=description)
+    return Action(kind=ActionKind.TOOL_V2, name=name, fn=child_fn, description=description)
 
 
 @pytest.mark.asyncio
 async def test_list_actions_expands_dap_children() -> None:
     """Every child gets a catalog row under the key resolve_action_by_key accepts."""
     registry = Registry()
-    registry.register_action(kind=ActionKind.TOOL, name='local-tool', fn=_identity)
+    registry.register_action(kind=ActionKind.TOOL_V2, name='local-tool', fn=_identity)
 
     async def dap_fn() -> DapValue:
         return {'tool': [_dap_child('echo', 'echoes'), _dap_child('add', 'adds')]}
@@ -591,7 +591,7 @@ async def test_list_actions_expands_dap_children() -> None:
 
     catalog = await registry.list_actions()
 
-    assert '/tool/local-tool' in catalog
+    assert '/tool.v2/local-tool' in catalog
     assert '/dynamic-action-provider/mcp' in catalog
     echo = catalog['/dynamic-action-provider/mcp:tool/echo']
     assert echo.key == '/dynamic-action-provider/mcp:tool/echo'
@@ -606,19 +606,19 @@ async def test_list_actions_expands_dap_children() -> None:
 async def test_list_actions_without_dap_is_unaffected() -> None:
     """A registry with no provider lists exactly its registered actions."""
     registry = Registry()
-    registry.register_action(kind=ActionKind.TOOL, name='local-tool', fn=_identity)
+    registry.register_action(kind=ActionKind.TOOL_V2, name='local-tool', fn=_identity)
     registry.register_action(kind=ActionKind.CUSTOM, name='local-custom', fn=_identity)
 
     catalog = await registry.list_actions()
 
-    assert sorted(catalog) == ['/custom/local-custom', '/tool/local-tool']
+    assert sorted(catalog) == ['/custom/local-custom', '/tool.v2/local-tool']
 
 
 @pytest.mark.asyncio
 async def test_list_actions_survives_a_failing_dap() -> None:
     """One unreachable provider costs its own rows, not the catalog."""
     registry = Registry()
-    registry.register_action(kind=ActionKind.TOOL, name='local-tool', fn=_identity)
+    registry.register_action(kind=ActionKind.TOOL_V2, name='local-tool', fn=_identity)
 
     async def broken_fn() -> DapValue:
         raise RuntimeError('mcp server is down')
@@ -633,7 +633,7 @@ async def test_list_actions_survives_a_failing_dap() -> None:
         catalog = await registry.list_actions()
 
     assert any('Error listing actions' in entry['event'] and 'broken' in entry['event'] for entry in logs)
-    assert '/tool/local-tool' in catalog
+    assert '/tool.v2/local-tool' in catalog
     assert '/dynamic-action-provider/broken' in catalog
     assert '/dynamic-action-provider/healthy:tool/echo' in catalog
     assert not [key for key in catalog if key.startswith('/dynamic-action-provider/broken:')]
@@ -643,7 +643,7 @@ async def test_list_actions_survives_a_failing_dap() -> None:
 async def test_list_actions_survives_a_dap_child_without_a_name() -> None:
     """A nameless child is rejected by the provider, and that rejection stays local."""
     registry = Registry()
-    registry.register_action(kind=ActionKind.TOOL, name='local-tool', fn=_identity)
+    registry.register_action(kind=ActionKind.TOOL_V2, name='local-tool', fn=_identity)
 
     async def nameless_fn() -> DapValue:
         return {'tool': [_dap_child('', 'no name')]}
@@ -652,7 +652,7 @@ async def test_list_actions_survives_a_dap_child_without_a_name() -> None:
 
     catalog = await registry.list_actions()
 
-    assert '/tool/local-tool' in catalog
+    assert '/tool.v2/local-tool' in catalog
     assert '/dynamic-action-provider/nameless' in catalog
     assert not [key for key in catalog if key.startswith('/dynamic-action-provider/nameless:')]
 
@@ -832,7 +832,7 @@ async def test_list_actions_survives_a_third_party_cancelling_a_listing() -> Non
     from genkit._core._registry import _dap_listing_tasks
 
     registry = Registry()
-    registry.register_action(kind=ActionKind.TOOL, name='local-tool', fn=_identity)
+    registry.register_action(kind=ActionKind.TOOL_V2, name='local-tool', fn=_identity)
     started = asyncio.Event()
 
     async def stalled_fn() -> DapValue:
@@ -852,6 +852,6 @@ async def test_list_actions_survives_a_third_party_cancelling_a_listing() -> Non
         catalog = await asyncio.wait_for(listing, timeout=5)
 
     assert any('was cancelled' in entry['event'] and 'shared' in entry['event'] for entry in logs)
-    assert '/tool/local-tool' in catalog
+    assert '/tool.v2/local-tool' in catalog
     assert '/dynamic-action-provider/shared' in catalog
     assert not [key for key in catalog if key.startswith('/dynamic-action-provider/shared:')]

@@ -1341,8 +1341,8 @@ async def test_generate_stream_raw_action_and_tool_from_action_emit_partial_chun
         ctx.send_chunk('heating')
         return 'hot'
 
-    wrapped_tool = Tool.from_action(Action(kind=ActionKind.TOOL, name='scan_fridge', fn=scan_fridge))
-    raw_action = Action(kind=ActionKind.TOOL, name='check_grill', fn=check_grill)
+    wrapped_tool = Tool.from_action(Action(kind=ActionKind.TOOL_V2, name='scan_fridge', fn=scan_fridge))
+    raw_action = Action(kind=ActionKind.TOOL_V2, name='check_grill', fn=check_grill)
     ai._registry.register_action_from_instance(raw_action)
 
     pm.responses = [
@@ -1395,7 +1395,7 @@ async def test_generate_stream_wrap_tool_middleware_preserves_send_chunk() -> No
         ctx.send_chunk(Step(stage=f'plating:{req["dish"]}', percent=95))
         return f'plated:{req["dish"]}'
 
-    from_action_plate = Tool.from_action(Action(kind=ActionKind.TOOL, name='plate_station', fn=plate_station))
+    from_action_plate = Tool.from_action(Action(kind=ActionKind.TOOL_V2, name='plate_station', fn=plate_station))
 
     pm.responses = [
         _model_calls(('sear_station', 's1'), ('plate_station', 'p1')),

@@ -47,7 +47,6 @@ def test_action_enum_behaves_like_str() -> None:
     assert ActionKind.FLOW == 'flow'
     assert ActionKind.MODEL == 'model'
     assert ActionKind.PROMPT == 'prompt'
-    assert ActionKind.TOOL == 'tool'
     assert ActionKind.TOOL_V2 == 'tool.v2'
     assert ActionKind.UTIL == 'util'
 
@@ -64,7 +63,6 @@ def test_parse_action_key_valid() -> None:
         ('/custom/test-action', (ActionKind.CUSTOM, 'test-action')),
         ('/flow/my-flow', (ActionKind.FLOW, 'my-flow')),
         ('/agent/my-agent', (ActionKind.AGENT, 'my-agent')),
-        ('/tool/my-tool', (ActionKind.TOOL, 'my-tool')),
         ('/tool.v2/my-tool', (ActionKind.TOOL_V2, 'my-tool')),
     ]
 
@@ -89,10 +87,11 @@ def test_parse_action_key_invalid_format() -> None:
             parse_action_key(key)
 
 
-def test_parse_action_key_reads_tool_and_tool_v2() -> None:
-    """``/tool/`` is the tool itself, ``/tool.v2/`` its envelope action, same as JS and Go."""
-    assert parse_action_key('/tool/my-tool') == (ActionKind.TOOL, 'my-tool')
+def test_parse_action_key_reads_tool_v2() -> None:
+    """``/tool.v2/`` parses as ``ActionKind.TOOL_V2``; legacy ``/tool/`` is rejected."""
     assert parse_action_key('/tool.v2/my-tool') == (ActionKind.TOOL_V2, 'my-tool')
+    with pytest.raises(ValueError, match='Invalid action kind: `tool`'):
+        parse_action_key('/tool/my-tool')
 
 
 @pytest.mark.parametrize('kind', ['retriever', 'indexer', 'reranker'])
@@ -117,7 +116,6 @@ def test_create_action_key() -> None:
     assert create_action_key(ActionKind.CUSTOM, 'foo') == '/custom/foo'
     assert create_action_key(ActionKind.MODEL, 'foo') == '/model/foo'
     assert create_action_key(ActionKind.PROMPT, 'foo') == '/prompt/foo'
-    assert create_action_key(ActionKind.TOOL, 'foo') == '/tool/foo'
     assert create_action_key(ActionKind.TOOL_V2, 'foo') == '/tool.v2/foo'
     assert create_action_key(ActionKind.UTIL, 'foo') == '/util/foo'
     assert create_action_key(ActionKind.AGENT, 'foo') == '/agent/foo'
@@ -311,7 +309,7 @@ async def test_run_raises_on_none_input_when_input_required() -> None:
     ('kind', 'want'),
     [
         pytest.param(ActionKind.FLOW, "Invalid input for flow 'lookup'", id='flow'),
-        pytest.param(ActionKind.TOOL, "Invalid input for tool 'lookup'", id='tool.v2 reads as tool'),
+        pytest.param(ActionKind.TOOL_V2, "Invalid input for tool 'lookup'", id='tool.v2 reads as tool'),
         pytest.param(ActionKind.BACKGROUND_MODEL, "Invalid input for background model 'lookup'", id='hyphen'),
     ],
 )
@@ -363,7 +361,7 @@ async def test_action_context_isolation_sequential_and_nested() -> None:
     async def get_context(_: None, ctx: ActionContext) -> dict[str, object] | None:
         return ctx.context
 
-    tool_action = Action(name='getContext', kind=ActionKind.TOOL, fn=get_context)
+    tool_action = Action(name='getContext', kind=ActionKind.TOOL_V2, fn=get_context)
 
     # First run sets context
     res1 = await tool_action.run(context={'auth': 'user1'})

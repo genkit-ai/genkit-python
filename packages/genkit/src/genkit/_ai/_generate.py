@@ -2753,7 +2753,7 @@ async def resolve_tool(registry: Registry, tool_ref: str | Tool) -> Action:
                 message=f'Unable to resolve tool {tool_ref}',
                 reason=ErrorReason.TOOL_NOT_FOUND,
             ) from e
-        if kind not in (ActionKind.TOOL, ActionKind.TOOL_V2):
+        if kind != ActionKind.TOOL_V2:
             raise GenkitError(
                 status='NOT_FOUND',
                 message=f'Unable to resolve tool {tool_ref}',
@@ -2770,8 +2770,6 @@ async def resolve_tool(registry: Registry, tool_ref: str | Tool) -> Action:
         tool = await registry.resolve_action(kind=kind, name=name)
     else:
         tool = await registry.resolve_action(kind=ActionKind.TOOL_V2, name=name)
-        if tool is None:
-            tool = await registry.resolve_action(kind=ActionKind.TOOL, name=name)
     if tool is None:
         raise GenkitError(
             status='NOT_FOUND',

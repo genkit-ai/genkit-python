@@ -72,7 +72,7 @@ class _DapPlugin(Plugin):
         async def tool_fn(city: str) -> str:
             return f'sunny in {city}'
 
-        self._tool = Action(kind=ActionKind.TOOL, name='weather', fn=tool_fn)
+        self._tool = Action(kind=ActionKind.TOOL_V2, name='weather', fn=tool_fn)
 
         async def provide() -> dict[str, list[Action[Any, Any]]]:
             return {'tool': [self._tool]}

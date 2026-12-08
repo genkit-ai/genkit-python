@@ -925,3 +925,17 @@ async def test_tool_input_type_inference_across_shapes() -> None:
     # 4. Any/object tools take any input at the call site.
     assert await Tool(echo_object)(5) == '5'
     assert await Tool(ctx_then_any)({'dish': 'soup'}) == "{'dish': 'soup'}"
+
+
+@pytest.mark.asyncio
+async def test_optional_multipart_handler_returning_none_succeeds() -> None:
+    """-> MultipartToolResponse[ShotOut] | None allows returning None without raising INVALID_OUTPUT."""
+    ai = Genkit()
+
+    @ai.tool(name='optional_shot')
+    async def optional_shot() -> MultipartToolResponse[ShotOut] | None:
+        return None
+
+    assert await optional_shot() is None
+    assert (await optional_shot.run()).response == MultipartToolResponse(output=None)
+    assert optional_shot.output_schema == to_json_schema(ShotOut)

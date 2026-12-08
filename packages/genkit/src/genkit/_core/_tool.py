@@ -140,6 +140,18 @@ def envelope_output_type(ret: object) -> object:
     return NOT_ENVELOPE
 
 
+def _return_allows_none(ret: object) -> bool:
+    """Return True when the outer return annotation permits returning ``None``."""
+    if type(ret).__name__ == 'TypeAliasType':
+        return _return_allows_none(getattr(ret, '__value__', None))
+    if ret is type(None):
+        return True
+    origin = get_origin(ret)
+    if origin is Union or origin is UnionType:
+        return type(None) in get_args(ret)
+    return False
+
+
 class ToolContext(ActionContext[ChunkT]):
     """What a tool sees while it runs: request context, streaming, and resume state.
 
@@ -406,8 +418,10 @@ class Tool(Action[InputT, Any, ChunkT, None], Generic[InputT, OutputT, ChunkT]):
             input_schema=input_schema,
         )
 
-        inner = envelope_output_type(resolve_type_hints(func).get('return'))
+        ret_hint = resolve_type_hints(func).get('return')
+        inner = envelope_output_type(ret_hint)
         self._returns_envelope: bool = inner is not NOT_ENVELOPE
+        self._allows_none_return: bool = _return_allows_none(ret_hint)
         if inner is NOT_ENVELOPE:
             self._declared_output_type = self._output_type
         elif inner is Any or inner is object or isinstance(inner, str):
@@ -459,6 +473,13 @@ class Tool(Action[InputT, Any, ChunkT, None], Generic[InputT, OutputT, ChunkT]):
 
     def _unwrap_response(self, envelope: MultipartToolResponse[Any]) -> OutputT:
         """Return the wire envelope for multipart handlers, or the inner output for plain ones."""
+        if (
+            self._allows_none_return
+            and envelope.output is None
+            and envelope.content is None
+            and envelope.metadata is None
+        ):
+            return cast(OutputT, None)
         if self._returns_envelope or envelope.content is not None or envelope.metadata is not None:
             return cast(OutputT, envelope)
         return cast(OutputT, envelope.output)
@@ -601,7 +622,9 @@ class Tool(Action[InputT, Any, ChunkT, None], Generic[InputT, OutputT, ChunkT]):
             dump_tool_metadata(raw_metadata, tool_name=self.name)
 
         output: object = raw_output
-        if self._declared_output_type is not None and (output is not None or not is_envelope):
+        if self._declared_output_type is not None and (
+            output is not None or not (is_envelope or self._allows_none_return)
+        ):
             try:
                 output = self._declared_output_type.validate_python(output)
             except ValidationError as e:
@@ -762,10 +785,12 @@ class _ActionTool(Tool[InputT, OutputT, ChunkT]):
         self.input_schema = action.input_schema
         self._output_type = action._output_type
         self._set_output_schema(action.output_schema)
-        inner = envelope_output_type(resolve_type_hints(action._user_fn).get('return'))
+        ret_hint = resolve_type_hints(action._user_fn).get('return')
+        inner = envelope_output_type(ret_hint)
         # Recorded for downstream exporters (e.g. MCP server) that may only
         # advertise structured output schemas for non-envelope tools.
         self._returns_envelope = inner is not NOT_ENVELOPE
+        self._allows_none_return = _return_allows_none(ret_hint)
         if inner is NOT_ENVELOPE:
             self._declared_output_type = action._output_type
         elif inner is Any or inner is object or isinstance(inner, str):

@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import os
 import re
 import weakref
@@ -407,7 +408,8 @@ class Prompt(Generic[InputT, OutputT]):
                 status='FAILED_PRECONDITION',
                 message='This prompt was defined without a name, so it is not registered; pass name= to describe it.',
             )
-        registered = await lookup_prompt(self._ai._registry, self._name, self._variant)
+        lookup_name = registry_definition_key(self._name, None, self._ns)
+        registered = await lookup_prompt(self._ai._registry, lookup_name, self._variant)
         schema = registered._def.input_schema
         if isinstance(schema, str):
             input_schema = self._ai._registry.lookup_schema(schema)
@@ -415,6 +417,8 @@ class Prompt(Generic[InputT, OutputT]):
             input_schema = cast(dict[str, object], to_json_schema(schema))
         else:
             input_schema = None
+        if input_schema is not None:
+            input_schema = copy.deepcopy(input_schema)
         return PromptDescription(name=name, description=registered._description, input_schema=input_schema)
 
     async def _ensure_resolved(self) -> None:

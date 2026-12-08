@@ -342,6 +342,37 @@ async def test_prompt_describe_raises_not_found_for_an_unknown_prompt() -> None:
     assert str(described.value) == str(called.value)
 
 
+@pytest.mark.asyncio
+async def test_prompt_describe_returns_isolated_schema_copy_and_rejects_unnamed() -> None:
+    """Mutating `PromptDescription.input_schema` does not corrupt the prompt, and unnamed prompts fail fast."""
+    ai = Genkit()
+    schema = {'type': 'object', 'properties': {'name': {'type': 'string'}}}
+    ai.define_prompt(name='greet', input_schema=schema, prompt='Hello {{name}}')
+
+    first = await ai.prompt('greet').describe()
+    assert first.input_schema is not None
+    first.input_schema['mutated'] = True
+
+    second = await ai.prompt('greet').describe()
+    assert second.input_schema == {'type': 'object', 'properties': {'name': {'type': 'string'}}}
+
+    unnamed = ai.define_prompt(prompt='No name')
+    with pytest.raises(GenkitError) as exc:
+        await unnamed.describe()
+    assert exc.value.status == 'FAILED_PRECONDITION'
+
+
+@pytest.mark.asyncio
+async def test_prompt_describe_resolves_namespaced_prompt() -> None:
+    """`Prompt.describe()` honors `ns` when looking up a namespaced prompt."""
+    ai = Genkit()
+    p = ai.define_prompt(name='myns/greet', description='Namespaced hello.', prompt='Hi')
+    namespaced_handle = Prompt(ai, name='greet', ns='myns')
+
+    assert (await namespaced_handle.describe()).name == p.name == 'myns/greet'
+    assert (await namespaced_handle.describe()).description == 'Namespaced hello.'
+
+
 def test_define_value_then_lookup_value_returns_it() -> None:
     """A value stored with `ai.define_value(...)` comes back from `ai.lookup_value(...)` for the same kind and name."""
     ai = Genkit()

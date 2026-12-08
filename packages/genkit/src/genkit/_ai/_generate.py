@@ -625,7 +625,7 @@ async def dispatch_tool(
 
 
 async def expand_wildcard_tools(registry: Registry, tool_names: list[str]) -> list[str]:
-    """Bind ``provider:tool/…`` selectors to ``/tool/<name>`` catalog keys.
+    """Bind ``provider:tool/…`` selectors to ``/tool.v2/<name>`` catalog keys.
 
     People write ``mcp:tool/echo`` or ``mcp:tool/*``. We resolve the ``tool``
     bucket, register each Action on ``registry`` (the generate child), and
@@ -2734,7 +2734,7 @@ def interrupt_request_part(trp: Part, intr: Interrupt) -> Part:
 async def resolve_tool(registry: Registry, tool_ref: str | Tool) -> Action:
     """Resolve a tool already on the registry.
 
-    Catalog keys (``/tool.v2/name``, ``/tool/name``) and bare registered
+    Catalog keys (``/tool.v2/name``) and bare registered
     names. A bare name prefers the ``tool.v2`` action and falls back to
     ``tool`` for actions registered by other code. DAP selectors
     (``mcp:tool/echo``) are bound in expand, not here.

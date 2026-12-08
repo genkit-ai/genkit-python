@@ -29,6 +29,7 @@ from genkit_openai._google_cloud import MODEL_GARDEN_NAME, GoogleCloud, GoogleCl
 from genkit_openai._models._handler import OpenAIModelHandler
 from genkit_openai._models._mistral import is_mistral
 from genkit_openai._models._model import OpenAIModel
+from genkit_openai._models._transport import drop_responses_options
 from genkit_openai._openai_plugin import (
     ApiKey,
     _build_compatible_client,
@@ -305,7 +306,9 @@ class OpenAICompatible(Plugin):
             model = OpenAIModel(model_id, client, supports=info.supports, mistral=is_mistral(client))
             return await OpenAIModelHandler(model).generate(request, ctx)
 
-        return Model(f'{self.name}/{model_id}', _generate, config_schema=OpenAIConfig, info=info)
+        action = Model(f'{self.name}/{model_id}', _generate, config_schema=OpenAIConfig, info=info)
+        drop_responses_options(action)
+        return action
 
     def _embedder_action(self, model_id: str) -> Action:
         async def _embed(request: EmbedRequest, ctx: EmbedContext) -> EmbedResponse:

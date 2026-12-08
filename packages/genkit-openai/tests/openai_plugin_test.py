@@ -100,7 +100,7 @@ async def test_openai_plugin_resolve_action(kind: ActionKind, name: str) -> None
 GPT_6_ASTRA_SUPPORTS = {
     'multiturn': True,
     'media': True,
-    'tools': False,
+    'tools': True,
     'systemRole': True,
     'output': ['json', 'text'],
     'constrained': 'all',
@@ -108,14 +108,14 @@ GPT_6_ASTRA_SUPPORTS = {
 
 
 def test_gpt_6_astra_catalog_entry() -> None:
-    """gpt-6-astra is a catalog entry with media, system role, and json, but no tools."""
+    """gpt-6-astra advertises tools: the Responses API takes them, and the chat path refuses them itself."""
     info = SUPPORTED_OPENAI_MODELS['gpt-6-astra']
 
     assert info.label == 'OpenAI - gpt-6-astra'
     assert info.supports == ModelSupports(
         multiturn=True,
         media=True,
-        tools=False,
+        tools=True,
         system_role=True,
         output=['json', 'text'],
         constrained=ConstrainedSupport.ALL,
@@ -212,13 +212,13 @@ async def test_shut_down_chat_id_resolves_by_name_with_generic_info(model: str) 
         ('gpt-6-sol', True),
         ('gpt-6-luna', True),
         ('gpt-6.1-terra', True),
-        # Chat Completions has no function tools for these; they need Responses.
-        ('gpt-6-astra', False),
-        ('gpt-6.1-sol', False),
+        # Tools on Responses only; the chat path refuses them before the request.
+        ('gpt-6-astra', True),
+        ('gpt-6.1-sol', True),
     ],
 )
 def test_new_chat_models_declare_chat_completions_tool_support(model: KnownGpt, tools: bool) -> None:
-    """New GPT-5.x and GPT-6 entries say whether Chat Completions takes function tools for them."""
+    """New GPT-5.x and GPT-6 entries say whether OpenAI takes function tools for them."""
     supports = SUPPORTED_OPENAI_MODELS[model].supports
     assert supports is not None
     assert supports.tools is tools
@@ -254,6 +254,10 @@ def test_catalog_stages_match_announced_shutdowns() -> None:
         'gpt-6-luna': None,
         'gpt-6.1-sol': None,
         'gpt-6.1-terra': None,
+        'gpt-5.2-pro': None,
+        'gpt-5.4-pro': None,
+        'gpt-5.5-pro': None,
+        'gpt-5.3-codex': deprecated,
     }
 
 
@@ -362,7 +366,7 @@ def test_catalog_output_names_are_known_formats(catalog: dict[str, Any]) -> None
 
 
 @pytest.mark.asyncio
-async def test_gpt_6_astra_registered_without_tools() -> None:
+async def test_gpt_6_astra_registered_with_tools() -> None:
     """init() and resolve() both register gpt-6-astra with the catalog supports."""
     plugin = OpenAI(api_key='test-key')
 
@@ -550,14 +554,14 @@ async def test_openai_plugin_list_actions() -> None:
     # list_actions is cached after the first API fetch.
     assert mock_client.models.list.call_count == 1
 
-    # Ids Chat Completions does not serve are dropped from the listing.
+    # Ids this plugin can't serve are dropped; Responses-only ids are listed.
     listed = {action.name for action in actions}
-    assert 'openai/codex-mini-latest' not in listed
+    assert 'openai/codex-mini-latest' in listed
+    assert 'openai/o3-pro' in listed
     assert 'openai/babbage-002' not in listed
     assert 'openai/davinci-002' not in listed
-    assert 'openai/o3-pro' not in listed
     assert 'openai/o4-mini-deep-research-2025-06-26' not in listed
-    assert len(actions) == len(entries) - 5
+    assert len(actions) == len(entries) - 3
     assert actions[0].name == 'openai/gpt-4-0613'
     assert actions[-1].name == 'openai/text-embedding-ada-002'
 

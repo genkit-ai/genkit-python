@@ -205,7 +205,8 @@ class OpenAIConfig(ModelConfig):
             See: https://platform.openai.com/docs/api-reference/chat/create#chat-create-service_tier
 
         store: Store completion for distillation/evals. On Responses, unset
-            sends ``false`` (history is replayed from the messages).
+            sends ``false`` (history is replayed from the messages), or
+            ``true`` with ``previous_response_id``.
             See: https://platform.openai.com/docs/api-reference/chat/create#chat-create-store
 
         metadata: Key-value pairs for the object (up to 16).
@@ -233,8 +234,13 @@ class OpenAIConfig(ModelConfig):
             ``'responses'`` for models OpenAI serves only there, else
             ``'chat_completions'``. Only ``OpenAI()`` serves ``'responses'``.
 
-        previous_response_id: Responses only. Not supported yet on the
-            Responses transport: setting it raises ``UNIMPLEMENTED``.
+        previous_response_id: Responses only. Continue a stored response. When
+            a model message in the history has this ``responseId``, the request
+            chains on the newest model message from a stored response after
+            it, else on that message, so a tool loop chains on: only the leading
+            system messages and the messages after the one it chains on are
+            sent. Otherwise this id is used and all messages are sent.
+            See: https://platform.openai.com/docs/api-reference/responses/create#responses-create-previous_response_id
 
         reasoning_summary: Responses only. Ask for reasoning summaries
             ('auto', 'concise', 'detailed'), returned as reasoning parts.
@@ -243,8 +249,10 @@ class OpenAIConfig(ModelConfig):
         strict: Responses only. Whether the output schema is enforced
             strictly (``text.format.strict``). Defaults to true.
 
-        tools: Responses only. Not supported yet on the Responses transport:
-            setting it raises ``UNIMPLEMENTED``.
+        tools: Responses only. OpenAI built-in tools as raw tool objects, such
+            as ``[{'type': 'web_search'}]``, sent after the Genkit tools.
+            Function tools are Genkit tools: pass them to ``generate(tools=...)``.
+            See: https://platform.openai.com/docs/guides/tools
 
         extra: Request body fields this class doesn't declare, such as a
             field a newer API version or an OpenAI-compatible server added.

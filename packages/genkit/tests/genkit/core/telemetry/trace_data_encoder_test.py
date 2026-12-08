@@ -93,9 +93,7 @@ def dev_ui_heading(span: dict[str, Any]) -> str:
     if exception.get('exception.message'):
         return str(exception['exception.message'])
     attrs = span['attributes']
-    interrupted = attrs.get('genkit:metadata:subtype') in ('tool', 'tool.v2') and bool(
-        attrs.get('genkit:metadata:interrupt')
-    )
+    interrupted = attrs.get('genkit:metadata:subtype') == 'tool.v2' and bool(attrs.get('genkit:metadata:interrupt'))
     return 'Interrupted' if interrupted else 'Error'
 
 

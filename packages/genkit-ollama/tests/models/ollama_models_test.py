@@ -1268,8 +1268,10 @@ class TestBuildChatMessagesWithMultipartTools(unittest.IsolatedAsyncioTestCase):
             ]
         )
         # Confirm Part.from_tool_response stored camelCase wire dicts.
-        assert request.messages[0].content[0].tool_response is not None
-        assert isinstance(request.messages[0].content[0].tool_response.content[1], dict)  # type: ignore[index]
+        tool_response = request.messages[0].content[0].tool_response
+        assert tool_response is not None
+        assert tool_response.content is not None
+        assert isinstance(tool_response.content[1], dict)
 
         messages = await OllamaModel.build_chat_messages(request)
 
@@ -1642,6 +1644,38 @@ class TestBuildChatMessagesWithMultipartTools(unittest.IsolatedAsyncioTestCase):
             'done\n\n'
             '[image/png content omitted: not supported by the model]\n\n'
             '[image/jpeg content omitted: not supported by the model]'
+        )
+
+    async def test_non_ascii_base64_and_malformed_urls_degrade_to_omission_notes(self) -> None:
+        """Non-ASCII base64, invalid HTTP ports, and malformed bracketed hostnames degrade to omission notes."""
+        request = ModelRequest(
+            messages=[
+                Message(
+                    role=Role.TOOL,
+                    content=[
+                        Part.from_tool_response(
+                            name='fetch_bad_media',
+                            output='done',
+                            content=[
+                                Part.from_media('data:image/png;base64,éééé', content_type='image/png'),
+                                Part.from_media('http://example.com:abc/a.png', content_type='image/png'),
+                                Part.from_media('http://[invalid/a.png'),
+                            ],
+                        )
+                    ],
+                )
+            ]
+        )
+
+        messages = await OllamaModel.build_chat_messages(request)
+
+        assert len(messages) == 1
+        assert messages[0].role == 'tool'
+        assert messages[0].content == (
+            'done\n\n'
+            '[image/png content omitted: not supported by the model]\n\n'
+            '[image/png content omitted: not supported by the model]\n\n'
+            '[media content omitted: not supported by the model]'
         )
 
     async def test_data_url_charset_decoding_and_implicit_text_plain_header(self) -> None:

@@ -213,7 +213,11 @@ def _media_content_type(url: str, content_type: str | None) -> str:
         if first and '=' not in first:
             return first
         return 'text/plain'
-    guessed, _ = mimetypes.guess_type(urlsplit(url).path, strict=False)
+    try:
+        path = urlsplit(url).path
+    except ValueError:
+        return ''
+    guessed, _ = mimetypes.guess_type(path, strict=False)
     return guessed.lower() if guessed else ''
 
 
@@ -961,7 +965,7 @@ class OllamaModel:
             image_bytes: bytes | None
             try:
                 image_bytes = await cls._resolve_image(url)
-            except (GenkitError, httpx.HTTPError):
+            except (GenkitError, httpx.HTTPError, httpx.InvalidURL, ValueError):
                 image_bytes = None
             if image_bytes:
                 tool_images.append(ollama_api.Image(value=image_bytes))

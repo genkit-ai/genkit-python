@@ -1220,6 +1220,51 @@ class TestMultipartToolResponseToOpenAI:
         result = MessageConverter.to_openai(message)
         assert result == [{'role': 'tool', 'tool_call_id': 'call_1', 'content': 'null\nnull'}]
 
+    def test_empty_string_output_with_content_omits_leading_newline(self) -> None:
+        """output='' with non-empty content does not prepend a blank line, and alone returns ''."""
+        with_content = Message(
+            role=Role.TOOL,
+            content=[
+                Part(
+                    tool_response=ToolResponse(
+                        ref='call_1',
+                        name='describe',
+                        output='',
+                        content=[Part.from_text('hi')],
+                    )
+                )
+            ],
+        )
+        assert MessageConverter.to_openai(with_content) == [{'role': 'tool', 'tool_call_id': 'call_1', 'content': 'hi'}]
+
+        empty_only = Message(
+            role=Role.TOOL,
+            content=[Part(tool_response=ToolResponse(ref='call_2', name='noop', output=''))],
+        )
+        assert MessageConverter.to_openai(empty_only) == [{'role': 'tool', 'tool_call_id': 'call_2', 'content': ''}]
+
+    def test_image_jpg_data_url_normalizes_to_image_jpeg(self) -> None:
+        """Non-standard image/jpg data URLs normalize to image/jpeg for OpenAI."""
+        message = Message(
+            role=Role.TOOL,
+            content=[
+                Part(
+                    tool_response=ToolResponse(
+                        ref='call_1',
+                        name='photo',
+                        output=None,
+                        content=[Part.from_media('data:image/jpg;base64,/9j/4AAQ')],
+                    )
+                )
+            ],
+        )
+
+        result = MessageConverter.to_openai(message)
+        assert [m['role'] for m in result] == ['tool', 'user']
+        assert result[1]['content'][1:] == [
+            {'type': 'image_url', 'image_url': {'url': 'data:image/jpeg;base64,/9j/4AAQ'}}
+        ]
+
 
 def test_reraise_openai_error_marks_503_unavailable() -> None:
     """A provider 503 must stay retryable, not collapse to INTERNAL."""

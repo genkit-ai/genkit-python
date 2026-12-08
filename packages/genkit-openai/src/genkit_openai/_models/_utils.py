@@ -772,7 +772,8 @@ def _convert_tool_response(
 
     if tool_response.output is not None:
         if isinstance(tool_response.output, str):
-            text_segments.append(tool_response.output)
+            if tool_response.output:
+                text_segments.append(tool_response.output)
         else:
             text_segments.append(json.dumps(tool_response.output, default=str))
 
@@ -832,9 +833,10 @@ def _convert_tool_response(
                 if is_data_url:
                     data_url = _parse_data_url(url)
                     if data_url is not None and data_url.is_base64 and data_url.raw_payload:
+                        image_mime = 'image/jpeg' if content_type == 'image/jpg' else content_type
                         media_blocks.append({
                             'type': 'image_url',
-                            'image_url': {'url': f'data:{content_type};base64,{data_url.raw_payload}'},
+                            'image_url': {'url': f'data:{image_mime};base64,{data_url.raw_payload}'},
                         })
                         continue
                 elif is_http_url:

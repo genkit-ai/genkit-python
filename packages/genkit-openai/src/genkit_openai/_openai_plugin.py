@@ -81,10 +81,20 @@ from genkit_openai._models._mistral import (
 )
 from genkit_openai._models._model import OpenAIModel
 from genkit_openai._models._model_info import (
+    GPT_REASONING_MODEL_SUPPORTS,
     SUPPORTED_EMBEDDING_MODELS,
     SUPPORTED_OPENAI_MODELS,
     KnownGpt,
     get_default_openai_model_info,
+)
+from genkit_openai._models._responses import OpenAIResponsesModel
+from genkit_openai._models._transport import (
+    TRANSPORTS,
+    Transport,
+    check_chat_completions_tools,
+    drop_responses_options,
+    is_responses_only,
+    resolve_transport,
 )
 from genkit_openai._models._utils import _base_id, reraise_openai_error
 from genkit_openai._secrets import context_api_key
@@ -364,13 +374,12 @@ _OPENAI_UNSUPPORTED_MODEL_PATTERN = re.compile(
     r'|^gpt-oss-|(^|-)audio(-|$)|^computer-use|deep-research'
 )
 _LISTED_EXCEPTIONS = frozenset({'gpt-6-cyber'})
-_OPENAI_HOST = 'api.openai.com'
+_OPENAI_HOSTS = frozenset({'api.openai.com', 'eu.api.openai.com', 'us.api.openai.com'})
 
 
 def _is_openai_host(host: str) -> bool:
-    """Report whether a base URL host is OpenAI's API, including regional hosts such as ``eu.api.openai.com``."""
-    host = host.rstrip('.')
-    return host == _OPENAI_HOST or host.endswith(f'.{_OPENAI_HOST}')
+    """Report whether a base URL host is OpenAI's API: ``api.openai.com`` or its ``eu`` or ``us`` regional host."""
+    return host.rstrip('.') in _OPENAI_HOSTS
 
 
 def _is_known_unsupported(name: str, *, on_openai: bool) -> bool:
@@ -378,7 +387,7 @@ def _is_known_unsupported(name: str, *, on_openai: bool) -> bool:
     name = _base_id(name)
     if _NON_CHAT_COMPLETIONS_PATTERN.search(name):
         return True
-    if not on_openai or _undated(name) in _LISTED_EXCEPTIONS:
+    if not on_openai or _undated(name) in _LISTED_EXCEPTIONS or is_responses_only(name):
         return False
     return _OPENAI_UNSUPPORTED_MODEL_PATTERN.search(name) is not None
 
@@ -489,8 +498,14 @@ def _chat_model_info(name: str) -> ModelInfo:
     """The ModelInfo for a chat model id, or generic info for an id the plugin does not know.
 
     A dated snapshot takes its catalog alias's info and stage, without constrained output, unless it is shut down.
+    A Responses-only id outside the catalog gets the reasoning-model supports, also without constrained output.
     """
-    return _known_chat_model_info(name) or get_default_openai_model_info(name)
+    if info := _known_chat_model_info(name):
+        return info
+    if is_responses_only(name):
+        supports = GPT_REASONING_MODEL_SUPPORTS.model_copy(update={'constrained': None})
+        return ModelInfo(label=f'OpenAI - {name}', supports=supports)
+    return get_default_openai_model_info(name)
 
 
 def default_openai_metadata(name: str) -> dict[str, Any]:
@@ -542,6 +557,29 @@ class OpenAI(Plugin):
             )
         return ModelRef(name=f'openai/{local}', config_schema=OpenAIConfig, config=config)
 
+    @classmethod
+    def responses_model(cls, name: KnownGpt | str, *, config: OpenAIConfig | None = None) -> ModelRef[OpenAIConfig]:
+        """Typed ref for an OpenAI chat model served over the Responses API, e.g. ``OpenAI.responses_model('gpt-5.5')``.
+
+        The same as ``OpenAI.gpt(name, config=OpenAIConfig(transport='responses', ...))``.
+        A request's own ``config={'transport': 'chat_completions'}`` still wins.
+
+        Raises:
+            GenkitError: INVALID_ARGUMENT for a name ``gpt()`` rejects, or a
+                ``config`` that sets ``transport='chat_completions'``.
+        """
+        ref = cls.gpt(name, config=config)
+        if config is not None and config.transport == 'chat_completions':
+            raise GenkitError(
+                status='INVALID_ARGUMENT',
+                message=(
+                    "OpenAI.responses_model got config transport='chat_completions'; "
+                    'use OpenAI.gpt() for Chat Completions.'
+                ),
+            )
+        pinned = (config or OpenAIConfig()).model_copy(update={'transport': 'responses'})
+        return ModelRef(name=ref.name, config_schema=OpenAIConfig, config=pinned)
+
     def __init__(
         self,
         *,
@@ -549,6 +587,7 @@ class OpenAI(Plugin):
         base_url: str | None = None,
         client_options: Mapping[str, Any] | None = None,
         provider: Literal['mistral'] | None = None,
+        transport: Transport | None = None,
     ) -> None:
         """Initializes the OpenAI plugin.
 
@@ -570,14 +609,24 @@ class OpenAI(Plugin):
                 actions are ``mistral/<id>``, it registers Mistral's catalog
                 instead of OpenAI's, and it can sit beside an ``OpenAI()``.
                 ``Mistral()`` is the same plugin.
+            transport: The OpenAI API for every chat model of this plugin:
+                ``'chat_completions'`` or ``'responses'``. A request's
+                ``config={'transport': ...}`` wins. Unset, models OpenAI
+                serves only on the Responses API use it, and the rest use
+                Chat Completions.
 
         Raises:
             TypeError: If ``client_options`` has a key ``AsyncOpenAI`` doesn't
                 take, or repeats ``api_key`` or ``base_url``.
-            ValueError: If ``provider`` is not ``'mistral'`` or None.
+            ValueError: If ``provider`` is not ``'mistral'`` or None, or
+                ``transport`` is not one of the two APIs or is
+                ``'responses'`` for a Mistral target.
         """
         if provider not in (None, 'mistral'):
             raise ValueError(f"OpenAI got provider={provider!r}; the only provider it knows is 'mistral'")
+        if transport is not None and transport not in TRANSPORTS:
+            raise ValueError(f"OpenAI got transport={transport!r}; use 'chat_completions' or 'responses'")
+        self._transport: Transport | None = transport
         self._provider = provider
         options = _client_kwargs(api_key=api_key, base_url=base_url, client_options=client_options)
         if provider == 'mistral' and options.get('base_url') is None:
@@ -588,6 +637,8 @@ class OpenAI(Plugin):
         # Mistral's models live under mistral/<id>, as in JS and Dart, so an
         # OpenAI plugin and a Mistral one don't clash.
         self.name = MISTRAL_NAMESPACE if self._targets_mistral() else 'openai'
+        if transport == 'responses' and self._targets_mistral():
+            raise ValueError("OpenAI got transport='responses' for a Mistral target; Mistral serves Chat Completions")
         self._plugin_api_key: str | None = options.get('api_key')
         self._tenant_headers, self._pins_authorization = _split_tenant_headers(options.get('default_headers'))
         self._list_actions_cache: list[Action] | None = None
@@ -802,6 +853,19 @@ class OpenAI(Plugin):
 
         async def _generate(request: ModelRequest[OpenAIConfig], ctx: ModelContext) -> ModelResponse:
             client = self._client_for_call(request, ctx)
+            if not self._uses_mistral_names(client):
+                config = OpenAIModel._normalize_config(request.config or {})
+                wire_model = config.model or config.version or name
+                on_openai = _is_openai_host(client.base_url.host)
+                transport = resolve_transport(
+                    requested=config.transport,
+                    plugin_default=self._transport,
+                    model=wire_model,
+                    on_openai=on_openai,
+                )
+                if transport == 'responses':
+                    return await OpenAIResponsesModel(name, client, supports=info.supports).generate(request, ctx)
+                check_chat_completions_tools(model=wire_model, request=request, on_openai=on_openai)
             openai_model = OpenAIModelHandler(
                 OpenAIModel(
                     name,
@@ -814,12 +878,15 @@ class OpenAI(Plugin):
             )
             return await openai_model.generate(request, ctx)
 
-        return Model(
+        action = Model(
             self._action_name(name),
             _generate,
             config_schema=OpenAIConfig,
             info=info,
         )
+        if self._targets_mistral():
+            drop_responses_options(action)
+        return action
 
     def _create_multimodal_action(
         self,
@@ -1009,6 +1076,14 @@ class Mistral(OpenAI):
         raise GenkitError(
             status='INVALID_ARGUMENT',
             message=f"Mistral.gpt names OpenAI's models; use Mistral.model({name!r}) for mistral/{name}.",
+        )
+
+    @classmethod
+    def responses_model(cls, name: KnownGpt | str, *, config: OpenAIConfig | None = None) -> ModelRef[OpenAIConfig]:
+        """Not for Mistral: Mistral serves Chat Completions only. Use :meth:`model`."""
+        raise GenkitError(
+            status='INVALID_ARGUMENT',
+            message=f'Mistral serves Chat Completions only; use Mistral.model({name!r}) for mistral/{name}.',
         )
 
 

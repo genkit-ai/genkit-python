@@ -28,6 +28,7 @@ from genkit_openai._models._output_root import (
     unwrap_output_text,
     wrap_schema_root,
 )
+from genkit_openai._models._transport import RESPONSES_ONLY_FIELDS, check_chat_completions_config
 from genkit_openai._models._utils import (
     OPENAI_CALL_ERRORS,
     DictMessageAdapter,
@@ -55,8 +56,17 @@ logger = get_logger(__name__)
 # Genkit common fields that are not chat.completions.create() kwargs.
 # version becomes the wire model id; stop_sequences becomes stop; extra
 # becomes extra_body; max_output_tokens becomes max_tokens or
-# max_completion_tokens, per model.
-_GENKIT_ONLY = frozenset({'top_k', 'version', 'max_output_tokens', 'stop_sequences', 'extra'})
+# max_completion_tokens, per model. The Responses-only fields are rejected
+# before this.
+_GENKIT_ONLY = frozenset({
+    'top_k',
+    'version',
+    'max_output_tokens',
+    'stop_sequences',
+    'extra',
+    'transport',
+    *RESPONSES_ONLY_FIELDS,
+})
 
 # Body fields Genkit builds from the request. `extra` can't set them: the
 # schema can't see inside the passthrough, and overwriting them silently would
@@ -706,6 +716,7 @@ class OpenAIModel:
             config = (
                 request.config if isinstance(request.config, OpenAIConfig) else self._normalize_config(request.config)
             )
+            check_chat_completions_config(config)
             top_k = config.top_k
             if config.reasoning_effort == ReasoningEffort.MAX and not self._mistral:
                 raise GenkitError(

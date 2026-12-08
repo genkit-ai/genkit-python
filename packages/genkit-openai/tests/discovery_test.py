@@ -67,8 +67,8 @@ _HIDDEN_ON_EVERY_HOST = [
 ]
 _HIDDEN_ON_OPENAI = [
     'gpt-oss-120b',
-    'gpt-5-codex',
-    'o3-pro',
+    'gpt-6-rosalind',
+    'o3-deep-research',
     'qwen-audio-turbo',
     'perplexity/sonar-deep-research',
     'dall-e-3',
@@ -96,6 +96,7 @@ _LISTED_ON_EVERY_HOST = [
         ('https://API.OPENAI.COM/v1', True),
         ('https://us.api.openai.com/v1', True),
         ('https://eu.api.openai.com/v1', True),
+        ('https://gateway.api.openai.com/v1', False),
         ('https://compatible.example/v1', False),
         ('http://localhost:8000/v1', False),
         ('https://api.openai.com.proxy.example/v1', False),
@@ -232,6 +233,6 @@ async def test_image_ids_with_announced_shutdown_are_listed_as_deprecated(model_
 @pytest.mark.asyncio
 @pytest.mark.parametrize('model_id', sorted(set(_CHAT) - _UNCATALOGED_CHAT_IDS))
 async def test_listed_chat_models_declare_tool_support(model_id: str) -> None:
-    """supports.tools is false only where Chat Completions rejects function tools."""
+    """supports.tools is false only where neither OpenAI API takes function tools."""
     supports = _model_meta((await _listed())[model_id])['supports']
     assert supports['tools'] is (model_id not in _NO_TOOLS)

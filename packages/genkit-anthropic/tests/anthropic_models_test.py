@@ -2062,7 +2062,7 @@ class TestMultipartToolResponse:
         assert blocks[2]['content'] == [{'type': 'text', 'text': '0'}]
 
     def test_empty_output_and_empty_content(self) -> None:
-        """When both output is None and content is absent/empty, emit an empty text block."""
+        """When both output is None and content is absent/empty, emit an empty string."""
         model = self._model()
         messages = [
             Message(
@@ -2075,8 +2075,8 @@ class TestMultipartToolResponse:
         ]
 
         blocks = model._to_anthropic_messages(messages)[0]['content']
-        assert blocks[0]['content'] == [{'type': 'text', 'text': ''}]
-        assert blocks[1]['content'] == [{'type': 'text', 'text': ''}]
+        assert blocks[0]['content'] == ''
+        assert blocks[1]['content'] == ''
 
     def test_multipart_content_with_part_objects_omits_none_output(self) -> None:
         """Part objects in ToolResponse.content deliver native image/document/text blocks and omit None output."""
@@ -2287,16 +2287,16 @@ class TestMultipartToolResponse:
     @pytest.mark.parametrize(
         ('metadata', 'expect_error'),
         [
-            ({'mcp': {'isError': True}}, True),
             ({'isError': True}, True),
             ({'is_error': True}, True),
+            ({'mcp': {'isError': True}}, False),
             ({'mcp': {'isError': False}}, False),
             ({'isError': False}, False),
             (None, False),
         ],
     )
     def test_is_error_metadata_forwarding(self, metadata: dict[str, Any] | None, expect_error: bool) -> None:
-        """is_error is forwarded only when MCP or top-level error metadata is truthy."""
+        """is_error is forwarded only when top-level error metadata is truthy."""
         model = self._model()
         messages = [
             Message(
@@ -2359,6 +2359,7 @@ class TestMultipartToolResponse:
                             output=None,
                             content=[
                                 Part.from_media('https://example.com/report.pdf?download=1'),
+                                Part.from_media('https://example.com/report.pdf.gz'),
                                 Part.from_media('https://example.com/clip.mp4'),
                                 Part.from_media('https://example.com/icon.svg'),
                                 Part.from_media('https://example.com/cdn/asset-123'),
@@ -2372,6 +2373,7 @@ class TestMultipartToolResponse:
         blocks = model._to_anthropic_messages(messages)[0]['content']
         assert blocks[0]['content'] == [
             {'type': 'document', 'source': {'type': 'url', 'url': 'https://example.com/report.pdf?download=1'}},
+            {'type': 'text', 'text': '[application/gzip content omitted: not supported by the model]'},
             {'type': 'text', 'text': '[video/mp4 content omitted: not supported by the model]'},
             {'type': 'text', 'text': '[image/svg+xml content omitted: not supported by the model]'},
             {'type': 'image', 'source': {'type': 'url', 'url': 'https://example.com/cdn/asset-123'}},
@@ -2436,8 +2438,8 @@ class TestMultipartToolResponse:
             {'type': 'text', 'text': '{"vendor": "acme", "ok": true}'},
         ]
 
-    def test_empty_string_output_with_and_without_content(self) -> None:
-        """Empty string output is preserved both standalone and alongside multipart content."""
+    def test_empty_text_blocks_skipped_and_collapse_to_empty_string(self) -> None:
+        """Empty text outputs, Part.from_text(''), and empty text/* data URLs are omitted from block lists."""
         model = self._model()
         messages = [
             Message(
@@ -2452,10 +2454,37 @@ class TestMultipartToolResponse:
                             content=[Part.from_text('extra')],
                         )
                     ),
+                    Part(
+                        tool_response=ToolResponse(
+                            ref='toolu_empty_parts_only',
+                            name='noop',
+                            output=None,
+                            content=[
+                                Part.from_text(''),
+                                {'media': {'url': 'data:text/plain,'}},
+                                {'media': {'url': 'data:text/plain;base64,'}},
+                            ],
+                        )
+                    ),
+                    Part(
+                        tool_response=ToolResponse(
+                            ref='toolu_empty_parts_mixed',
+                            name='noop',
+                            output=None,
+                            content=[
+                                Part.from_text(''),
+                                {'media': {'url': 'data:text/plain,'}},
+                                Part.from_text('kept'),
+                                {'media': {'url': 'data:text/plain;base64,'}},
+                            ],
+                        )
+                    ),
                 ],
             )
         ]
 
         blocks = model._to_anthropic_messages(messages)[0]['content']
-        assert blocks[0]['content'] == [{'type': 'text', 'text': ''}]
-        assert blocks[1]['content'] == [{'type': 'text', 'text': ''}, {'type': 'text', 'text': 'extra'}]
+        assert blocks[0]['content'] == ''
+        assert blocks[1]['content'] == [{'type': 'text', 'text': 'extra'}]
+        assert blocks[2]['content'] == ''
+        assert blocks[3]['content'] == [{'type': 'text', 'text': 'kept'}]

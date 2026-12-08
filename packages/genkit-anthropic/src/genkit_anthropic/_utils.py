@@ -373,10 +373,7 @@ def is_tool_response_error(part: Part) -> bool:
     metadata = part.metadata
     if not isinstance(metadata, dict):
         return False
-    if metadata.get('isError') or metadata.get('is_error'):
-        return True
-    mcp_meta = metadata.get('mcp')
-    return isinstance(mcp_meta, dict) and bool(mcp_meta.get('isError') or mcp_meta.get('is_error'))
+    return bool(metadata.get('isError') or metadata.get('is_error'))
 
 
 def to_anthropic_tool_result_part(item: object) -> dict[str, Any]:
@@ -448,7 +445,13 @@ def to_anthropic_tool_result_part(item: object) -> dict[str, Any]:
         if _is_http_url(url):
             mime = explicit_mime
             if not mime:
-                guessed, _ = mimetypes.guess_type(urllib.parse.urlsplit(url).path, strict=False)
+                try:
+                    path = urllib.parse.urlsplit(url).path
+                except ValueError:
+                    return _omitted_media_block('')
+                guessed, encoding = mimetypes.guess_type(path, strict=False)
+                if encoding:
+                    return _omitted_media_block(f'application/{encoding}')
                 mime = guessed.lower() if guessed else ''
             if mime == PDF_MIME_TYPE:
                 return {'type': 'document', 'source': {'type': 'url', 'url': url}}
@@ -470,16 +473,21 @@ def to_anthropic_tool_result_part(item: object) -> dict[str, Any]:
     return {'type': 'text', 'text': _serialize_tool_value(part.model_dump(exclude_none=True, by_alias=True))}
 
 
-def to_anthropic_tool_result_content(tool_response: ToolResponse) -> list[dict[str, Any]]:
-    """Build the ``content`` block list for an Anthropic ``tool_result`` block."""
+def to_anthropic_tool_result_content(tool_response: ToolResponse) -> str | list[dict[str, Any]]:
+    """Build the ``content`` payload for an Anthropic ``tool_result`` block."""
     blocks: list[dict[str, Any]] = []
     if tool_response.output is not None:
-        blocks.append({'type': 'text', 'text': _serialize_tool_value(tool_response.output)})
+        text = _serialize_tool_value(tool_response.output)
+        if text:
+            blocks.append({'type': 'text', 'text': text})
     if tool_response.content:
         for item in tool_response.content:
-            blocks.append(to_anthropic_tool_result_part(item))
+            block = to_anthropic_tool_result_part(item)
+            if block['type'] == 'text' and not block['text']:
+                continue
+            blocks.append(block)
     if not blocks:
-        return [{'type': 'text', 'text': ''}]
+        return ''
     return blocks
 
 

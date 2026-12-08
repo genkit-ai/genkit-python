@@ -69,9 +69,7 @@ def _sparse_skill(skill_dir: Path, size: int) -> None:
 
 async def _use_skill(skills: Skills, ctx: MiddlewareContext, name: str) -> str:
     (tool,) = skills.tools(ctx)
-    res = await tool({'skill_name': name})
-    assert isinstance(res.output, str)
-    return res.output
+    return await tool({'skill_name': name})
 
 
 # ---------------------------------------------------------------------------
@@ -166,8 +164,7 @@ async def test_skill_file_swapped_for_symlink_after_scan_is_not_read(
     skill_md.unlink()
     skill_md.symlink_to(sandbox['canary'])
 
-    result = (await tool({'skill_name': 'allergy-check'})).output
-    assert isinstance(result, str)
+    result = await tool({'skill_name': 'allergy-check'})
     assert _CANARY not in result
 
 
@@ -188,11 +185,10 @@ async def test_read_time_failure_does_not_leak_host_path(
         raise ValueError(f'SKILL.md is not a regular file: {path}')
 
     monkeypatch.setattr(_skills, '_read_skill_file', swapped)
-    result = (await tool({'skill_name': 'allergy-check'})).output
+    result = await tool({'skill_name': 'allergy-check'})
 
     assert len(calls) == 1
     assert result == 'Failed to read skill "allergy-check".'
-    assert isinstance(result, str)
     assert str(sandbox['root']) not in result
 
 

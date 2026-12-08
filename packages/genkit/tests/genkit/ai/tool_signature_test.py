@@ -12,17 +12,7 @@ import pytest
 from pydantic import BaseModel
 from typing_extensions import TypedDict
 
-from genkit import (
-    FlowContext,
-    Genkit,
-    GenkitError,
-    Message,
-    ModelResponse,
-    MultipartToolResponse,
-    Part,
-    Tool,
-    ToolContext,
-)
+from genkit import FlowContext, Genkit, GenkitError, Message, ModelResponse, Part, Tool, ToolContext
 from genkit._core._schema import to_json_schema
 from genkit._core._typing import FinishReason, Role, ToolRequest
 from genkit.testing import ScriptedModel, define_scripted_model
@@ -519,7 +509,7 @@ async def test_tool_with_int_input_rejects_string_with_invalid_argument() -> Non
         await days_until('abc')
     assert exc.value.status == 'INVALID_ARGUMENT'
     assert days_until.input_schema == {'type': 'integer'}
-    assert await days_until(3) == MultipartToolResponse(output='3 days')
+    assert await days_until(3) == '3 days'
 
 
 @pytest.mark.asyncio
@@ -598,8 +588,8 @@ async def test_tool_with_default_input_called_without_input_gets_default() -> No
     async def weather(city: str = 'Paris') -> str:
         return f'Sunny in {city}'
 
-    assert await weather() == MultipartToolResponse(output='Sunny in Paris')
-    assert await weather('Rome') == MultipartToolResponse(output='Sunny in Rome')
+    assert await weather() == 'Sunny in Paris'
+    assert await weather('Rome') == 'Sunny in Rome'
 
 
 @pytest.mark.asyncio
@@ -633,7 +623,7 @@ async def test_await_tool_with_input_and_context_called_directly_returns_string(
 
     result = await weather(WeatherInput(city='Paris'))
 
-    assert result == MultipartToolResponse(output='22C in Paris (ToolContext)')
+    assert result == '22C in Paris (ToolContext)'
 
 
 @pytest.mark.asyncio

@@ -19,7 +19,7 @@
 from __future__ import annotations
 
 import inspect
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from types import UnionType
 from typing import Any, Generic, Union, cast, get_args, get_origin, overload
@@ -28,16 +28,16 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 from typing_extensions import TypeVar
 
 from genkit._core._action import (
+    NO_INPUT,
     Action,
     ActionContext,
     ActionKind,
-    CtxDefaultInputCoroFn,
+    ActionResponse,
     CtxDefaultInputFn,
     DefaultedAction,
-    DefaultInputCoroFn,
-    DefaultInputCtxCoroFn,
     DefaultInputCtxFn,
     DefaultInputFn,
+    StreamResponse,
     get_func_description,
     json_schema_for,
     resolve_type_hints,
@@ -161,7 +161,7 @@ class ToolContext(ActionContext[ChunkT]):
         async def list_allergies(guest: str, ctx: ToolContext) -> str:
             return f'{guest} ({user_id(ctx)}): shellfish'
 
-        (await list_allergies('Ana', context={'auth': {'uid': 'diner-42'}})).output
+        await list_allergies('Ana', context={'auth': {'uid': 'diner-42'}})
         # => 'Ana (diner-42): shellfish'
 
     On a restart after an interrupt, ``is_resumed()`` is ``True`` and
@@ -228,34 +228,26 @@ async def call_tool_fn(
     return await tool.params.call(func, raw_input, tool_ctx)
 
 
-class Tool(Action[InputT, MultipartToolResponse[OutputT], ChunkT, None], Generic[InputT, OutputT, ChunkT]):
-    """A tool the model can call: an :class:`~genkit._core._action.Action` of kind ``tool.v2``.
+class Tool(Action[InputT, Any, ChunkT, None], Generic[InputT, OutputT, ChunkT]):
+    """A tool the model can call: a single :class:`~genkit._core._action.Action` of kind ``tool.v2``.
 
-    ``await tool(x)`` returns a :class:`~genkit.MultipartToolResponse` envelope
-    carrying the structured ``output`` (parsed against the declared return type
-    ``T``) plus optional multipart ``content`` and ``metadata``. A plain
-    ``return value`` from the handler becomes ``MultipartToolResponse(output=value)``.
+    Every tool registers under ``/tool.v2/<name>`` (``ActionKind.TOOL_V2``).
 
-    The action manifest's ``output_schema`` (and ``tool.definition().output_schema``)
-    advertises the declared schema ``T``, not the envelope wrapper.
+    - Calling ``await tool(x)`` directly returns what the handler returns:
+      ``T`` for plain ``-> T`` handlers, and ``MultipartToolResponse[T]`` for
+      multipart handlers.
+    - Calling ``await tool.run(x)`` (used by ``generate()``, the Dev UI,
+      reflection, and generic tool runners) always returns
+      ``ActionResponse[MultipartToolResponse]`` carrying the wire envelope.
+    - The action manifest's ``output_schema`` (and ``tool.definition().output_schema``)
+      advertises the declared schema ``T``, not the envelope wrapper (``None``
+      for bare ``-> MultipartToolResponse``).
     """
 
     _declared_output_type: TypeAdapter[Any] | None
 
     # One overload per handler shape, same as ``ai.tool`` / ``define_tool``, so
     # ``Tool(place_order)`` infers ``Tool[Order, Receipt, Step]`` from the function.
-    # Each shape matches ``-> MultipartToolResponse[_O]`` before plain ``-> _O``
-    # so a multipart handler does not double-wrap ``OutputT``.
-    @overload
-    def __init__(
-        self: Tool[Any, _O, _C],
-        func: Callable[[ToolContext[_C], object], Coroutine[Any, Any, MultipartToolResponse[_O]]],
-        *,
-        name: str | None = None,
-        description: str | None = None,
-        input_schema: type[BaseModel] | dict[str, object] | None = None,
-    ) -> None: ...
-
     @overload
     def __init__(
         self: Tool[Any, _O, _C],
@@ -272,27 +264,7 @@ class Tool(Action[InputT, MultipartToolResponse[OutputT], ChunkT, None], Generic
     @overload
     def __init__(
         self: DefaultedTool[_I, _O, _C],
-        func: DefaultInputCtxCoroFn[ToolContext[_C], _I, MultipartToolResponse[_O]],
-        *,
-        name: str | None = None,
-        description: str | None = None,
-        input_schema: type[BaseModel] | dict[str, object] | None = None,
-    ) -> None: ...
-
-    @overload
-    def __init__(
-        self: DefaultedTool[_I, _O, _C],
         func: DefaultInputCtxFn[ToolContext[_C], _I, _O],
-        *,
-        name: str | None = None,
-        description: str | None = None,
-        input_schema: type[BaseModel] | dict[str, object] | None = None,
-    ) -> None: ...
-
-    @overload
-    def __init__(
-        self: Tool[_I, _O, _C],
-        func: Callable[[_I, ToolContext[_C]], Coroutine[Any, Any, MultipartToolResponse[_O]]],
         *,
         name: str | None = None,
         description: str | None = None,
@@ -312,27 +284,7 @@ class Tool(Action[InputT, MultipartToolResponse[OutputT], ChunkT, None], Generic
     @overload
     def __init__(
         self: DefaultedTool[_I, _O, _C],
-        func: CtxDefaultInputCoroFn[ToolContext[_C], _I, MultipartToolResponse[_O]],
-        *,
-        name: str | None = None,
-        description: str | None = None,
-        input_schema: type[BaseModel] | dict[str, object] | None = None,
-    ) -> None: ...
-
-    @overload
-    def __init__(
-        self: DefaultedTool[_I, _O, _C],
         func: CtxDefaultInputFn[ToolContext[_C], _I, _O],
-        *,
-        name: str | None = None,
-        description: str | None = None,
-        input_schema: type[BaseModel] | dict[str, object] | None = None,
-    ) -> None: ...
-
-    @overload
-    def __init__(
-        self: Tool[_I, _O, _C],
-        func: Callable[[ToolContext[_C], _I], Coroutine[Any, Any, MultipartToolResponse[_O]]],
         *,
         name: str | None = None,
         description: str | None = None,
@@ -352,27 +304,7 @@ class Tool(Action[InputT, MultipartToolResponse[OutputT], ChunkT, None], Generic
     @overload
     def __init__(
         self: Tool[Any, _O, Any],
-        func: Callable[[object], Coroutine[Any, Any, MultipartToolResponse[_O]]],
-        *,
-        name: str | None = None,
-        description: str | None = None,
-        input_schema: type[BaseModel] | dict[str, object] | None = None,
-    ) -> None: ...
-
-    @overload
-    def __init__(
-        self: Tool[Any, _O, Any],
         func: Callable[[object], Awaitable[_O]],
-        *,
-        name: str | None = None,
-        description: str | None = None,
-        input_schema: type[BaseModel] | dict[str, object] | None = None,
-    ) -> None: ...
-
-    @overload
-    def __init__(
-        self: Tool[None, _O, _C],
-        func: Callable[[ToolContext[_C]], Coroutine[Any, Any, MultipartToolResponse[_O]]],
         *,
         name: str | None = None,
         description: str | None = None,
@@ -392,16 +324,6 @@ class Tool(Action[InputT, MultipartToolResponse[OutputT], ChunkT, None], Generic
     @overload
     def __init__(
         self: DefaultedTool[_I, _O, Any],
-        func: DefaultInputCoroFn[_I, MultipartToolResponse[_O]],
-        *,
-        name: str | None = None,
-        description: str | None = None,
-        input_schema: type[BaseModel] | dict[str, object] | None = None,
-    ) -> None: ...
-
-    @overload
-    def __init__(
-        self: DefaultedTool[_I, _O, Any],
         func: DefaultInputFn[_I, _O],
         *,
         name: str | None = None,
@@ -412,27 +334,7 @@ class Tool(Action[InputT, MultipartToolResponse[OutputT], ChunkT, None], Generic
     @overload
     def __init__(
         self: Tool[_I, _O, Any],
-        func: Callable[[_I], Coroutine[Any, Any, MultipartToolResponse[_O]]],
-        *,
-        name: str | None = None,
-        description: str | None = None,
-        input_schema: type[BaseModel] | dict[str, object] | None = None,
-    ) -> None: ...
-
-    @overload
-    def __init__(
-        self: Tool[_I, _O, Any],
         func: Callable[[_I], Awaitable[_O]],
-        *,
-        name: str | None = None,
-        description: str | None = None,
-        input_schema: type[BaseModel] | dict[str, object] | None = None,
-    ) -> None: ...
-
-    @overload
-    def __init__(
-        self: Tool[None, _O, Any],
-        func: Callable[[], Coroutine[Any, Any, MultipartToolResponse[_O]]],
         *,
         name: str | None = None,
         description: str | None = None,
@@ -492,9 +394,8 @@ class Tool(Action[InputT, MultipartToolResponse[OutputT], ChunkT, None], Generic
             raise ValueError(f'Cannot infer a tool name from {func!r}; pass name= explicitly.')
         tool_description = get_func_description(func, description)
 
-        async def tool_fn(raw_input: object, ctx: ActionContext[Any]) -> MultipartToolResponse[OutputT]:
-            raw = await call_tool_fn(self, func, raw_input, ctx)
-            return cast(MultipartToolResponse[OutputT], raw)
+        async def tool_fn(raw_input: object, ctx: ActionContext[Any]) -> Any:  # noqa: ANN401
+            return await call_tool_fn(self, func, raw_input, ctx)
 
         super().__init__(
             kind=ActionKind.TOOL_V2,
@@ -556,7 +457,124 @@ class Tool(Action[InputT, MultipartToolResponse[OutputT], ChunkT, None], Generic
             output_schema=self.output_schema,
         )
 
-    def _wrap_response(self, value: object) -> MultipartToolResponse[OutputT]:
+    def _unwrap_response(self, envelope: MultipartToolResponse[Any]) -> OutputT:
+        """Return the wire envelope for multipart handlers, or the inner output for plain ones."""
+        if self._returns_envelope or envelope.content is not None or envelope.metadata is not None:
+            return cast(OutputT, envelope)
+        return cast(OutputT, envelope.output)
+
+    @overload
+    async def __call__(
+        self: Tool[None, OutputT, ChunkT],
+        input: None = None,
+        *,
+        context: dict[str, Any] | None = None,
+    ) -> OutputT: ...
+
+    @overload
+    async def __call__(
+        self,
+        input: InputT,
+        *,
+        context: dict[str, Any] | None = None,
+    ) -> OutputT: ...
+
+    async def __call__(
+        self: Tool[Any, OutputT, ChunkT],
+        input: InputT | None = NO_INPUT,
+        *,
+        context: dict[str, Any] | None = None,
+    ) -> OutputT:
+        """Call the tool directly, returning what the handler returns.
+
+        Plain ``-> T`` handlers return ``T``; multipart handlers return
+        ``MultipartToolResponse[T]``. Use ``tool.run(...)`` to always receive
+        the wire ``ActionResponse[MultipartToolResponse]`` envelope.
+        """
+        envelope = cast(MultipartToolResponse[Any], (await self._run(input, context=context)).response)
+        return self._unwrap_response(envelope)
+
+    @overload
+    async def run(
+        self: Tool[None, OutputT, ChunkT],
+        input: None = None,
+        *,
+        on_chunk: Callable[[ChunkT], None] | None = None,
+        context: dict[str, Any] | None = None,
+        telemetry_labels: dict[str, object] | None = None,
+        init: None = None,
+    ) -> ActionResponse[MultipartToolResponse[Any]]: ...
+
+    @overload
+    async def run(
+        self,
+        input: InputT,
+        *,
+        on_chunk: Callable[[ChunkT], None] | None = None,
+        context: dict[str, Any] | None = None,
+        telemetry_labels: dict[str, object] | None = None,
+        init: None = None,
+    ) -> ActionResponse[MultipartToolResponse[Any]]: ...
+
+    async def run(
+        self: Tool[Any, OutputT, ChunkT],
+        input: InputT | None = NO_INPUT,
+        *,
+        on_chunk: Callable[[ChunkT], None] | None = None,
+        context: dict[str, Any] | None = None,
+        telemetry_labels: dict[str, object] | None = None,
+        init: None = None,
+    ) -> ActionResponse[MultipartToolResponse[Any]]:
+        """Run the tool and return the wire ``ActionResponse[MultipartToolResponse]`` envelope.
+
+        Used by ``generate()``, the Dev UI, reflection, and generic tool runners.
+        Call ``await tool(...)`` directly to receive the handler's return value.
+        """
+        return await self._run(
+            input,
+            on_chunk=on_chunk,
+            context=context,
+            telemetry_labels=telemetry_labels,
+            init=init,
+        )
+
+    @overload
+    def stream(
+        self: Tool[None, OutputT, ChunkT],
+        input: None = None,
+        *,
+        context: dict[str, Any] | None = None,
+        telemetry_labels: dict[str, object] | None = None,
+        init: None = None,
+    ) -> StreamResponse[ChunkT, MultipartToolResponse[Any]]: ...
+
+    @overload
+    def stream(
+        self,
+        input: InputT,
+        *,
+        context: dict[str, Any] | None = None,
+        telemetry_labels: dict[str, object] | None = None,
+        init: None = None,
+    ) -> StreamResponse[ChunkT, MultipartToolResponse[Any]]: ...
+
+    def stream(
+        self: Tool[Any, OutputT, ChunkT],
+        input: InputT | None = NO_INPUT,
+        *,
+        context: dict[str, Any] | None = None,
+        telemetry_labels: dict[str, object] | None = None,
+        init: None = None,
+    ) -> StreamResponse[ChunkT, MultipartToolResponse[Any]]:
+        """Stream chunks from the tool and resolve its wire ``MultipartToolResponse`` envelope."""
+        return self._stream(
+            input,
+            context=context,
+            telemetry_labels=telemetry_labels,
+            init=init,
+        )
+
+    def _wrap_response(self, value: object) -> MultipartToolResponse[Any]:
         """Normalize a handler return into a validated ``MultipartToolResponse``.
 
         Validates the envelope (live parts, JSON-serializable metadata and
@@ -598,19 +616,19 @@ class Tool(Action[InputT, MultipartToolResponse[OutputT], ChunkT, None], Generic
         dump_tool_output(output, tool_name=self.name)
 
         return MultipartToolResponse(
-            output=cast(OutputT, output),
+            output=output,
             content=parts,
             metadata=raw_metadata,
         )
 
-    async def _invoke(self, input: object | None, ctx: ActionContext) -> MultipartToolResponse[OutputT]:
+    async def _invoke(self, input: object | None, ctx: ActionContext) -> MultipartToolResponse[Any]:
         """Run the function, wrap into ``MultipartToolResponse``, and validate envelope and output."""
         raw = await super()._invoke(input, ctx)
         return self._wrap_response(raw)
 
 
 class DefaultedTool(
-    DefaultedAction[InputT, MultipartToolResponse[OutputT], ChunkT, None],
+    DefaultedAction[InputT, Any, ChunkT, None],
     Tool[InputT, OutputT, ChunkT],
     Generic[InputT, OutputT, ChunkT],
 ):
@@ -621,6 +639,105 @@ class DefaultedTool(
     runs with the default; ``await check_allergens(None)`` is a type error.
     It's still a ``Tool``, so a ``Tool[str, str]`` annotation accepts it.
     """
+
+    @overload
+    async def __call__(
+        self,
+        *,
+        context: dict[str, Any] | None = None,
+    ) -> OutputT: ...
+
+    @overload
+    async def __call__(
+        self,
+        input: InputT,
+        *,
+        context: dict[str, Any] | None = None,
+    ) -> OutputT: ...
+
+    async def __call__(
+        self,
+        input: Any = NO_INPUT,  # noqa: ANN401 - NO_INPUT or InputT
+        *,
+        context: dict[str, Any] | None = None,
+    ) -> OutputT:
+        """Call the tool directly, returning what the handler returns."""
+        envelope = cast(MultipartToolResponse[Any], (await self._run(input, context=context)).response)
+        return self._unwrap_response(envelope)
+
+    @overload
+    async def run(  # pyrefly: ignore[bad-override]
+        self,
+        *,
+        on_chunk: Callable[[ChunkT], None] | None = None,
+        context: dict[str, Any] | None = None,
+        telemetry_labels: dict[str, object] | None = None,
+        init: None = None,
+    ) -> ActionResponse[MultipartToolResponse[Any]]: ...
+
+    @overload
+    async def run(
+        self,
+        input: InputT,
+        *,
+        on_chunk: Callable[[ChunkT], None] | None = None,
+        context: dict[str, Any] | None = None,
+        telemetry_labels: dict[str, object] | None = None,
+        init: None = None,
+    ) -> ActionResponse[MultipartToolResponse[Any]]: ...
+
+    async def run(
+        self,
+        input: Any = NO_INPUT,  # noqa: ANN401 - NO_INPUT or InputT
+        *,
+        on_chunk: Callable[[ChunkT], None] | None = None,
+        context: dict[str, Any] | None = None,
+        telemetry_labels: dict[str, object] | None = None,
+        init: None = None,
+    ) -> ActionResponse[MultipartToolResponse[Any]]:
+        """Run the tool and return the wire ``ActionResponse[MultipartToolResponse]`` envelope."""
+        return await self._run(
+            input,
+            on_chunk=on_chunk,
+            context=context,
+            telemetry_labels=telemetry_labels,
+            init=init,
+        )
+
+    @overload
+    def stream(  # pyrefly: ignore[bad-override]
+        self,
+        *,
+        context: dict[str, Any] | None = None,
+        telemetry_labels: dict[str, object] | None = None,
+        init: None = None,
+    ) -> StreamResponse[ChunkT, MultipartToolResponse[Any]]: ...
+
+    @overload
+    def stream(
+        self,
+        input: InputT,
+        *,
+        context: dict[str, Any] | None = None,
+        telemetry_labels: dict[str, object] | None = None,
+        init: None = None,
+    ) -> StreamResponse[ChunkT, MultipartToolResponse[Any]]: ...
+
+    def stream(
+        self,
+        input: Any = NO_INPUT,  # noqa: ANN401 - NO_INPUT or InputT
+        *,
+        context: dict[str, Any] | None = None,
+        telemetry_labels: dict[str, object] | None = None,
+        init: None = None,
+    ) -> StreamResponse[ChunkT, MultipartToolResponse[Any]]:
+        """Stream chunks from the tool and resolve its wire ``MultipartToolResponse`` envelope."""
+        return self._stream(
+            input,
+            context=context,
+            telemetry_labels=telemetry_labels,
+            init=init,
+        )
 
 
 class _ActionTool(Tool[InputT, OutputT, ChunkT]):

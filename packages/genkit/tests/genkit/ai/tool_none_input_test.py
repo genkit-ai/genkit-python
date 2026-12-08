@@ -10,7 +10,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from pydantic import BaseModel
 
-from genkit import Genkit, GenkitError, Message, ModelResponse, MultipartToolResponse, Part
+from genkit import Genkit, GenkitError, Message, ModelResponse, Part
 from genkit._core._reflection import create_reflection_asgi_app
 from genkit._core._typing import FinishReason, Role, ToolRequest
 from genkit.testing import define_scripted_model
@@ -44,7 +44,7 @@ async def test_tool_with_no_input_uses_python_default() -> None:
     async def todays_soup(day: str = 'monday') -> str:
         return f'{day}: bouillabaisse'
 
-    assert await todays_soup() == MultipartToolResponse(output='monday: bouillabaisse')
+    assert await todays_soup() == 'monday: bouillabaisse'
 
 
 @pytest.mark.asyncio

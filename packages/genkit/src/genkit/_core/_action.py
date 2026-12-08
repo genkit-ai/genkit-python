@@ -26,7 +26,7 @@ import re
 import sys
 import time
 import types
-from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
 from dataclasses import dataclass
@@ -914,34 +914,6 @@ class DefaultInputCtxFn(Protocol[_FnCtxT_contra, _FnInputT_contra, _FnOutputT_co
         ctx: _FnCtxT_contra = ...,
         /,
     ) -> Awaitable[_FnOutputT_co]: ...
-
-
-class DefaultInputCoroFn(Protocol[_FnInputT_contra, _FnOutputT_co]):
-    """``DefaultInputFn`` returning a coroutine, for multipart tool overloads."""
-
-    def __call__(self, input: _FnInputT_contra = ..., /) -> Coroutine[Any, Any, _FnOutputT_co]: ...  # noqa: A002
-
-
-class CtxDefaultInputCoroFn(Protocol[_FnCtxT_contra, _FnInputT_contra, _FnOutputT_co]):
-    """``CtxDefaultInputFn`` returning a coroutine, for multipart tool overloads."""
-
-    def __call__(
-        self,
-        ctx: _FnCtxT_contra,
-        input: _FnInputT_contra = ...,  # noqa: A002
-        /,
-    ) -> Coroutine[Any, Any, _FnOutputT_co]: ...
-
-
-class DefaultInputCtxCoroFn(Protocol[_FnCtxT_contra, _FnInputT_contra, _FnOutputT_co]):
-    """``DefaultInputCtxFn`` returning a coroutine, for multipart tool overloads."""
-
-    def __call__(
-        self,
-        input: _FnInputT_contra = ...,  # noqa: A002
-        ctx: _FnCtxT_contra = ...,
-        /,
-    ) -> Coroutine[Any, Any, _FnOutputT_co]: ...
 
 
 # Generic streaming callback - use Callable[[ChunkT], None] for typed chunks

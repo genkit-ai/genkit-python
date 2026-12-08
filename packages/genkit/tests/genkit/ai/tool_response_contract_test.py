@@ -1,7 +1,11 @@
 # Copyright 2026 Google LLC
 # SPDX-License-Identifier: Apache-2.0
 
-"""The return annotation is the schema the model sees. ``await tool(...)`` returns ``MultipartToolResponse``."""
+"""The return annotation is the schema the model sees.
+
+``await tool(...)`` returns what the handler returns; ``tool.run(...)`` returns
+the ``MultipartToolResponse`` wire envelope.
+"""
 
 from __future__ import annotations
 
@@ -120,45 +124,45 @@ async def test_await_tool_built_from_raw_action_returning_response_returns_multi
 
 
 @pytest.mark.asyncio
-async def test_await_int_tool_returns_multipart_response_with_int() -> None:
-    """`await add_pair(Pair(a=2, b=3))` on a `-> int` tool returns MultipartToolResponse(output=5)."""
+async def test_await_int_tool_returns_int() -> None:
+    """`await add_pair(Pair(a=2, b=3))` on a `-> int` tool returns 5."""
     ai = Genkit()
 
     @ai.tool()
     async def add_pair(pair: Pair) -> int:
         return pair.a + pair.b
 
-    assert await add_pair(Pair(a=2, b=3)) == MultipartToolResponse(output=5)
+    assert await add_pair(Pair(a=2, b=3)) == 5
 
 
 @pytest.mark.asyncio
-async def test_await_str_tool_returns_multipart_response_with_string() -> None:
-    """`await weather('Austin')` on a `-> str` tool returns MultipartToolResponse(output='Sunny in Austin')."""
+async def test_await_str_tool_returns_string() -> None:
+    """`await weather('Austin')` on a `-> str` tool returns 'Sunny in Austin'."""
     ai = Genkit()
 
     @ai.tool(name='weather')
     async def weather(city: str) -> str:
         return f'Sunny in {city}'
 
-    assert await weather('Austin') == MultipartToolResponse(output='Sunny in Austin')
+    assert await weather('Austin') == 'Sunny in Austin'
     assert weather.definition().output_schema == {'type': 'string'}
 
 
 @pytest.mark.asyncio
-async def test_await_tool_returning_none_returns_multipart_response_with_none() -> None:
-    """`await log_visit('Austin')` on a `-> None` tool returns MultipartToolResponse(output=None)."""
+async def test_await_tool_returning_none_returns_none() -> None:
+    """`await log_visit('Austin')` on a `-> None` tool returns None."""
     ai = Genkit()
 
     @ai.tool()
     async def log_visit(city: str) -> None:
         return None
 
-    assert await log_visit('Austin') == MultipartToolResponse(output=None)
+    assert await log_visit('Austin') is None
 
 
 @pytest.mark.asyncio
-async def test_await_dict_tool_returns_multipart_response_with_the_dict() -> None:
-    """`await stamp()` on a `-> dict` tool returns MultipartToolResponse with datetimes preserved."""
+async def test_await_dict_tool_returns_the_dict() -> None:
+    """`await stamp()` on a `-> dict` tool returns the dict with datetimes preserved."""
     ai = Genkit()
     when = datetime(2026, 8, 25, 12, 0)
 
@@ -167,9 +171,31 @@ async def test_await_dict_tool_returns_multipart_response_with_the_dict() -> Non
         return {'when': when, 'ok': True}
 
     out = await stamp()
-    assert out == MultipartToolResponse(output={'when': when, 'ok': True})
-    assert out.output is not None
-    assert isinstance(out.output['when'], datetime)
+    assert out == {'when': when, 'ok': True}
+    assert isinstance(out['when'], datetime)
+
+
+@pytest.mark.asyncio
+async def test_direct_call_vs_wire_run_contract_for_plain_and_multipart_tools() -> None:
+    """Plain tools return T on direct call and the envelope on .run(); multipart tools return the envelope on both."""
+    ai = Genkit()
+
+    @ai.tool(name='menu_price')
+    async def menu_price(dish: str) -> float:
+        return 14.5 if dish == 'ramen' else 0.0
+
+    assert await menu_price('ramen') == 14.5
+    assert (await menu_price.run('ramen')).response == MultipartToolResponse(output=14.5)
+    assert menu_price.output_schema == {'type': 'number'}
+
+    @ai.tool(name='snap_shot')
+    async def snap_shot() -> MultipartToolResponse[ShotOut]:
+        return MultipartToolResponse(output=ShotOut(ok=True, label='lab'), content=[_png()])
+
+    expected = MultipartToolResponse(output=ShotOut(ok=True, label='lab'), content=[_png()])
+    assert await snap_shot() == expected
+    assert (await snap_shot.run()).response == expected
+    assert snap_shot.output_schema == ShotOut.model_json_schema()
 
 
 @pytest.mark.asyncio
@@ -215,8 +241,8 @@ async def test_tool_v2_run_str_tool_returns_multipart_tool_response() -> None:
 
 
 @pytest.mark.asyncio
-async def test_await_pydantic_tool_returns_multipart_response_with_model_instance() -> None:
-    """`await shot()` on a `-> ShotOut` tool returns MultipartToolResponse carrying ShotOut, not a dict."""
+async def test_await_pydantic_tool_returns_model_instance() -> None:
+    """`await shot()` on a `-> ShotOut` tool returns the ShotOut instance, not a dict."""
     ai = Genkit()
 
     @ai.tool(name='shot')
@@ -224,9 +250,8 @@ async def test_await_pydantic_tool_returns_multipart_response_with_model_instanc
         return ShotOut(ok=True, label='lab')
 
     out = await shot()
-    assert isinstance(out, MultipartToolResponse)
-    assert isinstance(out.output, ShotOut)
-    assert out.output == ShotOut(ok=True, label='lab')
+    assert isinstance(out, ShotOut)
+    assert out == ShotOut(ok=True, label='lab')
     assert shot.definition().output_schema == to_json_schema(ShotOut)
 
 
@@ -516,7 +541,7 @@ async def test_optional_multipart_shotout_annotation_tells_model_shotout() -> No
 
 @pytest.mark.asyncio
 async def test_await_tool_return_types_match_annotation() -> None:
-    """Type checkers see `await tool(...)` as `MultipartToolResponse[T]` without double-wrapping."""
+    """Type checkers see `await tool(...)` as the handler return type and `tool.run().response` as the wire envelope."""
     ai = Genkit()
 
     @ai.tool()
@@ -539,12 +564,14 @@ async def test_await_tool_return_types_match_annotation() -> None:
     async def whoami(ctx: ToolContext) -> str:
         return str(ctx.context.get('user'))
 
-    assert_type(await add_pair(Pair(a=2, b=3)), MultipartToolResponse[int])
-    assert_type(await shot(), MultipartToolResponse[ShotOut])
-    assert_type(await log_visit('Austin'), MultipartToolResponse[None])
+    assert_type(await add_pair(Pair(a=2, b=3)), int)
+    assert_type(await shot(), ShotOut)
+    assert_type(await log_visit('Austin'), None)
     assert_type(await screenshot(), MultipartToolResponse[ShotOut])
-    assert_type(await whoami(context={'user': 'u1'}), MultipartToolResponse[str])
-    assert await whoami(context={'user': 'u1'}) == MultipartToolResponse(output='u1')
+    assert_type(await whoami(context={'user': 'u1'}), str)
+    assert_type((await add_pair.run(Pair(a=2, b=3))).response, MultipartToolResponse[Any])
+    assert_type((await screenshot.run()).response, MultipartToolResponse[Any])
+    assert await whoami(context={'user': 'u1'}) == 'u1'
 
 
 @pytest.mark.asyncio
@@ -579,9 +606,9 @@ async def test_tool_constructor_infers_types_from_function() -> None:
     # 2-arg runtime subscripting works at runtime.
     assert get_args(Tool[int, str])[:2] == (int, str)
 
-    assert await Tool(add_pair)(Pair(a=2, b=3)) == MultipartToolResponse(output=5)
-    assert await Tool(double)(4) == MultipartToolResponse(output=8)
-    assert await Tool(shot, name='shot')() == MultipartToolResponse(output=ShotOut(ok=True, label='lab'))
+    assert await Tool(add_pair)(Pair(a=2, b=3)) == 5
+    assert await Tool(double)(4) == 8
+    assert await Tool(shot, name='shot')() == ShotOut(ok=True, label='lab')
 
 
 @pytest.mark.asyncio
@@ -619,7 +646,7 @@ async def test_generate_after_direct_call_sends_model_the_same_tool_output() -> 
     generated = await _generate_tool_turn(ai, pm, name='shot')
     _assert_closed_tool_round(generated)
     tool_response, _ = _tool_response(generated)
-    assert direct == MultipartToolResponse(output=ShotOut(ok=True, label='lab'))
+    assert direct == ShotOut(ok=True, label='lab')
     assert tool_response.output == SHOT
 
 
@@ -649,8 +676,8 @@ async def test_tool_validates_and_parses_non_none_output_against_declared_type()
         return {'ok': True, 'label': 'lab'}  # type: ignore[return-value]
 
     parsed = await dict_shot()
-    assert isinstance(parsed.output, ShotOut)
-    assert parsed.output == ShotOut(ok=True, label='lab')
+    assert isinstance(parsed, ShotOut)
+    assert parsed == ShotOut(ok=True, label='lab')
 
     @ai.tool(name='bad_shot')
     async def bad_shot() -> ShotOut:
@@ -896,5 +923,5 @@ async def test_tool_input_type_inference_across_shapes() -> None:
     assert_type(Tool(echo_any), Tool[Any, str])  # ty: ignore[type-assertion-failure]
 
     # 4. Any/object tools take any input at the call site.
-    assert await Tool(echo_object)(5) == MultipartToolResponse(output='5')
-    assert await Tool(ctx_then_any)({'dish': 'soup'}) == MultipartToolResponse(output="{'dish': 'soup'}")
+    assert await Tool(echo_object)(5) == '5'
+    assert await Tool(ctx_then_any)({'dish': 'soup'}) == "{'dish': 'soup'}"

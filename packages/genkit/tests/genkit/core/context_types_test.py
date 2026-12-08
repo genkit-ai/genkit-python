@@ -35,7 +35,6 @@ from genkit import (
     Message,
     ModelResponse,
     ModelResponseChunk,
-    MultipartToolResponse,
     Operation,
     Part,
     Role,
@@ -127,9 +126,7 @@ async def test_flow_and_tool_contexts_pass_shared_isinstance_check() -> None:
 
     auth = {'auth': {'uid': 'diner-42'}}
     assert await reorder_last('tartine', context=auth) == 'tartine for diner-42'
-    assert await check_allergies('tartine', context=auth) == MultipartToolResponse(
-        output='tartine: nut-free for diner-42'
-    )
+    assert await check_allergies('tartine', context=auth) == 'tartine: nut-free for diner-42'
 
     flow_ctx, tool_ctx = seen
     assert type(flow_ctx) is FlowContext

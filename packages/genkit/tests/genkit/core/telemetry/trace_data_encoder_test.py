@@ -259,7 +259,7 @@ async def test_error_propagating_through_a_flow_fails_both_spans_with_the_messag
 
     @ai.flow()
     async def take_order(dish: str) -> str:
-        return (await check_allergens(dish)).output or ''
+        return await check_allergens(dish)
 
     with pytest.raises(ValueError):
         await take_order('pad thai')

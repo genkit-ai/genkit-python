@@ -34,7 +34,6 @@ from genkit import (
     Message,
     ModelResponse,
     ModelResponseChunk,
-    MultipartToolResponse,
     Operation,
     Part,
     Role,
@@ -224,7 +223,7 @@ async def test_shared_flow_and_tool_helper_union_typechecks() -> None:
         return f'{dish}@{read_table(ctx)}'
 
     assert await serve_order('tartine', context={'table': 7}) == 'tartine@7'
-    assert await check_table('tartine', context={'table': 9}) == MultipartToolResponse(output='tartine@9')
+    assert await check_table('tartine', context={'table': 9}) == 'tartine@9'
 
 
 @pytest.mark.asyncio
@@ -252,6 +251,4 @@ async def test_user_id_helper_accepts_flow_and_tool_contexts() -> None:
 
     auth = {'auth': {'uid': 'diner-42'}}
     assert await reorder_last('tartine', context=auth) == 'tartine for diner-42'
-    assert await check_allergies('tartine', context=auth) == MultipartToolResponse(
-        output='tartine: nut-free for diner-42'
-    )
+    assert await check_allergies('tartine', context=auth) == 'tartine: nut-free for diner-42'

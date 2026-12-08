@@ -1084,16 +1084,36 @@ def test_tool_response_resource_and_unrecognized_wire_dict() -> None:
     ]
 
 
+def test_tool_response_explicit_null_data_alongside_other_part_kinds() -> None:
+    part = Part(
+        tool_response=ToolResponse(
+            ref='call-null-data',
+            name='inspect',
+            output=None,
+            content=[
+                {'custom': {'foo': 1}, 'data': None},
+                {'reasoning': 'ignored', 'data': None},
+                {'data': None},
+            ],
+        )
+    )
+    result = _tool_result_from_part(part)
+    assert result['content'] == [
+        {'text': '{"foo": 1}'},
+        {'text': 'null'},
+    ]
+
+
 @pytest.mark.parametrize(
     'metadata,expected_status',
     [
         (None, 'success'),
-        ({'mcp': {'isError': False}}, 'success'),
+        ({'isError': False}, 'success'),
         ({'isError': True}, 'error'),
         ({'is_error': True}, 'error'),
-        ({'mcp': {'isError': True}}, 'error'),
+        ({'mcp': {'isError': True}}, 'success'),
     ],
-    ids=['no_metadata', 'mcp_false', 'top_isError', 'top_is_error', 'mcp_isError'],
+    ids=['no_metadata', 'top_false', 'top_isError', 'top_is_error', 'mcp_isError_ignored'],
 )
 def test_tool_response_error_status_from_metadata(metadata: dict | None, expected_status: str) -> None:
     part = Part.from_tool_response('run', output='failed', ref='call-err', metadata=metadata)

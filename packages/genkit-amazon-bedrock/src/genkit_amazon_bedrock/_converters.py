@@ -317,10 +317,7 @@ def _tool_response_text(output: Any) -> str:  # noqa: ANN401
 def _is_tool_error(metadata: dict[str, Any] | None) -> bool:  # noqa: ANN401
     if not isinstance(metadata, dict):
         return False
-    if metadata.get('isError') or metadata.get('is_error'):
-        return True
-    mcp_meta = metadata.get('mcp')
-    return isinstance(mcp_meta, dict) and bool(mcp_meta.get('isError') or mcp_meta.get('is_error'))
+    return bool(metadata.get('isError') or metadata.get('is_error'))
 
 
 def _next_document_name(doc_counter: list[int]) -> str:
@@ -466,10 +463,15 @@ def _tool_content_item_to_blocks(item: Any, doc_counter: list[int]) -> list[dict
         return [_tool_media_to_block(part, doc_counter)]
     if part.resource is not None:
         return [{'text': f'Resource: {part.resource.uri}'}]
-    if part.data is not None or 'data' in part.model_fields_set:
-        return [{'text': json.dumps(part.data, default=str)}]
     if part.custom is not None:
         return [{'text': json.dumps(part.custom, default=str)}]
+    if part.data is not None or (
+        'data' in part.model_fields_set
+        and part.reasoning is None
+        and part.tool_request is None
+        and part.tool_response is None
+    ):
+        return [{'text': json.dumps(part.data, default=str)}]
     return []
 
 

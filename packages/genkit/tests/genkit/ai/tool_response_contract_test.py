@@ -569,8 +569,8 @@ async def test_await_tool_return_types_match_annotation() -> None:
     assert_type(await log_visit('Austin'), None)
     assert_type(await screenshot(), MultipartToolResponse[ShotOut])
     assert_type(await whoami(context={'user': 'u1'}), str)
-    assert_type((await add_pair.run(Pair(a=2, b=3))).response, MultipartToolResponse[Any])
-    assert_type((await screenshot.run()).response, MultipartToolResponse[Any])
+    assert_type((await add_pair.run(Pair(a=2, b=3))).response, MultipartToolResponse[int])
+    assert_type((await screenshot.run()).response, MultipartToolResponse[ShotOut])
     assert await whoami(context={'user': 'u1'}) == 'u1'
 
 

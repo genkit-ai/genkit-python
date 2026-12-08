@@ -163,7 +163,7 @@ async def test_tool_chunk_type_inference_and_two_arg_compatibility() -> None:
 
     # 5. Streaming ephemeral Tool(fn) yields typed Step chunks
     stream = ephemeral.stream(KitchenTicket(dish='Short Rib', servings=2))
-    assert_type(stream, StreamResponse[Step, MultipartToolResponse[Any]])  # ty: ignore[type-assertion-failure]
+    assert_type(stream, StreamResponse[Step, MultipartToolResponse[Recipe]])  # ty: ignore[type-assertion-failure]
     emitted = [chunk async for chunk in stream]
     assert emitted == [Step(stage='sear:Short Rib', percent=40)]
     assert await stream.response == MultipartToolResponse(output=Recipe(title='Short Rib', steps=['sear', 'simmer']))
@@ -181,13 +181,13 @@ async def test_tool_stream_yields_typed_chunks_and_output() -> None:
         return 'https://service.run'
 
     stream = deploy.stream({})
-    assert_type(stream, StreamResponse[Step, MultipartToolResponse[Any]])
+    assert_type(stream, StreamResponse[Step, MultipartToolResponse[str]])
     got: list[Step] = []
     async for chunk in stream.stream:
         assert_type(chunk, Step)
         got.append(chunk)
     result = await stream.response
-    assert_type(result, MultipartToolResponse[Any])
+    assert_type(result, MultipartToolResponse[str])
 
     assert got == [
         Step(stage='compile', percent=30),
@@ -207,10 +207,10 @@ async def test_tool_stream_returns_pydantic_output_directly() -> None:
         return Recipe(title='Tartine', steps=['toast', 'top'])
 
     stream = cook.stream({})
-    assert_type(stream, StreamResponse[Step, MultipartToolResponse[Any]])
+    assert_type(stream, StreamResponse[Step, MultipartToolResponse[Recipe]])
     got = [chunk async for chunk in stream.stream]
     result = await stream.response
-    assert_type(result, MultipartToolResponse[Any])
+    assert_type(result, MultipartToolResponse[Recipe])
 
     assert got == [Step(stage='prep', percent=50)]
     assert isinstance(result.output, Recipe)
@@ -242,10 +242,10 @@ async def test_bare_tool_decorator_streams_typed_chunks_and_output() -> None:
         return Recipe(title='Sourdough', steps=['mix', 'bake'])
 
     stream = deploy.stream({})
-    assert_type(stream, StreamResponse[Step, MultipartToolResponse[Any]])
+    assert_type(stream, StreamResponse[Step, MultipartToolResponse[Recipe]])
     got = [chunk async for chunk in stream.stream]
     result = await stream.response
-    assert_type(result, MultipartToolResponse[Any])
+    assert_type(result, MultipartToolResponse[Recipe])
 
     assert got == [Step(stage='bake', percent=80)]
     assert result == MultipartToolResponse(output=Recipe(title='Sourdough', steps=['mix', 'bake']))
@@ -333,7 +333,7 @@ async def test_wire_shape_parity_camelcase_basemodel_and_datetime_vs_direct_tool
 
     # 2. Direct tool.stream() yields live KitchenUpdate chunks and resolves MultipartToolResponse
     direct = plate_dish.stream({})
-    assert_type(direct, StreamResponse[KitchenUpdate, MultipartToolResponse[Any]])
+    assert_type(direct, StreamResponse[KitchenUpdate, MultipartToolResponse[KitchenUpdate]])
     direct_chunks = [c async for c in direct]
     direct_final = await direct.response
     assert len(direct_chunks) == 1

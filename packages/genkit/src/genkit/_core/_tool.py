@@ -517,6 +517,17 @@ class Tool(Action[InputT, Any, ChunkT, None], Generic[InputT, OutputT, ChunkT]):
 
     @overload
     async def run(
+        self: Tool[None, MultipartToolResponse[_O], ChunkT],
+        input: None = None,
+        *,
+        on_chunk: Callable[[ChunkT], None] | None = None,
+        context: dict[str, Any] | None = None,
+        telemetry_labels: dict[str, object] | None = None,
+        init: None = None,
+    ) -> ActionResponse[MultipartToolResponse[_O]]: ...
+
+    @overload
+    async def run(
         self: Tool[None, OutputT, ChunkT],
         input: None = None,
         *,
@@ -524,21 +535,32 @@ class Tool(Action[InputT, Any, ChunkT, None], Generic[InputT, OutputT, ChunkT]):
         context: dict[str, Any] | None = None,
         telemetry_labels: dict[str, object] | None = None,
         init: None = None,
-    ) -> ActionResponse[MultipartToolResponse[Any]]: ...
+    ) -> ActionResponse[MultipartToolResponse[OutputT]]: ...
 
     @overload
     async def run(
-        self,
+        self: Tool[InputT, MultipartToolResponse[_O], ChunkT],
         input: InputT,
         *,
         on_chunk: Callable[[ChunkT], None] | None = None,
         context: dict[str, Any] | None = None,
         telemetry_labels: dict[str, object] | None = None,
         init: None = None,
-    ) -> ActionResponse[MultipartToolResponse[Any]]: ...
+    ) -> ActionResponse[MultipartToolResponse[_O]]: ...
+
+    @overload
+    async def run(
+        self: Tool[InputT, OutputT, ChunkT],
+        input: InputT,
+        *,
+        on_chunk: Callable[[ChunkT], None] | None = None,
+        context: dict[str, Any] | None = None,
+        telemetry_labels: dict[str, object] | None = None,
+        init: None = None,
+    ) -> ActionResponse[MultipartToolResponse[OutputT]]: ...
 
     async def run(
-        self: Tool[Any, OutputT, ChunkT],
+        self: Tool[Any, Any, ChunkT],
         input: InputT | None = NO_INPUT,
         *,
         on_chunk: Callable[[ChunkT], None] | None = None,
@@ -561,26 +583,46 @@ class Tool(Action[InputT, Any, ChunkT, None], Generic[InputT, OutputT, ChunkT]):
 
     @overload
     def stream(
+        self: Tool[None, MultipartToolResponse[_O], ChunkT],
+        input: None = None,
+        *,
+        context: dict[str, Any] | None = None,
+        telemetry_labels: dict[str, object] | None = None,
+        init: None = None,
+    ) -> StreamResponse[ChunkT, MultipartToolResponse[_O]]: ...
+
+    @overload
+    def stream(
         self: Tool[None, OutputT, ChunkT],
         input: None = None,
         *,
         context: dict[str, Any] | None = None,
         telemetry_labels: dict[str, object] | None = None,
         init: None = None,
-    ) -> StreamResponse[ChunkT, MultipartToolResponse[Any]]: ...
+    ) -> StreamResponse[ChunkT, MultipartToolResponse[OutputT]]: ...
 
     @overload
     def stream(
-        self,
+        self: Tool[InputT, MultipartToolResponse[_O], ChunkT],
         input: InputT,
         *,
         context: dict[str, Any] | None = None,
         telemetry_labels: dict[str, object] | None = None,
         init: None = None,
-    ) -> StreamResponse[ChunkT, MultipartToolResponse[Any]]: ...
+    ) -> StreamResponse[ChunkT, MultipartToolResponse[_O]]: ...
+
+    @overload
+    def stream(
+        self: Tool[InputT, OutputT, ChunkT],
+        input: InputT,
+        *,
+        context: dict[str, Any] | None = None,
+        telemetry_labels: dict[str, object] | None = None,
+        init: None = None,
+    ) -> StreamResponse[ChunkT, MultipartToolResponse[OutputT]]: ...
 
     def stream(
-        self: Tool[Any, OutputT, ChunkT],
+        self: Tool[Any, Any, ChunkT],
         input: InputT | None = NO_INPUT,
         *,
         context: dict[str, Any] | None = None,
@@ -690,27 +732,48 @@ class DefaultedTool(
 
     @overload
     async def run(  # pyrefly: ignore[bad-override]
-        self,
+        self: DefaultedTool[InputT, MultipartToolResponse[_O], ChunkT],
         *,
         on_chunk: Callable[[ChunkT], None] | None = None,
         context: dict[str, Any] | None = None,
         telemetry_labels: dict[str, object] | None = None,
         init: None = None,
-    ) -> ActionResponse[MultipartToolResponse[Any]]: ...
+    ) -> ActionResponse[MultipartToolResponse[_O]]: ...
 
     @overload
     async def run(
-        self,
+        self: DefaultedTool[InputT, OutputT, ChunkT],
+        *,
+        on_chunk: Callable[[ChunkT], None] | None = None,
+        context: dict[str, Any] | None = None,
+        telemetry_labels: dict[str, object] | None = None,
+        init: None = None,
+    ) -> ActionResponse[MultipartToolResponse[OutputT]]: ...
+
+    @overload
+    async def run(
+        self: DefaultedTool[InputT, MultipartToolResponse[_O], ChunkT],
         input: InputT,
         *,
         on_chunk: Callable[[ChunkT], None] | None = None,
         context: dict[str, Any] | None = None,
         telemetry_labels: dict[str, object] | None = None,
         init: None = None,
-    ) -> ActionResponse[MultipartToolResponse[Any]]: ...
+    ) -> ActionResponse[MultipartToolResponse[_O]]: ...
+
+    @overload
+    async def run(
+        self: DefaultedTool[InputT, OutputT, ChunkT],
+        input: InputT,
+        *,
+        on_chunk: Callable[[ChunkT], None] | None = None,
+        context: dict[str, Any] | None = None,
+        telemetry_labels: dict[str, object] | None = None,
+        init: None = None,
+    ) -> ActionResponse[MultipartToolResponse[OutputT]]: ...
 
     async def run(
-        self,
+        self: DefaultedTool[Any, Any, ChunkT],
         input: Any = NO_INPUT,  # noqa: ANN401 - NO_INPUT or InputT
         *,
         on_chunk: Callable[[ChunkT], None] | None = None,
@@ -729,25 +792,44 @@ class DefaultedTool(
 
     @overload
     def stream(  # pyrefly: ignore[bad-override]
-        self,
+        self: DefaultedTool[InputT, MultipartToolResponse[_O], ChunkT],
         *,
         context: dict[str, Any] | None = None,
         telemetry_labels: dict[str, object] | None = None,
         init: None = None,
-    ) -> StreamResponse[ChunkT, MultipartToolResponse[Any]]: ...
+    ) -> StreamResponse[ChunkT, MultipartToolResponse[_O]]: ...
 
     @overload
     def stream(
-        self,
+        self: DefaultedTool[InputT, OutputT, ChunkT],
+        *,
+        context: dict[str, Any] | None = None,
+        telemetry_labels: dict[str, object] | None = None,
+        init: None = None,
+    ) -> StreamResponse[ChunkT, MultipartToolResponse[OutputT]]: ...
+
+    @overload
+    def stream(
+        self: DefaultedTool[InputT, MultipartToolResponse[_O], ChunkT],
         input: InputT,
         *,
         context: dict[str, Any] | None = None,
         telemetry_labels: dict[str, object] | None = None,
         init: None = None,
-    ) -> StreamResponse[ChunkT, MultipartToolResponse[Any]]: ...
+    ) -> StreamResponse[ChunkT, MultipartToolResponse[_O]]: ...
+
+    @overload
+    def stream(
+        self: DefaultedTool[InputT, OutputT, ChunkT],
+        input: InputT,
+        *,
+        context: dict[str, Any] | None = None,
+        telemetry_labels: dict[str, object] | None = None,
+        init: None = None,
+    ) -> StreamResponse[ChunkT, MultipartToolResponse[OutputT]]: ...
 
     def stream(
-        self,
+        self: DefaultedTool[Any, Any, ChunkT],
         input: Any = NO_INPUT,  # noqa: ANN401 - NO_INPUT or InputT
         *,
         context: dict[str, Any] | None = None,

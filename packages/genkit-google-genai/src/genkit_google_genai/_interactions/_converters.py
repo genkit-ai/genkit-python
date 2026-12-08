@@ -417,21 +417,13 @@ def metadata_flag(metadata: dict[str, Any] | None, *keys: str) -> object:
     return None
 
 
-def _is_tool_error(metadata: dict[str, Any] | None) -> bool:
-    """True when metadata marks a tool response as an error (top-level or under mcp)."""
-    if metadata_flag(metadata, 'isError', 'is_error'):
-        return True
-    mcp_meta = metadata.get('mcp') if isinstance(metadata, dict) else None
-    if isinstance(mcp_meta, dict) and metadata_flag(mcp_meta, 'isError', 'is_error'):
-        return True
-    return False
-
-
 def _to_interaction_tool_image(part: Part, mime_type: str) -> ImageContentParam | None:
     """Build an Interactions image block from a tool-response media part, or None if malformed."""
     if part.media is None:
         return None
     url = part.media.url
+    if not url.strip():
+        return None
     block: dict[str, Any] = {'type': 'image', 'mime_type': mime_type}
     if is_data_url(url):
         parsed = parse_data_url(url)
@@ -508,7 +500,7 @@ def to_function_result_step(
         'result': result,
         'call_id': response.ref or '',
     }
-    if _is_tool_error(metadata):
+    if metadata_flag(metadata, 'isError', 'is_error'):
         step['is_error'] = True
     return step
 

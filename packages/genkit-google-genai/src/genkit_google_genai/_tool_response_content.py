@@ -130,7 +130,7 @@ def decode_data_url_text(url: str) -> str | None:
     encoding = charset or 'utf-8'
     try:
         return raw.decode(encoding, errors='replace')
-    except LookupError:
+    except (LookupError, UnicodeError):
         return raw.decode('utf-8', errors='replace')
 
 

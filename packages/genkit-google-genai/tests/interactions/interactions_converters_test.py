@@ -469,7 +469,7 @@ class TestToInteractionSteps:
             }
         ]
 
-    def test_failed_tool_result_reads_nested_mcp_is_error(self) -> None:
+    def test_failed_tool_result_ignores_nested_mcp_is_error(self) -> None:
         messages = [
             Message(
                 role='tool',
@@ -477,10 +477,6 @@ class TestToInteractionSteps:
                     Part(
                         tool_response=ToolResponse(name='mcp_fn', output='failed', ref='r1'),
                         metadata={'mcp': {'isError': True}},
-                    ),
-                    Part(
-                        tool_response=ToolResponse(name='mcp_ok', output='ok', ref='r2'),
-                        metadata={'mcp': {'isError': False}},
                     ),
                 ],
             )
@@ -491,13 +487,6 @@ class TestToInteractionSteps:
                 'name': 'mcp_fn',
                 'result': 'failed',
                 'call_id': 'r1',
-                'is_error': True,
-            },
-            {
-                'type': 'function_result',
-                'name': 'mcp_ok',
-                'result': 'ok',
-                'call_id': 'r2',
             },
         ]
 
@@ -637,6 +626,8 @@ class TestToInteractionSteps:
                                 Part.from_media('data:text/csv;base64,YSxiCjEsMg==', content_type='text/csv'),
                                 Part.from_media('data:image/svg+xml;base64,PHN2Zy8+', content_type='image/svg+xml'),
                                 Part.from_media('data:image/png;base64,', content_type='image/png'),
+                                Part.from_media('', content_type='image/png'),
+                                Part.from_media('   ', content_type='image/jpeg'),
                                 Part.from_media('data:,hello%20world'),
                                 Part.from_media('data:text/plain;charset=latin-1,caf%E9', content_type='text/plain'),
                                 Part.from_media('DATA:image/png;BASE64,YWJj'),
@@ -658,6 +649,8 @@ class TestToInteractionSteps:
                             'a,b\n1,2',
                             '[image/svg+xml content omitted: not supported by the model]',
                             '[image/png content omitted: not supported by the model]',
+                            '[image/png content omitted: not supported by the model]',
+                            '[image/jpeg content omitted: not supported by the model]',
                             'hello world',
                             'café',
                         ]),

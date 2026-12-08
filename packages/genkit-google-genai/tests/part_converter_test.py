@@ -470,6 +470,7 @@ class TestToolResponseToGemini:
                     Part.from_media('data:charset=utf-8,bare-param'),
                     Part.from_media('data:text/plain;charset=latin-1,caf%E9', content_type='text/plain'),
                     Part.from_media('data:text/plain;charset=no-such-encoding,fallback', content_type='text/plain'),
+                    Part.from_media('data:text/plain;charset=idna,idna-fallback', content_type='text/plain'),
                     Part.from_media('data:text/plain;base64,', content_type='text/plain'),
                     Part.from_media('data:;base64,YWJj'),
                     Part.from_media('DATA:image/png;BASE64,YWJj'),
@@ -489,6 +490,7 @@ class TestToolResponseToGemini:
                 'bare-param',
                 'café',
                 'fallback',
+                'idna-fallback',
                 '',
                 '[media content omitted: not supported by the model]',
             ]),
@@ -536,6 +538,29 @@ class TestToolResponseToGemini:
         assert fr_parts[0].inline_data is not None
         assert fr_parts[0].inline_data.mime_type == 'image/png'
         assert fr_parts[0].inline_data.data == b'pngbytes'
+
+    @pytest.mark.asyncio
+    async def test_remote_http_tool_media_download_failure_degrades_to_note(self) -> None:
+        """An HTTP download failure on tool_response.content media degrades to an omission note."""
+        client = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(404)))
+        part = Part(
+            tool_response=ToolResponse(
+                name='fetch',
+                output=None,
+                content=[
+                    Part.from_media('https://cdn.example.com/missing.jpg', content_type='image/jpeg'),
+                ],
+            )
+        )
+        with patch('genkit_google_genai._models._utils._media_client', return_value=client):
+            got = await PartConverter.to_gemini(part)
+        assert isinstance(got, genai.types.Part)
+        assert got.function_response is not None
+        assert not got.function_response.parts
+        assert got.function_response.response == {
+            'name': 'fetch',
+            'text': '[image/jpeg content omitted: not supported by the model]',
+        }
 
 
 class TestToolResponseFromGemini:

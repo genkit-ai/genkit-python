@@ -70,7 +70,12 @@ _C = TypeVar('_C')
 _tool_resumed_metadata: ContextVar[dict[str, Any] | None] = ContextVar('tool_resumed_metadata', default=None)
 # Stashed copy of tool_request.input when restart replaces input (JSON; shape is per tool).
 _tool_original_input: ContextVar[Any | None] = ContextVar('tool_original_input', default=None)  # noqa: ANN401
-# Tracks whether a direct ``await tool(...)`` handler returned a MultipartToolResponse envelope.
+# Side-channel from Tool._invoke back to Tool._call_direct: Action._run records
+# _invoke's return value directly as the span output and ActionResponse.response,
+# so _invoke cannot return a (envelope, is_envelope) tuple. _call_direct installs
+# a per-call list here; _invoke clears the var before running the handler (so
+# nested tool calls stay isolated) and appends whether the handler returned a
+# MultipartToolResponse.
 _direct_call_returned_envelope: ContextVar[list[bool] | None] = ContextVar(
     'direct_call_returned_envelope',
     default=None,
@@ -483,6 +488,7 @@ class Tool(Action[InputT, Any, ChunkT, None], Generic[InputT, OutputT, ChunkT]):
         context: dict[str, Any] | None = None,
     ) -> OutputT:
         """Run the tool action and return what the handler returned (envelope or plain value)."""
+        # _invoke populates this list with whether the handler returned an envelope.
         returned_envelope: list[bool] = []
         token = _direct_call_returned_envelope.set(returned_envelope)
         try:
@@ -491,6 +497,8 @@ class Tool(Action[InputT, Any, ChunkT, None], Generic[InputT, OutputT, ChunkT]):
             _direct_call_returned_envelope.reset(token)
         if returned_envelope and returned_envelope[-1]:
             return cast(OutputT, envelope)
+        # Keep bare returns wrapped when the handler is annotated -> MultipartToolResponse[T]
+        # (unless -> MultipartToolResponse[T] | None returned None).
         if self._returns_envelope and not (self._allows_none_return and envelope.output is None):
             return cast(OutputT, envelope)
         return cast(OutputT, envelope.output)
@@ -743,6 +751,8 @@ class Tool(Action[InputT, Any, ChunkT, None], Generic[InputT, OutputT, ChunkT]):
 
     async def _invoke(self, input: object | None, ctx: ActionContext) -> MultipartToolResponse[Any]:
         """Run the function, wrap into ``MultipartToolResponse``, and validate envelope and output."""
+        # Capture _call_direct's slot and clear the ContextVar before running the
+        # handler so nested tool calls (tool_a -> tool_b) cannot write to our slot.
         caller_slot = _direct_call_returned_envelope.get()
         token = _direct_call_returned_envelope.set(None) if caller_slot is not None else None
         try:

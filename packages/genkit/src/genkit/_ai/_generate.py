@@ -2734,9 +2734,8 @@ def interrupt_request_part(trp: Part, intr: Interrupt) -> Part:
 async def resolve_tool(registry: Registry, tool_ref: str | Tool) -> Action:
     """Resolve a tool already on the registry.
 
-    Catalog keys (``/tool.v2/name``) and bare registered
-    names. A bare name prefers the ``tool.v2`` action and falls back to
-    ``tool`` for actions registered by other code. DAP selectors
+    Catalog keys (``/tool.v2/name``) and bare registered names both
+    resolve against ``ActionKind.TOOL_V2``. DAP selectors
     (``mcp:tool/echo``) are bound in expand, not here.
     """
     if isinstance(tool_ref, Tool):

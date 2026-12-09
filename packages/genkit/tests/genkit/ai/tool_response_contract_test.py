@@ -933,6 +933,67 @@ async def test_optional_multipart_handler_returning_none_succeeds() -> None:
     async def optional_shot() -> MultipartToolResponse[ShotOut] | None:
         return None
 
+    # ty matches the `MultipartToolResponse[_O] | None` overload (no double-wrap)
+    # but solves `_O` inside the union as Unknown; pyright and pyrefly infer ShotOut.
     assert await optional_shot() is None
-    assert (await optional_shot.run()).response == MultipartToolResponse(output=None)
+    ran = await optional_shot.run()
+    assert_type(ran.response, MultipartToolResponse[ShotOut])  # ty: ignore[type-assertion-failure]
+    assert ran.response == MultipartToolResponse(output=None)
+    streamed = await optional_shot.stream().response
+    assert_type(streamed, MultipartToolResponse[ShotOut])  # ty: ignore[type-assertion-failure]
+    assert streamed == MultipartToolResponse(output=None)
     assert optional_shot.output_schema == to_json_schema(ShotOut)
+
+
+@pytest.mark.asyncio
+async def test_optional_multipart_handler_empty_envelope_not_unwrapped_to_none() -> None:
+    """Returning an empty MultipartToolResponse() from an optional multipart handler stays an envelope."""
+    ai = Genkit()
+
+    @ai.tool(name='optional_empty')
+    async def optional_empty(tag: str = 'a') -> MultipartToolResponse[ShotOut] | None:
+        return MultipartToolResponse() if tag == 'a' else None
+
+    direct_envelope = await optional_empty()
+    assert isinstance(direct_envelope, MultipartToolResponse)
+    assert direct_envelope == MultipartToolResponse()
+    assert await optional_empty('b') is None
+
+    ran_default = await optional_empty.run()
+    assert_type(ran_default.response, MultipartToolResponse[ShotOut])  # ty: ignore[type-assertion-failure]
+    assert ran_default.response == MultipartToolResponse()
+    ran_explicit = await optional_empty.run('b')
+    assert_type(ran_explicit.response, MultipartToolResponse[ShotOut])  # ty: ignore[type-assertion-failure]
+    assert ran_explicit.response == MultipartToolResponse(output=None)
+
+    streamed_default = await optional_empty.stream().response
+    assert_type(streamed_default, MultipartToolResponse[ShotOut])  # ty: ignore[type-assertion-failure]
+    streamed_explicit = await optional_empty.stream('b').response
+    assert_type(streamed_explicit, MultipartToolResponse[ShotOut])  # ty: ignore[type-assertion-failure]
+
+
+@pytest.mark.asyncio
+async def test_union_handler_and_nested_calls_preserve_direct_return_kind() -> None:
+    """Union/Any handlers returning a bare MultipartToolResponse stay wrapped; nested calls don't leak state."""
+    ai = Genkit()
+
+    @ai.tool(name='maybe_envelope')
+    async def maybe_envelope(wrap: bool) -> str | MultipartToolResponse[str]:
+        if wrap:
+            return MultipartToolResponse(output='ok')
+        return 'ok'
+
+    wrapped = await maybe_envelope(True)
+    assert isinstance(wrapped, MultipartToolResponse)
+    assert wrapped == MultipartToolResponse(output='ok')
+    assert await maybe_envelope(False) == 'ok'
+
+    @ai.tool(name='outer_plain')
+    async def outer_plain() -> str:
+        inner_direct = await maybe_envelope(True)
+        inner_wire = (await maybe_envelope.run(True)).response
+        assert isinstance(inner_direct, MultipartToolResponse)
+        assert isinstance(inner_wire, MultipartToolResponse)
+        return 'plain'
+
+    assert await outer_plain() == 'plain'

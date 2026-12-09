@@ -236,6 +236,58 @@ async def test_list_prompts_lists_prompt_files_without_partials(tmp_path: Path) 
 
 
 @pytest.mark.asyncio
+async def test_list_prompts_initializes_plugins_before_listing() -> None:
+    """`ai.list_prompts()` runs plugin `init()` before collecting prompts."""
+    init_calls = 0
+    ai_ref: list[Genkit] = []
+
+    class PromptInitPlugin(Plugin):
+        name = 'prompt_init'
+
+        async def init(self) -> list[Action]:
+            nonlocal init_calls
+            init_calls += 1
+            ai_ref[0].define_prompt(name='from_plugin', prompt='Hello from plugin')
+            return []
+
+        async def resolve(self, action_type: ActionKind, name: str) -> Action | None:
+            return None
+
+        async def list_actions(self) -> list[Action]:
+            return []
+
+    ai = Genkit(plugins=[PromptInitPlugin()])
+    ai_ref.append(ai)
+
+    prompts = await ai.list_prompts()
+
+    assert init_calls == 1
+    assert _prompt_names(prompts) == {'from_plugin'}
+
+
+@pytest.mark.asyncio
+async def test_list_prompts_propagates_plugin_init_error() -> None:
+    """If a plugin's `init()` fails, `ai.list_prompts()` propagates that error."""
+
+    class FailingPlugin(Plugin):
+        name = 'failing'
+
+        async def init(self) -> list[Action]:
+            raise RuntimeError('plugin init failed')
+
+        async def resolve(self, action_type: ActionKind, name: str) -> Action | None:
+            return None
+
+        async def list_actions(self) -> list[Action]:
+            return []
+
+    ai = Genkit(plugins=[FailingPlugin()])
+
+    with pytest.raises(RuntimeError, match='plugin init failed'):
+        await ai.list_prompts()
+
+
+@pytest.mark.asyncio
 async def test_listed_prompt_generates_like_ai_prompt() -> None:
     """Calling a listed prompt sends the same request and gets the same answer as `ai.prompt(name)`."""
     ai = Genkit(model='echoModel')

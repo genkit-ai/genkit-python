@@ -16,19 +16,21 @@
 
 """Unit tests for Ollama models package."""
 
+import base64
 import json
 import unittest
 from collections.abc import AsyncIterator
 from typing import Any, cast
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
+import httpx
 import ollama as ollama_api
 import pytest
 from genkit_ollama._models import OllamaConfig, OllamaModel, _convert_parameters, _ResolvedModel
 from pydantic import ConfigDict, ValidationError
 
 from genkit import FinishReason, GenkitError, Message, ModelResponseChunk, Part, Role
-from genkit.model import GenerationUsage, ModelConfig, ModelContext, ModelRequest, ToolDefinition
+from genkit.model import GenerationUsage, ModelConfig, ModelContext, ModelRequest, ToolDefinition, ToolResponse
 
 
 @pytest.mark.parametrize('streaming', [False, True])
@@ -377,7 +379,7 @@ class TestOllamaModelChatWithOllama(unittest.IsolatedAsyncioTestCase):
 
         self.assertIsNotNone(response)
         self.assertEqual(cast(ollama_api.ChatResponse, response).message.content, 'Ollama non-stream response')
-        self.mock_build_chat_messages.assert_called_once_with(self.request)
+        self.mock_build_chat_messages.assert_called_once_with(self.request, media_supported=True)
         self.mock_is_streaming_request.assert_called_once_with(ctx=self.ctx)
         cast(MagicMock, self.ctx.send_chunk).assert_not_called()
         self.mock_ollama_client_instance.chat.assert_awaited_once_with(
@@ -442,7 +444,7 @@ class TestOllamaModelChatWithOllama(unittest.IsolatedAsyncioTestCase):
 
         assert response is not None
         self.assertEqual(response.message.content, 'chunk1chunk2')
-        self.mock_build_chat_messages.assert_called_once_with(self.request)
+        self.mock_build_chat_messages.assert_called_once_with(self.request, media_supported=True)
         self.mock_is_streaming_request.assert_called_once_with(ctx=self.ctx)
         self.mock_ollama_client_instance.chat.assert_awaited_once_with(
             model=self.model_definition.name,
@@ -634,6 +636,20 @@ class TestOllamaModelChatWithOllama(unittest.IsolatedAsyncioTestCase):
 
         self.mock_ollama_client_instance.chat.assert_awaited_once()
         cast(MagicMock, self.ctx.send_chunk).assert_not_called()
+
+    async def test_chat_forwards_media_supported_false(self) -> None:
+        """_chat_with_ollama forwards model_definition.media=False to build_chat_messages."""
+        model = OllamaModel(
+            client=self.mock_ollama_client_factory,
+            model_definition=_ResolvedModel(name='text-only-model', media=False),
+        )
+        self.mock_ollama_client_instance.chat.return_value = ollama_api.ChatResponse(
+            message=ollama_api.Message(role='assistant', content='ok')
+        )
+        with patch.object(model, 'build_chat_messages', new_callable=AsyncMock, return_value=[]) as mock_build:
+            await model._chat_with_ollama(self.request, self.ctx)
+
+        mock_build.assert_awaited_once_with(self.request, media_supported=False)
 
 
 def test_convert_parameters_empty_schema_returns_none() -> None:
@@ -1222,6 +1238,528 @@ class TestBuildChatMessagesWithTools(unittest.IsolatedAsyncioTestCase):
         assert [(m.role, m.tool_name, m.content, m.images) for m in messages] == [
             ('tool', 'getCurrentTime', '18:00', None)
         ]
+
+
+class TestBuildChatMessagesWithMultipartTools(unittest.IsolatedAsyncioTestCase):
+    """Tests for build_chat_messages with multipart ToolResponse.content."""
+
+    async def test_wire_dicts_deliver_text_resource_omission_and_trailing_image_bytes(self) -> None:
+        """Wire dicts from Part.from_tool_response deliver text, resource, notes, and image bytes."""
+        png_bytes = b'\x89PNG\r\n\x1a\n'
+        png_b64 = base64.b64encode(png_bytes).decode()
+        request = ModelRequest(
+            messages=[
+                Message(
+                    role=Role.TOOL,
+                    content=[
+                        Part.from_tool_response(
+                            name='get_current_weather',
+                            ref='0',
+                            output='sunny',
+                            content=[
+                                Part.from_text('map attached'),
+                                Part.from_media(f'data:image/png;base64,{png_b64}', content_type='image/png'),
+                                Part.from_media('data:application/pdf;base64,JVBERi0='),
+                                Part.model_validate({'resource': {'uri': 'https://example.com/forecast'}}),
+                            ],
+                        )
+                    ],
+                )
+            ]
+        )
+        # Confirm Part.from_tool_response stored camelCase wire dicts.
+        tool_response = request.messages[0].content[0].tool_response
+        assert tool_response is not None
+        assert tool_response.content is not None
+        assert isinstance(tool_response.content[1], dict)
+
+        messages = await OllamaModel.build_chat_messages(request)
+
+        assert len(messages) == 2
+        assert messages[0].role == 'tool'
+        assert messages[0].tool_name == 'get_current_weather'
+        assert messages[0].content == (
+            'sunny\n\nmap attached\n\n'
+            '[application/pdf content omitted: not supported by the model]\n\n'
+            'Resource: https://example.com/forecast'
+        )
+        assert messages[0].images is None
+
+        assert messages[1].role == 'user'
+        assert messages[1].content == 'Images returned by the tool calls above:'
+        assert messages[1].images is not None
+        assert len(messages[1].images) == 1
+        assert isinstance(messages[1].images[0].value, bytes)
+        assert messages[1].images[0].value == png_bytes
+
+    async def test_part_objects_in_tool_response_content(self) -> None:
+        """Raw Part objects in ToolResponse.content work identically to wire dicts."""
+        png_bytes = b'\x89PNG\r\n\x1a\n'
+        png_b64 = base64.b64encode(png_bytes).decode()
+        request = ModelRequest(
+            messages=[
+                Message(
+                    role=Role.TOOL,
+                    content=[
+                        Part(
+                            tool_response=ToolResponse(
+                                name='inspect_chart',
+                                ref='0',
+                                output={'status': 'ok'},
+                                content=[
+                                    Part.from_text('chart summary'),
+                                    Part.from_media(f'data:image/png;base64,{png_b64}', content_type='image/png'),
+                                    Part.model_validate({'resource': {'uri': 'file:///charts/q4.png'}}),
+                                    Part.from_data({'rows': 3}),
+                                ],
+                            )
+                        )
+                    ],
+                )
+            ]
+        )
+
+        messages = await OllamaModel.build_chat_messages(request)
+
+        assert len(messages) == 2
+        assert messages[0].role == 'tool'
+        assert messages[0].tool_name == 'inspect_chart'
+        assert messages[0].content == (
+            '{"status": "ok"}\n\nchart summary\n\nResource: file:///charts/q4.png\n\n{"rows": 3}'
+        )
+        assert messages[1].role == 'user'
+        assert messages[1].images is not None
+        assert len(messages[1].images) == 1
+        assert isinstance(messages[1].images[0].value, bytes)
+        assert messages[1].images[0].value == png_bytes
+
+    async def test_unrecognized_wire_item_falls_back_to_json_text(self) -> None:
+        """An invalid item in ToolResponse.content degrades to JSON text instead of raising."""
+        request = ModelRequest(
+            messages=[
+                Message(
+                    role=Role.TOOL,
+                    content=[
+                        Part(
+                            tool_response=ToolResponse(
+                                name='legacy_tool',
+                                output=None,
+                                content=[{'unexpectedKey': 123}],
+                            )
+                        )
+                    ],
+                )
+            ]
+        )
+
+        messages = await OllamaModel.build_chat_messages(request)
+
+        assert len(messages) == 1
+        assert messages[0].role == 'tool'
+        assert messages[0].content == '{"unexpectedKey": 123}'
+
+    async def test_output_none_omits_null_and_empty_both_emits_empty_string(self) -> None:
+        """output=None omits 'null' when content is present and emits '' when both are empty."""
+        request = ModelRequest(
+            messages=[
+                Message(
+                    role=Role.TOOL,
+                    content=[
+                        Part.from_tool_response(
+                            name='with_content', output=None, content=[Part.from_text('only text')]
+                        ),
+                        Part.from_tool_response(name='empty_both', output=None),
+                    ],
+                )
+            ]
+        )
+
+        messages = await OllamaModel.build_chat_messages(request)
+
+        assert [(m.role, m.tool_name, m.content) for m in messages] == [
+            ('tool', 'with_content', 'only text'),
+            ('tool', 'empty_both', ''),
+        ]
+
+    async def test_non_image_http_urls_never_call_resolve_image(self) -> None:
+        """Non-image HTTP URLs degrade to text notes before _resolve_image is ever called."""
+        request = ModelRequest(
+            messages=[
+                Message(
+                    role=Role.TOOL,
+                    content=[
+                        Part.from_tool_response(
+                            name='fetch_attachments',
+                            output=None,
+                            content=[
+                                Part.from_media('https://example.com/report.pdf'),
+                                Part.from_media('https://example.com/clip.mp3', content_type='audio/mp3'),
+                                Part.from_media('https://example.com/notes.txt', content_type='text/plain'),
+                                Part.from_media('https://example.com/opaque'),
+                            ],
+                        )
+                    ],
+                )
+            ]
+        )
+
+        with patch.object(OllamaModel, '_resolve_image', new_callable=AsyncMock) as mock_resolve:
+            messages = await OllamaModel.build_chat_messages(request)
+
+        mock_resolve.assert_not_awaited()
+        assert len(messages) == 1
+        assert messages[0].role == 'tool'
+        assert messages[0].content == (
+            '[application/pdf content omitted: not supported by the model]\n\n'
+            '[audio/mp3 content omitted: not supported by the model]\n\n'
+            '[text/plain content omitted: not supported by the model]\n\n'
+            '[media content omitted: not supported by the model]'
+        )
+
+    async def test_http_image_url_downloads_bytes_when_media_supported(self) -> None:
+        """An HTTP image/* URL in tool content resolves to bytes via _resolve_image."""
+        img_bytes = b'\xff\xd8\xff\xe0'
+        request = ModelRequest(
+            messages=[
+                Message(
+                    role=Role.TOOL,
+                    content=[
+                        Part.from_tool_response(
+                            name='screenshot',
+                            output='captured',
+                            content=[Part.from_media('https://example.com/screen.jpg', content_type='image/jpeg')],
+                        )
+                    ],
+                )
+            ]
+        )
+
+        with patch.object(
+            OllamaModel, '_resolve_image', new_callable=AsyncMock, return_value=img_bytes
+        ) as mock_resolve:
+            messages = await OllamaModel.build_chat_messages(request, media_supported=True)
+
+        mock_resolve.assert_awaited_once_with('https://example.com/screen.jpg')
+        assert len(messages) == 2
+        assert messages[0].content == 'captured'
+        assert messages[1].role == 'user'
+        assert messages[1].images is not None
+        assert isinstance(messages[1].images[0].value, bytes)
+        assert messages[1].images[0].value == img_bytes
+
+    async def test_media_supported_false_degrades_images_without_downloading(self) -> None:
+        """When media_supported=False, images become omission notes with no trailing user message."""
+        png_b64 = base64.b64encode(b'\x89PNG\r\n\x1a\n').decode()
+        request = ModelRequest(
+            messages=[
+                Message(
+                    role=Role.TOOL,
+                    content=[
+                        Part.from_tool_response(
+                            name='take_photo',
+                            output='done',
+                            content=[
+                                Part.from_media(f'data:image/png;base64,{png_b64}', content_type='image/png'),
+                                Part.from_media('https://example.com/photo.jpg', content_type='image/jpeg'),
+                            ],
+                        )
+                    ],
+                )
+            ]
+        )
+
+        with patch.object(OllamaModel, '_resolve_image', new_callable=AsyncMock) as mock_resolve:
+            messages = await OllamaModel.build_chat_messages(request, media_supported=False)
+
+        mock_resolve.assert_not_awaited()
+        assert len(messages) == 1
+        assert messages[0].role == 'tool'
+        assert messages[0].content == (
+            'done\n\n'
+            '[image/png content omitted: not supported by the model]\n\n'
+            '[image/jpeg content omitted: not supported by the model]'
+        )
+
+    async def test_parallel_tool_calls_emit_all_tool_messages_before_single_user_message(self) -> None:
+        """Parallel tool responses emit all tool messages first, then one trailing user message."""
+        img1 = b'\x89PNG-one'
+        img2 = b'\x89PNG-two'
+        request = ModelRequest(
+            messages=[
+                Message(
+                    role=Role.TOOL,
+                    content=[
+                        Part.from_tool_response(
+                            name='tool_a',
+                            ref='0',
+                            output='first',
+                            content=[
+                                Part.from_media(
+                                    f'data:image/png;base64,{base64.b64encode(img1).decode()}',
+                                    content_type='image/png',
+                                )
+                            ],
+                        ),
+                        Part.from_tool_response(
+                            name='tool_b',
+                            ref='1',
+                            output='second',
+                            content=[
+                                Part.from_media(
+                                    f'data:image/png;base64,{base64.b64encode(img2).decode()}',
+                                    content_type='image/png',
+                                )
+                            ],
+                        ),
+                    ],
+                )
+            ]
+        )
+
+        messages = await OllamaModel.build_chat_messages(request)
+
+        assert len(messages) == 3
+        assert [(m.role, m.tool_name, m.content) for m in messages[:2]] == [
+            ('tool', 'tool_a', 'first'),
+            ('tool', 'tool_b', 'second'),
+        ]
+        assert messages[2].role == 'user'
+        assert messages[2].content == 'Images returned by the tool calls above:'
+        assert messages[2].images is not None
+        assert [img.value for img in messages[2].images] == [img1, img2]
+        assert all(isinstance(img.value, bytes) for img in messages[2].images)
+
+    async def test_inline_text_data_urls_base64_percent_encoded_and_malformed(self) -> None:
+        """Inline text/* data URLs decode multi-param base64 and percent-encoded payloads; malformed degrade."""
+        utf8_b64 = base64.b64encode('héllo world'.encode()).decode()
+        request = ModelRequest(
+            messages=[
+                Message(
+                    role=Role.TOOL,
+                    content=[
+                        Part.from_tool_response(
+                            name='read_files',
+                            output=None,
+                            content=[
+                                Part.from_media(f'data:text/plain;charset=utf-8;base64,{utf8_b64}'),
+                                Part.from_media('data:text/plain,hello%20world'),
+                                Part.from_media('data:text/plain;charset=utf-8,caf%C3%A9'),
+                                Part.from_media('data:text/plain;base64,not-valid-base64!!!'),
+                                Part.from_media('data:text/plain'),
+                                Part.from_media('data:image/png;base64,not-valid-base64!!!'),
+                                Part.from_media('data:image/png'),
+                            ],
+                        )
+                    ],
+                )
+            ]
+        )
+
+        messages = await OllamaModel.build_chat_messages(request)
+
+        assert len(messages) == 1
+        assert messages[0].role == 'tool'
+        assert messages[0].content == (
+            'héllo world\n\n'
+            'hello world\n\n'
+            'café\n\n'
+            '[text/plain content omitted: not supported by the model]\n\n'
+            '[text/plain content omitted: not supported by the model]\n\n'
+            '[image/png content omitted: not supported by the model]\n\n'
+            '[image/png content omitted: not supported by the model]'
+        )
+
+    async def test_empty_non_base64_and_svg_images_degrade_to_omission_notes(self) -> None:
+        """Empty image payloads, non-base64 data:image/*, and image/svg+xml degrade to omission notes."""
+        svg_b64 = base64.b64encode(b'<svg/>').decode()
+        request = ModelRequest(
+            messages=[
+                Message(
+                    role=Role.TOOL,
+                    content=[
+                        Part(
+                            tool_response=ToolResponse(
+                                name='render_assets',
+                                output=None,
+                                content=[
+                                    Part.from_media('data:image/png;base64,', content_type='image/png'),
+                                    Part.from_media('data:image/png,', content_type='image/png'),
+                                    Part.from_media('data:image/png,raw-not-base64', content_type='image/png'),
+                                    Part.from_media('', content_type='image/png'),
+                                    Part.from_media(
+                                        f'data:image/svg+xml;base64,{svg_b64}', content_type='image/svg+xml'
+                                    ),
+                                ],
+                            )
+                        )
+                    ],
+                )
+            ]
+        )
+
+        messages = await OllamaModel.build_chat_messages(request)
+
+        assert len(messages) == 1
+        assert messages[0].role == 'tool'
+        assert messages[0].content == (
+            '[image/png content omitted: not supported by the model]\n\n'
+            '[image/png content omitted: not supported by the model]\n\n'
+            '[image/png content omitted: not supported by the model]\n\n'
+            '[image/png content omitted: not supported by the model]\n\n'
+            '[image/svg+xml content omitted: not supported by the model]'
+        )
+
+    async def test_httpx_errors_on_tool_image_download_degrade_to_omission_note(self) -> None:
+        """ConnectError and HTTPStatusError when downloading tool images degrade to omission notes."""
+        http_req = httpx.Request('GET', 'https://example.com/a.png')
+        http_resp = httpx.Response(503, request=http_req)
+        errors: list[Exception] = [
+            httpx.ConnectError('dns failed', request=http_req),
+            httpx.HTTPStatusError('503 Service Unavailable', request=http_req, response=http_resp),
+        ]
+        request = ModelRequest(
+            messages=[
+                Message(
+                    role=Role.TOOL,
+                    content=[
+                        Part.from_tool_response(
+                            name='fetch_images',
+                            output='done',
+                            content=[
+                                Part.from_media('https://example.com/a.png', content_type='image/png'),
+                                Part.from_media('https://example.com/b.jpg', content_type='image/jpeg'),
+                            ],
+                        )
+                    ],
+                )
+            ]
+        )
+
+        with patch.object(OllamaModel, '_resolve_image', new_callable=AsyncMock, side_effect=errors):
+            messages = await OllamaModel.build_chat_messages(request)
+
+        assert len(messages) == 1
+        assert messages[0].role == 'tool'
+        assert messages[0].content == (
+            'done\n\n'
+            '[image/png content omitted: not supported by the model]\n\n'
+            '[image/jpeg content omitted: not supported by the model]'
+        )
+
+    async def test_non_ascii_base64_and_malformed_urls_degrade_to_omission_notes(self) -> None:
+        """Non-ASCII base64, invalid HTTP ports, and malformed bracketed hostnames degrade to omission notes."""
+        request = ModelRequest(
+            messages=[
+                Message(
+                    role=Role.TOOL,
+                    content=[
+                        Part.from_tool_response(
+                            name='fetch_bad_media',
+                            output='done',
+                            content=[
+                                Part.from_media('data:image/png;base64,éééé', content_type='image/png'),
+                                Part.from_media('http://example.com:abc/a.png', content_type='image/png'),
+                                Part.from_media('http://[invalid/a.png'),
+                            ],
+                        )
+                    ],
+                )
+            ]
+        )
+
+        messages = await OllamaModel.build_chat_messages(request)
+
+        assert len(messages) == 1
+        assert messages[0].role == 'tool'
+        assert messages[0].content == (
+            'done\n\n'
+            '[image/png content omitted: not supported by the model]\n\n'
+            '[image/png content omitted: not supported by the model]\n\n'
+            '[media content omitted: not supported by the model]'
+        )
+
+    async def test_data_url_charset_decoding_and_implicit_text_plain_header(self) -> None:
+        """data: URLs honor charset= (falling back to utf-8) and default data:charset=utf-8,... to text/plain."""
+        request = ModelRequest(
+            messages=[
+                Message(
+                    role=Role.TOOL,
+                    content=[
+                        Part.from_tool_response(
+                            name='read_encoded',
+                            output=None,
+                            content=[
+                                Part.from_media('data:text/plain;charset=latin-1,caf%E9'),
+                                Part.from_media('data:charset=utf-8,hello'),
+                                Part.from_media('data:text/plain;charset=no-such-encoding,fallback'),
+                            ],
+                        )
+                    ],
+                )
+            ]
+        )
+
+        messages = await OllamaModel.build_chat_messages(request)
+
+        assert len(messages) == 1
+        assert messages[0].role == 'tool'
+        assert messages[0].content == 'café\n\nhello\n\nfallback'
+
+    async def test_consecutive_tool_messages_flush_single_user_image_message_after_all_tools(self) -> None:
+        """Contiguous Role.TOOL messages flush one combined role='user' image message after the last tool message."""
+        img1 = b'\x89PNG-first'
+        img2 = b'\x89PNG-second'
+        request = ModelRequest(
+            messages=[
+                Message(
+                    role=Role.TOOL,
+                    content=[
+                        Part.from_tool_response(
+                            name='tool_a',
+                            ref='0',
+                            output='first',
+                            content=[
+                                Part.from_media(
+                                    f'data:image/png;base64,{base64.b64encode(img1).decode()}',
+                                    content_type='image/png',
+                                )
+                            ],
+                        )
+                    ],
+                ),
+                Message(
+                    role=Role.TOOL,
+                    content=[
+                        Part.from_tool_response(
+                            name='tool_b',
+                            ref='1',
+                            output='second',
+                            content=[
+                                Part.from_media(
+                                    f'data:image/png;base64,{base64.b64encode(img2).decode()}',
+                                    content_type='image/png',
+                                )
+                            ],
+                        )
+                    ],
+                ),
+                Message(role=Role.MODEL, content=[Part.from_text('Thanks!')]),
+            ]
+        )
+
+        messages = await OllamaModel.build_chat_messages(request)
+
+        assert len(messages) == 4
+        assert [(m.role, m.tool_name, m.content) for m in messages[:2]] == [
+            ('tool', 'tool_a', 'first'),
+            ('tool', 'tool_b', 'second'),
+        ]
+        assert messages[2].role == 'user'
+        assert messages[2].content == 'Images returned by the tool calls above:'
+        assert messages[2].images is not None
+        assert [img.value for img in messages[2].images] == [img1, img2]
+        assert messages[3].role == 'assistant'
+        assert messages[3].content == 'Thanks!'
 
 
 class TestToOllamaRole:

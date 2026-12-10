@@ -23,7 +23,9 @@ the raw response dict.
 
 import base64
 import json
+import re
 from typing import Any
+from urllib.parse import unquote_to_bytes
 
 from pydantic import ValidationError
 
@@ -312,6 +314,189 @@ def _tool_response_text(output: Any) -> str:  # noqa: ANN401
         raise GenkitError(message=f'bedrock: marshal tool response: {e}', status='INVALID_ARGUMENT') from e
 
 
+def _is_tool_error(metadata: dict[str, Any] | None) -> bool:  # noqa: ANN401
+    if not isinstance(metadata, dict):
+        return False
+    return bool(metadata.get('isError') or metadata.get('is_error'))
+
+
+def _next_document_name(doc_counter: list[int]) -> str:
+    doc_counter[0] += 1
+    if doc_counter[0] == 1:
+        return 'document'
+    return f'document-{doc_counter[0]}'
+
+
+def _omitted_media_block(mime: str, reason: str = 'not supported by the model') -> dict[str, Any]:
+    label = mime or 'media'
+    return {'text': f'[{label} content omitted: {reason}]'}
+
+
+def _parse_data_url(url: str) -> tuple[str | None, str, bool, str] | None:
+    """Parses a data URL into ``(mime, charset, is_base64, data)`` or None if malformed."""
+    header, sep, data_part = url.partition(',')
+    if not sep:
+        return None
+    meta = header[5:]  # strip 'data:'
+    tokens = [token.strip() for token in meta.split(';')]
+    if tokens and tokens[0] and '=' not in tokens[0] and tokens[0].lower() != 'base64':
+        url_mime: str | None = tokens[0].lower()
+        param_tokens = tokens[1:]
+    else:
+        url_mime = None
+        param_tokens = tokens
+    is_base64 = False
+    charset = 'utf-8'
+    for token in param_tokens:
+        lowered = token.lower()
+        if lowered == 'base64':
+            is_base64 = True
+        elif lowered.startswith('charset='):
+            value = token.split('=', 1)[1].strip()
+            if value:
+                charset = value
+    return url_mime, charset, is_base64, data_part
+
+
+def _decode_text_bytes(raw: bytes, charset: str) -> str:
+    try:
+        return raw.decode(charset, errors='replace')
+    except LookupError:
+        return raw.decode('utf-8', errors='replace')
+
+
+def _tool_media_to_block(part: Part, doc_counter: list[int]) -> dict[str, Any]:
+    """Converts a media part inside ``toolResult.content`` without raising on unsupported media.
+
+    Inline ``text/*`` data URLs decode directly to text blocks so they don't burn
+    Bedrock document slots; unsupported media and malformed payloads degrade to
+    descriptive text notes.
+    """
+    media = part.media
+    if media is None:
+        return _omitted_media_block('', 'empty media payload')
+    explicit_mime = (media.content_type or '').split(';', 1)[0].strip().lower()
+    url = (media.url or '').strip()
+    if not url:
+        return _omitted_media_block(explicit_mime, 'empty media payload')
+
+    if url[:5].lower() == 'data:':
+        parsed = _parse_data_url(url)
+        if parsed is None:
+            return _omitted_media_block(explicit_mime, 'malformed data URL')
+        url_mime, charset, is_base64, data_part = parsed
+        mime = explicit_mime or url_mime or 'text/plain'
+        if mime.startswith('text/'):
+            if is_base64:
+                try:
+                    raw = base64.b64decode(re.sub(r'\s+', '', data_part), validate=True)
+                except (ValueError, TypeError):
+                    return _omitted_media_block(mime, 'malformed base64 payload')
+                return {'text': _decode_text_bytes(raw, charset)}
+            return {'text': _decode_text_bytes(unquote_to_bytes(data_part), charset)}
+        if not is_base64:
+            return _omitted_media_block(mime)
+        image_format = IMAGE_FORMATS.get(mime)
+        document_format = DOCUMENT_FORMATS.get(mime)
+        if image_format is None and document_format is None:
+            return _omitted_media_block(mime)
+        try:
+            raw = base64.b64decode(re.sub(r'\s+', '', data_part), validate=True)
+        except (ValueError, TypeError):
+            return _omitted_media_block(mime, 'malformed base64 payload')
+        if not raw:
+            return _omitted_media_block(mime, 'empty media payload')
+        if image_format is not None:
+            return {'image': {'format': image_format, 'source': {'bytes': raw}}}
+        return {
+            'document': {
+                'format': document_format,
+                'name': _next_document_name(doc_counter),
+                'source': {'bytes': raw},
+            }
+        }
+
+    if '://' in url:
+        return _omitted_media_block(explicit_mime)
+
+    mime = explicit_mime
+    if not mime:
+        return _omitted_media_block('')
+    if mime.startswith('text/'):
+        try:
+            raw = base64.b64decode(re.sub(r'\s+', '', url), validate=True)
+        except (ValueError, TypeError):
+            return _omitted_media_block(mime, 'malformed base64 payload')
+        return {'text': _decode_text_bytes(raw, 'utf-8')}
+    image_format = IMAGE_FORMATS.get(mime)
+    document_format = DOCUMENT_FORMATS.get(mime)
+    if image_format is None and document_format is None:
+        return _omitted_media_block(mime)
+    try:
+        raw = base64.b64decode(re.sub(r'\s+', '', url), validate=True)
+    except (ValueError, TypeError):
+        return _omitted_media_block(mime, 'malformed base64 payload')
+    if not raw:
+        return _omitted_media_block(mime, 'empty media payload')
+    if image_format is not None:
+        return {'image': {'format': image_format, 'source': {'bytes': raw}}}
+    return {
+        'document': {
+            'format': document_format,
+            'name': _next_document_name(doc_counter),
+            'source': {'bytes': raw},
+        }
+    }
+
+
+def _tool_content_item_to_blocks(item: Any, doc_counter: list[int]) -> list[dict[str, Any]]:  # noqa: ANN401
+    if isinstance(item, Part):
+        part = item
+    else:
+        try:
+            part = Part.model_validate(item)
+        except ValidationError:
+            return [{'text': json.dumps(item, default=str)}]
+    if part.text is not None:
+        return [{'text': part.text}]
+    if part.media is not None:
+        return [_tool_media_to_block(part, doc_counter)]
+    if part.resource is not None:
+        return [{'text': f'Resource: {part.resource.uri}'}]
+    if part.custom is not None:
+        return [{'text': json.dumps(part.custom, default=str)}]
+    if part.data is not None or (
+        'data' in part.model_fields_set
+        and part.reasoning is None
+        and part.tool_request is None
+        and part.tool_response is None
+    ):
+        return [{'text': json.dumps(part.data, default=str)}]
+    return []
+
+
+def _tool_response_to_block(part: Part, doc_counter: list[int]) -> dict[str, Any]:
+    tool_response = part.tool_response
+    if tool_response is None:
+        raise GenkitError(message='bedrock: tool response part has no tool_response', status='INVALID_ARGUMENT')
+    blocks: list[dict[str, Any]] = []
+    if tool_response.output is not None:
+        blocks.append({'text': _tool_response_text(tool_response.output)})
+    for item in tool_response.content or []:
+        if item is None:
+            continue
+        blocks.extend(_tool_content_item_to_blocks(item, doc_counter))
+    if not blocks:
+        blocks.append({'text': ''})
+    return {
+        'toolResult': {
+            'toolUseId': _tool_use_id(tool_response.ref, 'tool response'),
+            'content': blocks,
+            'status': 'error' if _is_tool_error(part.metadata) else 'success',
+        }
+    }
+
+
 def _reasoning_part_to_blocks(part: Part) -> list[dict[str, Any]]:
     """Converts a reasoning part back to Converse reasoningContent blocks.
 
@@ -342,7 +527,7 @@ def _tool_use_id(ref: str | None, label: str) -> str:
     return ref
 
 
-def _part_to_blocks(part: Part) -> list[dict[str, Any]]:
+def _part_to_blocks(part: Part, doc_counter: list[int] | None = None) -> list[dict[str, Any]]:
     """Converts one Genkit part to Converse content blocks.
 
     Unknown part kinds are silently dropped so a foreign part cannot fail a
@@ -363,15 +548,7 @@ def _part_to_blocks(part: Part) -> list[dict[str, Any]]:
         ]
     tool_response = part.tool_response
     if tool_response is not None:
-        return [
-            {
-                'toolResult': {
-                    'toolUseId': _tool_use_id(tool_response.ref, 'tool response'),
-                    'content': [{'text': _tool_response_text(tool_response.output)}],
-                    'status': 'success',
-                }
-            }
-        ]
+        return [_tool_response_to_block(part, doc_counter if doc_counter is not None else [0])]
     cache_type = _cache_point_type(part)
     if cache_type is not None:
         return [{'cachePoint': {'type': cache_type}}]
@@ -420,10 +597,11 @@ def convert_messages(
         # errors even when its message converts to nothing.
         role = to_bedrock_role(message.role)
         blocks: list[dict[str, Any]] = []
+        doc_counter = [0]
         for part in message.content or []:
             if part is None:
                 continue
-            blocks.extend(_part_to_blocks(part))
+            blocks.extend(_part_to_blocks(part, doc_counter))
         if not blocks:
             continue
         converse_messages.append({'role': role, 'content': blocks})

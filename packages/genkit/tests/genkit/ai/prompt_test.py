@@ -519,7 +519,7 @@ async def test_prompt_action_binds_dap_selector() -> None:
     async def echo_fn(x: str) -> str:
         return x
 
-    echo = Action(name='echo', kind=ActionKind.TOOL, fn=echo_fn, metadata={'name': 'echo'})
+    echo = Action(name='echo', kind=ActionKind.TOOL_V2, fn=echo_fn, metadata={'name': 'echo'})
 
     async def dap_fn() -> DapValue:
         return {'tool': [echo]}
@@ -535,7 +535,7 @@ async def test_prompt_action_binds_dap_selector() -> None:
     assert isinstance(request, ModelRequest)
     assert request.tools is not None
     assert [t.name for t in request.tools] == ['echo']
-    assert 'echo' not in ai._registry._entries.get(ActionKind.TOOL, {})
+    assert 'echo' not in ai._registry._entries.get(ActionKind.TOOL_V2, {})
 
 
 @pytest.mark.asyncio
@@ -1661,7 +1661,7 @@ async def test_prompt_inline_tool_object_runs(where: str) -> None:
     assert ran == ['check_stock']
     assert res.text == 'done'
     # Registered on the call's child registry only.
-    assert await ai._registry.resolve_action(ActionKind.TOOL, 'check_stock') is None
+    assert await ai._registry.resolve_action(ActionKind.TOOL_V2, 'check_stock') is None
 
 
 @pytest.mark.asyncio

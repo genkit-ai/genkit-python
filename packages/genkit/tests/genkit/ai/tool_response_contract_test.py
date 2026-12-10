@@ -1,7 +1,11 @@
 # Copyright 2026 Google LLC
 # SPDX-License-Identifier: Apache-2.0
 
-"""The return annotation is the schema the model sees. ``await tool(...)`` returns what the function returned."""
+"""The return annotation is the schema the model sees.
+
+``await tool(...)`` returns what the handler returns; ``tool.run(...)`` returns
+the ``MultipartToolResponse`` wire envelope.
+"""
 
 from __future__ import annotations
 
@@ -29,7 +33,7 @@ from genkit._ai._tools import define_tool
 from genkit._core._action import Action
 from genkit._core._registry import Registry
 from genkit._core._schema import to_json_schema
-from genkit.model import ToolRequest, ToolResponse
+from genkit.model import ModelContext, ModelRequest, ToolRequest, ToolResponse
 from genkit.plugin_api import ActionKind
 from genkit.testing import ScriptedModel, define_scripted_model
 
@@ -109,7 +113,7 @@ async def test_await_tool_built_from_raw_action_returning_response_returns_multi
         return MultipartToolResponse(output=ShotOut(ok=True, label='lab'), content=[_png()], metadata={'src': 'cam'})
 
     ai = Genkit()
-    ai._registry.register_action_from_instance(Action(name='shot', kind=ActionKind.TOOL, fn=raw_shot))
+    ai._registry.register_action_from_instance(Action(name='shot', kind=ActionKind.TOOL_V2, fn=raw_shot))
     handle = await ai.lookup_tool('shot')
     assert isinstance(handle, Tool)
     out = await handle()
@@ -158,7 +162,7 @@ async def test_await_tool_returning_none_returns_none() -> None:
 
 @pytest.mark.asyncio
 async def test_await_dict_tool_returns_the_dict() -> None:
-    """`await stamp()` on a `-> dict` tool returns the dict as built, datetimes still datetimes."""
+    """`await stamp()` on a `-> dict` tool returns the dict with datetimes preserved."""
     ai = Genkit()
     when = datetime(2026, 8, 25, 12, 0)
 
@@ -169,6 +173,29 @@ async def test_await_dict_tool_returns_the_dict() -> None:
     out = await stamp()
     assert out == {'when': when, 'ok': True}
     assert isinstance(out['when'], datetime)
+
+
+@pytest.mark.asyncio
+async def test_direct_call_vs_wire_run_contract_for_plain_and_multipart_tools() -> None:
+    """Plain tools return T on direct call and the envelope on .run(); multipart tools return the envelope on both."""
+    ai = Genkit()
+
+    @ai.tool(name='menu_price')
+    async def menu_price(dish: str) -> float:
+        return 14.5 if dish == 'ramen' else 0.0
+
+    assert await menu_price('ramen') == 14.5
+    assert (await menu_price.run('ramen')).response == MultipartToolResponse(output=14.5)
+    assert menu_price.output_schema == {'type': 'number'}
+
+    @ai.tool(name='snap_shot')
+    async def snap_shot() -> MultipartToolResponse[ShotOut]:
+        return MultipartToolResponse(output=ShotOut(ok=True, label='lab'), content=[_png()])
+
+    expected = MultipartToolResponse(output=ShotOut(ok=True, label='lab'), content=[_png()])
+    assert await snap_shot() == expected
+    assert (await snap_shot.run()).response == expected
+    assert snap_shot.output_schema == ShotOut.model_json_schema()
 
 
 @pytest.mark.asyncio
@@ -195,17 +222,17 @@ async def test_generate_str_tool_message_has_string_and_no_media() -> None:
 
 
 @pytest.mark.asyncio
-async def test_tool_v2_run_str_tool_still_returns_multipart_tool_response() -> None:
-    """Running `/tool.v2/weather`, what the Dev UI runs, still returns a MultipartToolResponse."""
+async def test_tool_v2_run_str_tool_returns_multipart_tool_response() -> None:
+    """Running `/tool.v2/weather`, the single registered tool action, returns MultipartToolResponse."""
     ai = Genkit()
 
     @ai.tool(name='weather')
     async def weather(city: str) -> str:
         return f'Sunny in {city}'
 
-    assert (await weather.run('Austin')).response == 'Sunny in Austin'
+    assert (await weather.run('Austin')).response == MultipartToolResponse(output='Sunny in Austin')
     wire = await ai._registry.resolve_action_by_key('/tool.v2/weather')
-    assert wire is not None
+    assert wire is weather
     ran = await wire.run('Austin')
     assert isinstance(ran.response, MultipartToolResponse)
     assert ran.response.output == 'Sunny in Austin'
@@ -214,7 +241,7 @@ async def test_tool_v2_run_str_tool_still_returns_multipart_tool_response() -> N
 
 
 @pytest.mark.asyncio
-async def test_await_pydantic_tool_returns_the_model_instance() -> None:
+async def test_await_pydantic_tool_returns_model_instance() -> None:
     """`await shot()` on a `-> ShotOut` tool returns the ShotOut instance, not a dict."""
     ai = Genkit()
 
@@ -333,17 +360,18 @@ async def test_generate_bare_multipart_puts_png_on_the_tool_message_with_no_sche
 
 
 @pytest.mark.asyncio
-async def test_await_multipart_annotated_tool_with_bare_return_returns_the_bare_value() -> None:
-    """`await shot()` on a `-> MultipartToolResponse[ShotOut]` tool that returns a bare ShotOut returns that ShotOut."""
+async def test_await_multipart_annotated_tool_with_bare_return_wraps_in_response() -> None:
+    """`await shot()` on a `-> MultipartToolResponse[ShotOut]` tool returning bare ShotOut wraps it."""
     ai = Genkit()
 
     @ai.tool(name='shot')
     async def shot() -> MultipartToolResponse[ShotOut]:
         return ShotOut(ok=True, label='lab')  # type: ignore[return-value]
 
-    out: object = await shot()
-    assert isinstance(out, ShotOut)
-    assert out == ShotOut(ok=True, label='lab')
+    out = await shot()
+    assert isinstance(out, MultipartToolResponse)
+    assert isinstance(out.output, ShotOut)
+    assert out.output == ShotOut(ok=True, label='lab')
     assert shot.definition().output_schema == to_json_schema(ShotOut)
 
 
@@ -409,8 +437,8 @@ async def test_generate_response_without_parts_has_dump_and_no_media() -> None:
 
 
 @pytest.mark.asyncio
-async def test_tool_v2_run_multipart_shotout_returns_dump_and_png() -> None:
-    """Running `/tool.v2/screenshot` still returns a MultipartToolResponse with the {ok, label} dump and the PNG."""
+async def test_tool_v2_run_multipart_shotout_returns_model_and_png() -> None:
+    """Running `/tool.v2/screenshot` returns MultipartToolResponse with the typed ShotOut and the PNG."""
     ai = Genkit()
 
     @ai.tool(name='screenshot')
@@ -418,10 +446,10 @@ async def test_tool_v2_run_multipart_shotout_returns_dump_and_png() -> None:
         return MultipartToolResponse(output=ShotOut(ok=True, label='lab'), content=[_png()], metadata={'src': 'cam'})
 
     wire = await ai._registry.resolve_action_by_key('/tool.v2/screenshot')
-    assert wire is not None
+    assert wire is screenshot
     ran = await wire.run()
     assert isinstance(ran.response, MultipartToolResponse)
-    assert ran.response.output == SHOT
+    assert ran.response.output == ShotOut(ok=True, label='lab')
     assert ran.response.content == [_png()]
     assert ran.response.metadata == {'src': 'cam'}
 
@@ -513,7 +541,7 @@ async def test_optional_multipart_shotout_annotation_tells_model_shotout() -> No
 
 @pytest.mark.asyncio
 async def test_await_tool_return_types_match_annotation() -> None:
-    """Type checkers see `await tool(...)` as the function's own return type, context tools included."""
+    """Type checkers see `await tool(...)` as the handler return type and `tool.run().response` as the wire envelope."""
     ai = Genkit()
 
     @ai.tool()
@@ -541,6 +569,8 @@ async def test_await_tool_return_types_match_annotation() -> None:
     assert_type(await log_visit('Austin'), None)
     assert_type(await screenshot(), MultipartToolResponse[ShotOut])
     assert_type(await whoami(context={'user': 'u1'}), str)
+    assert_type((await add_pair.run(Pair(a=2, b=3))).response, MultipartToolResponse[int])
+    assert_type((await screenshot.run()).response, MultipartToolResponse[ShotOut])
     assert await whoami(context={'user': 'u1'}) == 'u1'
 
 
@@ -604,7 +634,7 @@ async def test_await_tool_with_unserializable_output_raises_invalid_argument() -
 
 @pytest.mark.asyncio
 async def test_generate_after_direct_call_sends_model_the_same_tool_output() -> None:
-    """`await shot()` then `ai.generate(tools=['shot'])`: the caller got ShotOut, the model still gets the dump."""
+    """`await shot()` then `ai.generate(tools=['shot'])`: direct call gets response, model gets dump."""
     ai = Genkit(model='scriptedModel')
     pm, _ = define_scripted_model(ai)
 
@@ -618,6 +648,158 @@ async def test_generate_after_direct_call_sends_model_the_same_tool_output() -> 
     tool_response, _ = _tool_response(generated)
     assert direct == ShotOut(ok=True, label='lab')
     assert tool_response.output == SHOT
+
+
+@pytest.mark.asyncio
+async def test_multipart_tool_response_allows_none_output_with_typed_schema() -> None:
+    """MultipartToolResponse(content=[...]) with output=None is valid even when T is non-optional."""
+    ai = Genkit()
+
+    @ai.tool(name='content_only')
+    async def content_only() -> MultipartToolResponse[ShotOut]:
+        return MultipartToolResponse(content=[_png()])
+
+    out = await content_only()
+    assert isinstance(out, MultipartToolResponse)
+    assert out.output is None
+    assert out.content == [_png()]
+    assert content_only.output_schema == to_json_schema(ShotOut)
+
+
+@pytest.mark.asyncio
+async def test_tool_validates_and_parses_non_none_output_against_declared_type() -> None:
+    """A dict matching the declared Pydantic output type is parsed; a bad shape raises INVALID_OUTPUT."""
+    ai = Genkit()
+
+    @ai.tool(name='dict_shot')
+    async def dict_shot() -> ShotOut:
+        return {'ok': True, 'label': 'lab'}  # type: ignore[return-value]
+
+    parsed = await dict_shot()
+    assert isinstance(parsed, ShotOut)
+    assert parsed == ShotOut(ok=True, label='lab')
+
+    @ai.tool(name='bad_shot')
+    async def bad_shot() -> ShotOut:
+        return {'ok': 'not-a-bool-maybe', 'wrong': 1}  # type: ignore[return-value]
+
+    with pytest.raises(GenkitError) as exc:
+        await bad_shot()
+    assert exc.value.status == 'INTERNAL'
+    assert exc.value.reason is ErrorReason.INVALID_OUTPUT
+
+
+@pytest.mark.asyncio
+async def test_plain_tool_returning_none_raises_invalid_output_when_non_optional() -> None:
+    """A plain tool returning None violates a non-optional return annotation."""
+    ai = Genkit()
+
+    @ai.tool(name='missing_str')
+    async def missing_str() -> str:
+        return None  # type: ignore[return-value]
+
+    with pytest.raises(GenkitError) as exc:
+        await missing_str()
+    assert exc.value.status == 'INTERNAL'
+    assert exc.value.reason is ErrorReason.INVALID_OUTPUT
+    assert missing_str._returns_envelope is False
+
+
+@pytest.mark.asyncio
+async def test_multipart_tool_parses_and_validates_non_none_output_against_inner_type() -> None:
+    """MultipartToolResponse[ShotOut] parses valid dict output and rejects mismatched shapes."""
+    ai = Genkit()
+
+    @ai.tool(name='multipart_dict')
+    async def multipart_dict() -> MultipartToolResponse[ShotOut]:
+        return MultipartToolResponse(output={'ok': True, 'label': 'cam'}, content=[_png()])  # type: ignore[arg-type]
+
+    assert multipart_dict._returns_envelope is True
+    parsed = await multipart_dict()
+    assert isinstance(parsed.output, ShotOut)
+    assert parsed.output == ShotOut(ok=True, label='cam')
+    assert parsed.content == [_png()]
+
+    @ai.tool(name='multipart_bad')
+    async def multipart_bad() -> MultipartToolResponse[ShotOut]:
+        return MultipartToolResponse(output={'wrong': 1})  # type: ignore[arg-type]
+
+    with pytest.raises(GenkitError) as exc:
+        await multipart_bad()
+    assert exc.value.status == 'INTERNAL'
+    assert exc.value.reason is ErrorReason.INVALID_OUTPUT
+
+
+def test_interrupt_respond_with_content() -> None:
+    """Part.respond carries multipart content and merges interruptResponse with tool metadata."""
+    note = Part.from_text('approved by kitchen')
+
+    req = Part.from_tool_request('approve', {'order': 1}, ref='call-1')
+    ans = req.respond(content=[_png(), note])
+    assert ans.tool_response is not None
+    assert ans.tool_response.output is None
+    assert ans.tool_response.content is not None
+    assert len(ans.tool_response.content) == 2
+    assert ans.metadata == {'interruptResponse': True}
+
+    # Passing a MultipartToolResponse with its own metadata merges interruptResponse cleanly.
+    from_tool = MultipartToolResponse(output='ok', content=[_png()], metadata={'source': 'cache'})
+    ans_merged = req.respond(from_tool, metadata={'by': 'jeff'})
+    assert ans_merged.tool_response is not None
+    assert ans_merged.tool_response.output == 'ok'
+    assert ans_merged.tool_response.content is not None
+    assert len(ans_merged.tool_response.content) == 1
+    assert ans_merged.metadata == {'source': 'cache', 'interruptResponse': {'by': 'jeff'}}
+
+    with pytest.raises(GenkitError) as exc:
+        req.respond(from_tool, content=[note])
+    assert exc.value.status == 'INVALID_ARGUMENT'
+
+
+@pytest.mark.asyncio
+async def test_interrupt_respond_with_content_reaches_model_on_resume() -> None:
+    """Resuming an interrupt with ``Part.respond(content=...)`` delivers wire content parts to the model."""
+    ai = Genkit()
+    seen_requests: list[ModelRequest] = []
+
+    async def scripted_model(request: ModelRequest, ctx: ModelContext) -> ModelResponse:
+        seen_requests.append(request)
+        if len(seen_requests) == 1:
+            return ModelResponse(
+                finish_reason=FinishReason.STOP,
+                message=Message(
+                    role=Role.MODEL,
+                    content=[Part.from_tool_request('approve', {'item': 'ramen'}, ref='req-1')],
+                ),
+            )
+        return ModelResponse(
+            finish_reason=FinishReason.STOP,
+            message=Message(role=Role.MODEL, content=[Part.from_text('approved')]),
+        )
+
+    ai.define_model(name='test/resume_scripted', fn=scripted_model)
+    approve = ai.define_interrupt('approve', description='Ask user to approve.')
+
+    paused = await ai.generate(model='test/resume_scripted', prompt='buy ramen', tools=[approve])
+    assert paused.interrupts
+    note = Part.from_text('receipt attached')
+    resumed = await ai.generate(
+        model='test/resume_scripted',
+        messages=paused.messages,
+        tools=[approve],
+        resume_respond=[paused.interrupts[0].respond(content=[_png(), note])],
+    )
+
+    assert resumed.text == 'approved'
+    assert len(seen_requests) == 2
+    tool_msgs = [m for m in seen_requests[1].messages if m.role == Role.TOOL]
+    assert len(tool_msgs) == 1
+    tr = tool_msgs[0].content[0].tool_response
+    assert tr is not None
+    assert tr.output is None
+    assert tr.content is not None
+    assert len(tr.content) == 2
+    assert tr.content[1] == {'text': 'receipt attached'}
 
 
 async def _generate_with_failing_tool(ai: Genkit, pm: ScriptedModel, *, name: str) -> ModelResponse:
@@ -740,3 +922,78 @@ async def test_tool_input_type_inference_across_shapes() -> None:
     # 4. Any/object tools take any input at the call site.
     assert await Tool(echo_object)(5) == '5'
     assert await Tool(ctx_then_any)({'dish': 'soup'}) == "{'dish': 'soup'}"
+
+
+@pytest.mark.asyncio
+async def test_optional_multipart_handler_returning_none_succeeds() -> None:
+    """-> MultipartToolResponse[ShotOut] | None allows returning None without raising INVALID_OUTPUT."""
+    ai = Genkit()
+
+    @ai.tool(name='optional_shot')
+    async def optional_shot() -> MultipartToolResponse[ShotOut] | None:
+        return None
+
+    # ty matches the `MultipartToolResponse[_O] | None` overload (no double-wrap)
+    # but solves `_O` inside the union as Unknown; pyright and pyrefly infer ShotOut.
+    assert await optional_shot() is None
+    ran = await optional_shot.run()
+    assert_type(ran.response, MultipartToolResponse[ShotOut])  # ty: ignore[type-assertion-failure]
+    assert ran.response == MultipartToolResponse(output=None)
+    streamed = await optional_shot.stream().response
+    assert_type(streamed, MultipartToolResponse[ShotOut])  # ty: ignore[type-assertion-failure]
+    assert streamed == MultipartToolResponse(output=None)
+    assert optional_shot.output_schema == to_json_schema(ShotOut)
+
+
+@pytest.mark.asyncio
+async def test_optional_multipart_handler_empty_envelope_not_unwrapped_to_none() -> None:
+    """Returning an empty MultipartToolResponse() from an optional multipart handler stays an envelope."""
+    ai = Genkit()
+
+    @ai.tool(name='optional_empty')
+    async def optional_empty(tag: str = 'a') -> MultipartToolResponse[ShotOut] | None:
+        return MultipartToolResponse() if tag == 'a' else None
+
+    direct_envelope = await optional_empty()
+    assert isinstance(direct_envelope, MultipartToolResponse)
+    assert direct_envelope == MultipartToolResponse()
+    assert await optional_empty('b') is None
+
+    ran_default = await optional_empty.run()
+    assert_type(ran_default.response, MultipartToolResponse[ShotOut])  # ty: ignore[type-assertion-failure]
+    assert ran_default.response == MultipartToolResponse()
+    ran_explicit = await optional_empty.run('b')
+    assert_type(ran_explicit.response, MultipartToolResponse[ShotOut])  # ty: ignore[type-assertion-failure]
+    assert ran_explicit.response == MultipartToolResponse(output=None)
+
+    streamed_default = await optional_empty.stream().response
+    assert_type(streamed_default, MultipartToolResponse[ShotOut])  # ty: ignore[type-assertion-failure]
+    streamed_explicit = await optional_empty.stream('b').response
+    assert_type(streamed_explicit, MultipartToolResponse[ShotOut])  # ty: ignore[type-assertion-failure]
+
+
+@pytest.mark.asyncio
+async def test_union_handler_and_nested_calls_preserve_direct_return_kind() -> None:
+    """Union/Any handlers returning a bare MultipartToolResponse stay wrapped; nested calls don't leak state."""
+    ai = Genkit()
+
+    @ai.tool(name='maybe_envelope')
+    async def maybe_envelope(wrap: bool) -> str | MultipartToolResponse[str]:
+        if wrap:
+            return MultipartToolResponse(output='ok')
+        return 'ok'
+
+    wrapped = await maybe_envelope(True)
+    assert isinstance(wrapped, MultipartToolResponse)
+    assert wrapped == MultipartToolResponse(output='ok')
+    assert await maybe_envelope(False) == 'ok'
+
+    @ai.tool(name='outer_plain')
+    async def outer_plain() -> str:
+        inner_direct = await maybe_envelope(True)
+        inner_wire = (await maybe_envelope.run(True)).response
+        assert isinstance(inner_direct, MultipartToolResponse)
+        assert isinstance(inner_wire, MultipartToolResponse)
+        return 'plain'
+
+    assert await outer_plain() == 'plain'

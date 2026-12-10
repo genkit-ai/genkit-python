@@ -24,7 +24,12 @@ from typing import Any, TypeVar, overload
 from pydantic import BaseModel
 
 from genkit._ai._tools import define_tool
-from genkit._core._action import CtxDefaultInputFn, DefaultInputCtxFn, DefaultInputFn, FlowContext
+from genkit._core._action import (
+    CtxDefaultInputFn,
+    DefaultInputCtxFn,
+    DefaultInputFn,
+    FlowContext,
+)
 from genkit._core._flow import DefaultedFlow, Flow, define_flow
 from genkit._core._registry import Registry
 from genkit._core._tool import DefaultedTool, Tool, ToolContext
@@ -101,7 +106,7 @@ class _FlowDecorator:
 
 
 class _ToolDecorator:
-    """Decorator class for tool registration, typed so ``await tool(...)`` returns the function's own type."""
+    """Decorator for tool registration preserving the handler's return type on direct calls."""
 
     def __init__(
         self,

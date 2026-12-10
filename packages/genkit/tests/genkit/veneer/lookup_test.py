@@ -145,19 +145,20 @@ async def test_lookup_tool_finds_interrupts() -> None:
 
 @pytest.mark.asyncio
 async def test_lookup_tool_wraps_plain_tool_action_via_from_action() -> None:
-    """A hand-registered ``Action(kind=ActionKind.TOOL, ...)`` comes back from ``lookup_tool`` as a ``Tool``."""
+    """A hand-registered ``Action(kind=ActionKind.TOOL_V2, ...)`` comes back from ``lookup_tool`` as a ``Tool``."""
     ai = Genkit()
 
     async def table_status(table_id: str) -> str:
         return f'table {table_id}: seated'
 
-    raw_action = Action(kind=ActionKind.TOOL, name='table_status', fn=table_status, description='Check table status.')
+    raw_action = Action(
+        kind=ActionKind.TOOL_V2, name='table_status', fn=table_status, description='Check table status.'
+    )
     ai._registry.register_action_from_instance(raw_action)
 
     found = await ai.lookup_tool('table_status')
 
     assert isinstance(found, Tool)
-    assert found.wire_action is None
     assert found.metadata is raw_action.metadata
     assert found.definition().output_schema == {'type': 'string'}
     assert await found('T4') == 'table T4: seated'

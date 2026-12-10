@@ -150,15 +150,15 @@ async def test_dev_ui_action_span_attributes_unchanged(exporter) -> None:
     async def noop() -> str:
         return 'ok'
 
-    action = Action(name='getWeather', kind=ActionKind.TOOL, fn=noop)
+    action = Action(name='getWeather', kind=ActionKind.TOOL_V2, fn=noop)
     await action.run()
 
     span = _by_name(exporter.get_finished_spans(), 'getWeather')
     attrs = dict(span.attributes or {})
     assert attrs['genkit:type'] == 'action'
-    assert attrs['genkit:metadata:subtype'] == 'tool'
-    assert attrs['genkit:path'] == '/{getWeather,t:action,s:tool}'
-    assert attrs['genkit:qualifiedPath'] == '/{getWeather,t:action,s:tool}'
+    assert attrs['genkit:metadata:subtype'] == 'tool.v2'
+    assert attrs['genkit:path'] == '/{getWeather,t:action,s:tool.v2}'
+    assert attrs['genkit:qualifiedPath'] == '/{getWeather,t:action,s:tool.v2}'
 
 
 @pytest.mark.asyncio
@@ -271,7 +271,7 @@ async def test_tool_interrupt_marks_the_tool_span_interrupted_without_an_error_t
     async def transfer(inp: dict, ctx: ToolContext) -> str:  # noqa: ARG001
         raise Interrupt({'reason': 'needs_approval'})
 
-    action = await ai._registry.resolve_action(kind=ActionKind.TOOL, name='transfer')
+    action = await ai._registry.resolve_action(kind=ActionKind.TOOL_V2, name='transfer')
     assert action is not None
 
     with caplog.at_level(logging.DEBUG):

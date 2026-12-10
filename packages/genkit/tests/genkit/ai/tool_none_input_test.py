@@ -116,7 +116,7 @@ async def test_dev_ui_run_tool_with_null_input_uses_python_default() -> None:
         return f'{day}: bouillabaisse'
 
     async with _dev_ui_client(ai) as client:
-        response = await client.post('/api/runAction', json={'key': '/tool/todays_soup', 'input': None})
+        response = await client.post('/api/runAction', json={'key': '/tool.v2/todays_soup', 'input': None})
 
     assert response.status_code == 200
-    assert response.json()['result'] == 'monday: bouillabaisse'
+    assert response.json()['result'] == {'output': 'monday: bouillabaisse'}

@@ -593,13 +593,17 @@ class Genkit:
         description: str | None = None,
         input_schema: type[BaseModel] | dict[str, object] | None = None,
     ) -> _ToolDecorator | Tool[Any, Any, Any]:
-        """Decorator to register a function as a tool.
+        """Decorator to register a function as a single ``/tool.v2/<name>`` action.
 
         Can be used bare (``@ai.tool``) or with arguments (``@ai.tool()``,
         ``@ai.tool('custom_name', description='...')``).
 
-        The return annotation is what the model binds as ``outputSchema``.
-        Awaiting the tool directly returns what the function returned.
+        The return annotation is what the model and manifest bind as
+        ``outputSchema``. Calling ``await tool(x)`` directly returns what the
+        handler returns (``T`` for plain ``-> T`` handlers,
+        ``MultipartToolResponse[T]`` for multipart handlers). Calling
+        ``await tool.run(x)`` (used by ``generate()``, the Dev UI, and
+        reflection) always returns ``ActionResponse[MultipartToolResponse]``.
 
         A tool takes at most one input, and that input's type is the schema the
         model fills in. For several fields, use one Pydantic model. To read the
@@ -843,7 +847,7 @@ class Genkit:
             # => The ramen is $14.50.
             ```
         """
-        action = await self._registry.resolve_action(ActionKind.TOOL, name)
+        action = await self._registry.resolve_action(ActionKind.TOOL_V2, name)
         if action is None:
             return None
         return Tool.from_action(action)

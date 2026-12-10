@@ -758,22 +758,43 @@ class Part(GenkitModel):
 
     def respond(
         self,
-        output: Any,  # noqa: ANN401
+        output: Any = None,  # noqa: ANN401
         *,
+        content: Sequence[Part] | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> Part:
         """Build the tool-response part that answers this interrupt without running the tool.
 
-        ``metadata`` is stored under ``interruptResponse`` and defaults to true when omitted.
+        ``content`` carries optional multipart parts (media, text, resources)
+        next to or instead of ``output``. ``metadata`` is stored under
+        ``interruptResponse`` and defaults to true when omitted.
         """
         tool_req = self.tool_request
         if tool_req is None:
             raise ValueError('respond needs a tool request part')
         interrupt_metadata = metadata if metadata is not None else True
+        if isinstance(output, MultipartToolResponse):
+            if content is not None and output.content is not None:
+                raise GenkitError(
+                    message=(
+                        f"tool '{tool_req.name}': content is set on the MultipartToolResponse "
+                        f'and passed as content=. Pass it in one place.'
+                    ),
+                    status='INVALID_ARGUMENT',
+                )
+            merged_meta: dict[str, Any] = {**(output.metadata or {}), 'interruptResponse': interrupt_metadata}
+            return Part.from_tool_response(
+                name=tool_req.name,
+                output=output.output,
+                ref=tool_req.ref,
+                content=content if content is not None else output.content,
+                metadata=merged_meta,
+            )
         return Part.from_tool_response(
             name=tool_req.name,
             output=output,
             ref=tool_req.ref,
+            content=content,
             metadata={'interruptResponse': interrupt_metadata},
         )
 

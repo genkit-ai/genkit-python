@@ -46,7 +46,6 @@ from genkit._ai._model import (
     resolve_model_name,
 )
 from genkit._ai._tools import (
-    ORIGINAL_OUTPUT_SCHEMA_KEY,
     Interrupt,
     as_multipart_tool_response,
     dump_tool_metadata,
@@ -626,7 +625,7 @@ async def dispatch_tool(
 
 
 async def expand_wildcard_tools(registry: Registry, tool_names: list[str]) -> list[str]:
-    """Bind ``provider:tool/…`` selectors to ``/tool/<name>`` catalog keys.
+    """Bind ``provider:tool/…`` selectors to ``/tool.v2/<name>`` catalog keys.
 
     People write ``mcp:tool/echo`` or ``mcp:tool/*``. We resolve the ``tool``
     bucket, register each Action on ``registry`` (the generate child), and
@@ -701,7 +700,7 @@ async def register_tools(registry: Registry, tools: Sequence[str | Tool] | None)
             continue
         # If the same action is already reachable through the parent chain,
         # skip — re-registering would either no-op or trigger a duplicate.
-        resolved = await registry.resolve_action(ActionKind.TOOL, t.name)
+        resolved = await registry.resolve_action(t.kind, t.name)
         if resolved is t:
             continue
         registry.register_action_from_instance(t)
@@ -2466,17 +2465,11 @@ async def to_model_request(
 
 def to_tool_definition(tool: Action) -> ToolDefinition:
     """Convert an Action to a ToolDefinition for model requests."""
-    metadata = tool.metadata or {}
-    if ORIGINAL_OUTPUT_SCHEMA_KEY in metadata:
-        original = metadata[ORIGINAL_OUTPUT_SCHEMA_KEY]
-        output_schema = original if isinstance(original, dict) else None
-    else:
-        output_schema = tool.output_schema
     return ToolDefinition(
         name=tool.name,
         description=tool.description or '',
         input_schema=tool.input_schema,
-        output_schema=output_schema,
+        output_schema=tool.output_schema,
     )
 
 
@@ -2548,7 +2541,7 @@ async def resolve_tool_requests(
                     tool_name=trp.tool_request.name,
                 )
             else:
-                multipart = as_multipart_tool_response(await next_fn(params, ctx), tool_name=trp.tool_request.name)
+                multipart = await next_fn(params, ctx)
             return (multipart, None)
         except TOOL_RAISES as e:
             # Interrupts (raised by the tool body or by middleware) become a
@@ -2741,10 +2734,9 @@ def interrupt_request_part(trp: Part, intr: Interrupt) -> Part:
 async def resolve_tool(registry: Registry, tool_ref: str | Tool) -> Action:
     """Resolve a tool already on the registry.
 
-    Catalog keys (``/tool/name``, ``/tool.v2/name``) and bare registered
-    names. A bare name prefers the ``tool`` action and falls back to
-    ``tool.v2``, like JS. DAP selectors (``mcp:tool/echo``) are bound in
-    expand, not here.
+    Catalog keys (``/tool.v2/name``) and bare registered names both
+    resolve against ``ActionKind.TOOL_V2``. DAP selectors
+    (``mcp:tool/echo``) are bound in expand, not here.
     """
     if isinstance(tool_ref, Tool):
         return tool_ref
@@ -2760,7 +2752,7 @@ async def resolve_tool(registry: Registry, tool_ref: str | Tool) -> Action:
                 message=f'Unable to resolve tool {tool_ref}',
                 reason=ErrorReason.TOOL_NOT_FOUND,
             ) from e
-        if kind not in (ActionKind.TOOL, ActionKind.TOOL_V2):
+        if kind != ActionKind.TOOL_V2:
             raise GenkitError(
                 status='NOT_FOUND',
                 message=f'Unable to resolve tool {tool_ref}',
@@ -2776,9 +2768,7 @@ async def resolve_tool(registry: Registry, tool_ref: str | Tool) -> Action:
     if kind is not None:
         tool = await registry.resolve_action(kind=kind, name=name)
     else:
-        tool = await registry.resolve_action(kind=ActionKind.TOOL, name=name)
-        if tool is None:
-            tool = await registry.resolve_action(kind=ActionKind.TOOL_V2, name=name)
+        tool = await registry.resolve_action(kind=ActionKind.TOOL_V2, name=name)
     if tool is None:
         raise GenkitError(
             status='NOT_FOUND',

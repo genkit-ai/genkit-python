@@ -19,9 +19,12 @@
 
 import base64
 import json
+import mimetypes
 import re
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from typing import Any, NoReturn, cast
+from urllib.parse import unquote_to_bytes, urlsplit
 
 import httpx
 from openai import (
@@ -33,9 +36,10 @@ from openai import (
     BaseModel,
 )
 from openai.types.chat import ChatCompletion, ChatCompletionChunk
+from pydantic import ValidationError
 
 from genkit import GenkitError, Message, Part, Role
-from genkit.model import ModelRequest, ToolRequest
+from genkit.model import ModelRequest, ToolRequest, ToolResponse
 from genkit.plugin_api import StatusName, provider_error
 
 # The SDK wraps httpx failures in APITimeoutError / APIConnectionError only
@@ -197,7 +201,7 @@ def parse_data_uri_content_type(url: str) -> str:
         >>> parse_data_uri_content_type('data:;base64,AAAA')
         ''
     """
-    if not url.startswith('data:'):
+    if url[:5].lower() != 'data:':
         return ''
     try:
         header, _ = url.split(',', 1)
@@ -680,6 +684,203 @@ class MessageAdapter:
 ChatCompletionMessageAdapter = DictMessageAdapter | MessageAdapter
 
 
+_SUPPORTED_IMAGE_MIMES: frozenset[str] = frozenset({
+    'image/png',
+    'image/jpeg',
+    'image/jpg',
+    'image/gif',
+    'image/webp',
+})
+
+
+@dataclass(frozen=True, slots=True)
+class _ParsedDataUrl:
+    """Decoded components of an RFC 2397 ``data:`` URL."""
+
+    media_type: str
+    charset: str
+    is_base64: bool
+    raw_payload: str
+    data: bytes
+
+
+def _parse_data_url(url: str) -> _ParsedDataUrl | None:
+    """Parse a ``data:`` URL, returning None if the header or payload is malformed."""
+    if url[:5].lower() != 'data:' or ',' not in url:
+        return None
+    header, payload = url[len('data:') :].split(',', 1)
+    tokens = [token.strip() for token in header.split(';')]
+    media_type = tokens[0].lower() if tokens else ''
+    params = tokens[1:]
+    is_base64 = bool(params) and params[-1].lower() == 'base64'
+    if is_base64:
+        params = params[:-1]
+
+    charset = 'utf-8'
+    for param in params:
+        if '=' in param:
+            key, value = param.split('=', 1)
+            if key.strip().lower() == 'charset' and value.strip():
+                charset = value.strip()
+
+    if is_base64:
+        cleaned = re.sub(r'\s+', '', payload)
+        try:
+            data = base64.b64decode(cleaned, validate=True)
+        except (ValueError, TypeError):
+            return None
+        return _ParsedDataUrl(
+            media_type=media_type,
+            charset=charset,
+            is_base64=True,
+            raw_payload=cleaned,
+            data=data,
+        )
+
+    data = unquote_to_bytes(payload)
+    return _ParsedDataUrl(
+        media_type=media_type,
+        charset=charset,
+        is_base64=False,
+        raw_payload=payload,
+        data=data,
+    )
+
+
+def _decode_text_bytes(data: bytes, charset: str) -> str:
+    """Decode bytes with ``charset``, falling back to UTF-8 if the codec is unknown."""
+    try:
+        return data.decode(charset, errors='replace')
+    except LookupError:
+        return data.decode('utf-8', errors='replace')
+
+
+def _omitted_media_note(content_type: str) -> str:
+    mime_label = content_type or 'unknown'
+    return f'[{mime_label} content omitted: not supported by the model]'
+
+
+def _convert_tool_response(
+    tool_response: ToolResponse,
+    *,
+    media_supported: bool,
+    mistral: bool,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Convert a ``ToolResponse`` into ``(tool_content_text, trailing_user_media_blocks)``."""
+    text_segments: list[str] = []
+    media_blocks: list[dict[str, Any]] = []
+
+    if tool_response.output is not None:
+        if isinstance(tool_response.output, str):
+            if tool_response.output:
+                text_segments.append(tool_response.output)
+        else:
+            text_segments.append(json.dumps(tool_response.output, default=str))
+
+    for item in tool_response.content or []:
+        if isinstance(item, Part):
+            sub_part = item
+        else:
+            try:
+                sub_part = Part.model_validate(item)
+            except ValidationError:
+                text_segments.append(json.dumps(item, default=str))
+                continue
+
+        if sub_part.text is not None:
+            if sub_part.text:
+                text_segments.append(sub_part.text)
+            continue
+
+        if sub_part.resource is not None:
+            text_segments.append(f'Resource: {sub_part.resource.uri}')
+            continue
+
+        if sub_part.media is not None:
+            url = sub_part.media.url
+            is_data_url = url[:5].lower() == 'data:'
+            is_http_url = url[:7].lower() == 'http://' or url[:8].lower() == 'https://'
+            data_url: _ParsedDataUrl | None = None
+            data_url_checked = False
+
+            declared = sub_part.media.content_type or (parse_data_uri_content_type(url) if is_data_url else '')
+            content_type = declared.split(';', 1)[0].strip().lower()
+            if not content_type:
+                if is_data_url:
+                    data_url = _parse_data_url(url)
+                    data_url_checked = True
+                    if data_url is not None and not data_url.is_base64:
+                        content_type = 'text/plain'
+                elif is_http_url:
+                    guessed = mimetypes.guess_type(urlsplit(url).path, strict=False)[0]
+                    if guessed:
+                        content_type = guessed.lower()
+
+            if content_type.startswith('text/') and is_data_url:
+                if not data_url_checked:
+                    data_url = _parse_data_url(url)
+                if data_url is None:
+                    text_segments.append(_omitted_media_note(content_type))
+                else:
+                    text_segments.append(_decode_text_bytes(data_url.data, data_url.charset))
+                continue
+
+            if not media_supported:
+                text_segments.append(_omitted_media_note(content_type))
+                continue
+
+            if content_type in _SUPPORTED_IMAGE_MIMES:
+                if is_data_url:
+                    data_url = _parse_data_url(url)
+                    if data_url is not None and data_url.is_base64 and data_url.raw_payload:
+                        image_mime = 'image/jpeg' if content_type == 'image/jpg' else content_type
+                        media_blocks.append({
+                            'type': 'image_url',
+                            'image_url': {'url': f'data:{image_mime};base64,{data_url.raw_payload}'},
+                        })
+                        continue
+                elif is_http_url:
+                    media_blocks.append({'type': 'image_url', 'image_url': {'url': url}})
+                    continue
+
+            if content_type == 'application/pdf' and not mistral and is_data_url:
+                data_url = _parse_data_url(url)
+                if data_url is not None and data_url.is_base64 and data_url.raw_payload:
+                    raw_name = (sub_part.metadata or {}).get('filename')
+                    filename = raw_name if isinstance(raw_name, str) and raw_name else 'document.pdf'
+                    media_blocks.append({
+                        'type': 'file',
+                        'file': {
+                            'file_data': f'data:application/pdf;base64,{data_url.raw_payload}',
+                            'filename': filename,
+                        },
+                    })
+                    continue
+
+            if content_type in ('audio/wav', 'audio/mp3', 'audio/mpeg') and not mistral and is_data_url:
+                data_url = _parse_data_url(url)
+                if data_url is not None and data_url.is_base64 and data_url.raw_payload:
+                    audio_format = 'wav' if content_type == 'audio/wav' else 'mp3'
+                    media_blocks.append({
+                        'type': 'input_audio',
+                        'input_audio': {
+                            'data': data_url.raw_payload,
+                            'format': audio_format,
+                        },
+                    })
+                    continue
+
+            text_segments.append(_omitted_media_note(content_type))
+            continue
+
+        if sub_part.data is not None or 'data' in sub_part.model_fields_set:
+            text_segments.append(json.dumps(sub_part.data, default=str))
+        elif sub_part.custom is not None:
+            text_segments.append(json.dumps(sub_part.custom, default=str))
+
+    return '\n'.join(text_segments), media_blocks
+
+
 class MessageConverter:
     """Converts between internal `Message` objects and OpenAI-compatible chat message dicts."""
 
@@ -697,15 +898,26 @@ class MessageConverter:
         return str(role)
 
     @classmethod
-    def to_openai(cls, message: Message, *, replay_thinking: bool = False) -> list[dict]:
+    def to_openai(
+        cls,
+        message: Message,
+        *,
+        replay_thinking: bool = False,
+        media_supported: bool = True,
+        mistral: bool = False,
+    ) -> list[dict[str, Any]]:
         """Converts an internal `Message` object to OpenAI-compatible chat messages.
 
-        Handles text, media (images), tool requests, and tool responses.
+        Handles text, media (images), tool requests, and multipart tool responses.
         When a message contains media, the ``content`` field uses the
         array-of-content-blocks format required by the OpenAI Chat
         Completions API for multimodal requests.
 
-        Matches the JS canonical implementation in ``toOpenAIMessages()``.
+        When a ``Role.TOOL`` message carries media inside one or more tool
+        responses, every ``role: 'tool'`` message is emitted first so parallel
+        tool calls stay contiguous after the assistant's ``tool_calls``, followed
+        by a single trailing ``role: 'user'`` message holding all collected media
+        blocks.
 
         Args:
             message: The internal `Message` instance.
@@ -713,13 +925,18 @@ class MessageConverter:
                 leading ``thinking`` chunks in its content, one per reasoning
                 part. Off, reasoning is dropped, which is what OpenAI and
                 DeepSeek need.
+            media_supported: Whether the target model accepts media inputs.
+                When False, binary media in tool responses degrades to text notes.
+            mistral: Whether the target host is Mistral, which rejects ``file``
+                and ``input_audio`` blocks on chat completions.
 
         Returns:
             A list of OpenAI-compatible message dictionaries.
         """
         content_parts: list[dict[str, Any]] = []
-        tool_calls = []
-        tool_messages = []
+        tool_calls: list[dict[str, Any]] = []
+        tool_messages: list[dict[str, Any]] = []
+        trailing_media: list[dict[str, Any]] = []
         has_media = False
 
         for part in message.content:
@@ -750,11 +967,17 @@ class MessageConverter:
 
             elif part.tool_response is not None:
                 tool_call = part.tool_response
+                tool_text, media_blocks = _convert_tool_response(
+                    tool_call,
+                    media_supported=media_supported,
+                    mistral=mistral,
+                )
                 tool_messages.append({
                     'role': cls._get_openai_role(message.role),
                     'tool_call_id': tool_call.ref,
-                    'content': str(tool_call.output),
+                    'content': tool_text,
                 })
+                trailing_media.extend(media_blocks)
 
         result: list[dict[str, Any]] = []
 
@@ -779,6 +1002,14 @@ class MessageConverter:
             })
 
         result.extend(tool_messages)
+        if trailing_media:
+            result.append({
+                'role': 'user',
+                'content': [
+                    {'type': 'text', 'text': 'Tool response media attached.'},
+                    *trailing_media,
+                ],
+            })
         if replay_thinking and message.role == Role.MODEL:
             cls._prepend_thinking(result, message)
         return result

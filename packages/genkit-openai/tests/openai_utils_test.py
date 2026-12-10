@@ -785,6 +785,487 @@ class TestMessageConverterToOpenAI:
         assert result == []
 
 
+class TestMultipartToolResponseToOpenAI:
+    """Tests for multipart ToolResponse handling in MessageConverter.to_openai()."""
+
+    def test_non_string_output_is_json_serialized(self) -> None:
+        """Dict, list, and scalar outputs are JSON-serialized instead of Python repr."""
+        message = Message(
+            role=Role.TOOL,
+            content=[
+                Part(
+                    tool_response=ToolResponse(
+                        ref='call_1',
+                        name='get_weather',
+                        output={'temp': 72, 'sunny': True},
+                    )
+                )
+            ],
+        )
+        result = MessageConverter.to_openai(message)
+        assert result == [
+            {
+                'role': 'tool',
+                'tool_call_id': 'call_1',
+                'content': '{"temp": 72, "sunny": true}',
+            }
+        ]
+
+    def test_none_output_with_empty_content_emits_empty_string(self) -> None:
+        """output=None with no content emits '' rather than 'None'."""
+        message = Message(
+            role=Role.TOOL,
+            content=[Part(tool_response=ToolResponse(ref='call_1', name='noop', output=None))],
+        )
+        result = MessageConverter.to_openai(message)
+        assert result == [{'role': 'tool', 'tool_call_id': 'call_1', 'content': ''}]
+
+    def test_none_output_with_text_content_omits_output(self) -> None:
+        """output=None is omitted when content supplies text."""
+        message = Message(
+            role=Role.TOOL,
+            content=[
+                Part(
+                    tool_response=ToolResponse(
+                        ref='call_1',
+                        name='describe',
+                        output=None,
+                        content=[Part.from_text('chart summary')],
+                    )
+                )
+            ],
+        )
+        result = MessageConverter.to_openai(message)
+        assert result == [{'role': 'tool', 'tool_call_id': 'call_1', 'content': 'chart summary'}]
+
+    def test_wire_dicts_and_part_objects_produce_same_output(self) -> None:
+        """Both camelCase wire dicts (runtime) and Part objects (tests) normalize identically."""
+        png_url = 'data:image/png;base64,iVBORw0KGgo='
+        wire_msg = Message(
+            role=Role.TOOL,
+            content=[
+                Part(
+                    tool_response=ToolResponse(
+                        ref='call_1',
+                        name='render',
+                        output={'ok': True},
+                        content=[
+                            {'text': 'Rendered chart'},
+                            {'resource': {'uri': 'file:///chart.svg'}},
+                            {'media': {'url': png_url, 'contentType': 'image/png'}},
+                        ],
+                    )
+                )
+            ],
+        )
+        part_msg = Message(
+            role=Role.TOOL,
+            content=[
+                Part(
+                    tool_response=ToolResponse(
+                        ref='call_1',
+                        name='render',
+                        output={'ok': True},
+                        content=[
+                            Part.from_text('Rendered chart'),
+                            Part.model_validate({'resource': {'uri': 'file:///chart.svg'}}),
+                            Part.from_media(png_url, content_type='image/png'),
+                        ],
+                    )
+                )
+            ],
+        )
+
+        wire_result = MessageConverter.to_openai(wire_msg)
+        part_result = MessageConverter.to_openai(part_msg)
+
+        assert wire_result == part_result
+        assert len(wire_result) == 2
+        assert wire_result[0] == {
+            'role': 'tool',
+            'tool_call_id': 'call_1',
+            'content': '{"ok": true}\nRendered chart\nResource: file:///chart.svg',
+        }
+        assert wire_result[1]['role'] == 'user'
+        assert wire_result[1]['content'][-1] == {
+            'type': 'image_url',
+            'image_url': {'url': png_url},
+        }
+
+    def test_invalid_wire_dict_falls_back_to_json_text(self) -> None:
+        """Unrecognized items in tool_response.content degrade to JSON text instead of raising."""
+        message = Message(
+            role=Role.TOOL,
+            content=[
+                Part(
+                    tool_response=ToolResponse(
+                        ref='call_1',
+                        name='custom_tool',
+                        output=None,
+                        content=[{'unexpectedKey': 123}],
+                    )
+                )
+            ],
+        )
+        result = MessageConverter.to_openai(message)
+        assert result == [{'role': 'tool', 'tool_call_id': 'call_1', 'content': '{"unexpectedKey": 123}'}]
+
+    def test_parallel_tool_calls_emit_all_tool_messages_before_single_user_media_message(self) -> None:
+        """All role:tool messages precede a single trailing role:user message with all media."""
+        png_url = 'data:image/png;base64,iVBORw0KGgo='
+        pdf_b64 = base64.b64encode(b'%PDF-1.4').decode('ascii')
+        pdf_url = f'data:application/pdf;base64,{pdf_b64}'
+
+        message = Message(
+            role=Role.TOOL,
+            content=[
+                Part(
+                    tool_response=ToolResponse(
+                        ref='call_1',
+                        name='screenshot',
+                        output='captured',
+                        content=[{'media': {'url': png_url, 'contentType': 'image/png'}}],
+                    )
+                ),
+                Part(
+                    tool_response=ToolResponse(
+                        ref='call_2',
+                        name='export_pdf',
+                        output={'pages': 2},
+                        content=[
+                            {
+                                'media': {'url': pdf_url, 'contentType': 'application/pdf'},
+                                'metadata': {'filename': 'a.pdf'},
+                            }
+                        ],
+                    )
+                ),
+            ],
+        )
+
+        result = MessageConverter.to_openai(message)
+
+        assert [m['role'] for m in result] == ['tool', 'tool', 'user']
+        assert result[0] == {'role': 'tool', 'tool_call_id': 'call_1', 'content': 'captured'}
+        assert result[1] == {'role': 'tool', 'tool_call_id': 'call_2', 'content': '{"pages": 2}'}
+        user_blocks = result[2]['content']
+        assert user_blocks[0]['type'] == 'text'
+        assert user_blocks[1:] == [
+            {'type': 'image_url', 'image_url': {'url': png_url}},
+            {'type': 'file', 'file': {'file_data': pdf_url, 'filename': 'a.pdf'}},
+        ]
+
+    def test_inline_pdf_and_audio_blocks(self) -> None:
+        """Inline PDF, WAV, and MP3/MPEG data URLs map to OpenAI file and input_audio blocks."""
+        pdf_b64 = base64.b64encode(b'%PDF-1.7').decode('ascii')
+        wav_b64 = base64.b64encode(b'RIFF').decode('ascii')
+        mp3_b64 = base64.b64encode(b'ID3').decode('ascii')
+
+        message = Message(
+            role=Role.TOOL,
+            content=[
+                Part(
+                    tool_response=ToolResponse(
+                        ref='call_1',
+                        name='fetch_media',
+                        output=None,
+                        content=[
+                            Part.from_media(f'data:application/pdf;base64,{pdf_b64}', content_type='application/pdf'),
+                            Part.from_media(f'data:audio/wav;base64,{wav_b64}', content_type='audio/wav'),
+                            Part.from_media(f'data:audio/mpeg;base64,{mp3_b64}', content_type='audio/mpeg'),
+                            Part.from_media(f'data:audio/mp3;base64,{mp3_b64}', content_type='audio/mp3'),
+                        ],
+                    )
+                )
+            ],
+        )
+
+        result = MessageConverter.to_openai(message)
+        assert [m['role'] for m in result] == ['tool', 'user']
+        assert result[0]['content'] == ''
+        assert result[1]['content'][1:] == [
+            {
+                'type': 'file',
+                'file': {'file_data': f'data:application/pdf;base64,{pdf_b64}', 'filename': 'document.pdf'},
+            },
+            {'type': 'input_audio', 'input_audio': {'data': wav_b64, 'format': 'wav'}},
+            {'type': 'input_audio', 'input_audio': {'data': mp3_b64, 'format': 'mp3'}},
+            {'type': 'input_audio', 'input_audio': {'data': mp3_b64, 'format': 'mp3'}},
+        ]
+
+    def test_inline_text_data_urls_base64_and_percent_encoded(self) -> None:
+        """Inline text/* data URLs (multi-param base64 and percent-encoded) decode into tool text."""
+        b64 = base64.b64encode(b'Hello from base64').decode('ascii')
+        message = Message(
+            role=Role.TOOL,
+            content=[
+                Part(
+                    tool_response=ToolResponse(
+                        ref='call_1',
+                        name='read_files',
+                        output=None,
+                        content=[
+                            {'media': {'url': f'data:text/plain;charset=utf-8;base64,{b64}'}},
+                            {'media': {'url': 'data:text/plain,hello%20world'}},
+                            {'media': {'url': 'data:text/plain;charset=utf-8,caf%C3%A9'}},
+                        ],
+                    )
+                )
+            ],
+        )
+
+        result = MessageConverter.to_openai(message, media_supported=False)
+        assert result == [
+            {
+                'role': 'tool',
+                'tool_call_id': 'call_1',
+                'content': 'Hello from base64\nhello world\ncafé',
+            }
+        ]
+
+    def test_media_supported_false_degrades_all_binary_media(self) -> None:
+        """When media_supported=False, images, PDFs, and audio degrade to text notes with no user message."""
+        pdf_b64 = base64.b64encode(b'%PDF-1.7').decode('ascii')
+        wav_b64 = base64.b64encode(b'RIFF').decode('ascii')
+
+        message = Message(
+            role=Role.TOOL,
+            content=[
+                Part(
+                    tool_response=ToolResponse(
+                        ref='call_1',
+                        name='fetch',
+                        output='summary',
+                        content=[
+                            Part.from_media('https://example.com/img.png', content_type='image/png'),
+                            Part.from_media(f'data:application/pdf;base64,{pdf_b64}', content_type='application/pdf'),
+                            Part.from_media(f'data:audio/wav;base64,{wav_b64}', content_type='audio/wav'),
+                        ],
+                    )
+                )
+            ],
+        )
+
+        result = MessageConverter.to_openai(message, media_supported=False)
+        assert result == [
+            {
+                'role': 'tool',
+                'tool_call_id': 'call_1',
+                'content': (
+                    'summary\n'
+                    '[image/png content omitted: not supported by the model]\n'
+                    '[application/pdf content omitted: not supported by the model]\n'
+                    '[audio/wav content omitted: not supported by the model]'
+                ),
+            }
+        ]
+
+    def test_mistral_keeps_images_and_degrades_pdf_and_audio(self) -> None:
+        """With mistral=True, images go out as image_url while PDF and audio degrade to text notes."""
+        png_url = 'data:image/png;base64,iVBORw0KGgo='
+        pdf_b64 = base64.b64encode(b'%PDF-1.7').decode('ascii')
+        wav_b64 = base64.b64encode(b'RIFF').decode('ascii')
+
+        message = Message(
+            role=Role.TOOL,
+            content=[
+                Part(
+                    tool_response=ToolResponse(
+                        ref='call_1',
+                        name='inspect',
+                        output='done',
+                        content=[
+                            Part.from_media(png_url, content_type='image/png'),
+                            Part.from_media(f'data:application/pdf;base64,{pdf_b64}', content_type='application/pdf'),
+                            Part.from_media(f'data:audio/wav;base64,{wav_b64}', content_type='audio/wav'),
+                        ],
+                    )
+                )
+            ],
+        )
+
+        result = MessageConverter.to_openai(message, mistral=True)
+        assert [m['role'] for m in result] == ['tool', 'user']
+        assert result[0] == {
+            'role': 'tool',
+            'tool_call_id': 'call_1',
+            'content': (
+                'done\n'
+                '[application/pdf content omitted: not supported by the model]\n'
+                '[audio/wav content omitted: not supported by the model]'
+            ),
+        }
+        assert result[1]['content'][1:] == [{'type': 'image_url', 'image_url': {'url': png_url}}]
+
+    def test_malformed_data_urls_and_unsupported_media_degrade_without_raising(self) -> None:
+        """Malformed data URLs and unsupported MIME types degrade cleanly to omission notes."""
+        message = Message(
+            role=Role.TOOL,
+            content=[
+                Part(
+                    tool_response=ToolResponse(
+                        ref='call_1',
+                        name='broken',
+                        output=None,
+                        content=[
+                            Part.from_media('data:text/plain;base64,!!!not-base64!!!', content_type='text/plain'),
+                            Part.from_media('data:image/png;base64,!!!', content_type='image/png'),
+                            Part.from_media('data:application/pdf;base64', content_type='application/pdf'),
+                            Part.from_media('data:audio/wav;base64,', content_type='audio/wav'),
+                            Part.from_media('https://example.com/clip.mp4', content_type='video/mp4'),
+                        ],
+                    )
+                )
+            ],
+        )
+
+        result = MessageConverter.to_openai(message)
+        assert result == [
+            {
+                'role': 'tool',
+                'tool_call_id': 'call_1',
+                'content': (
+                    '[text/plain content omitted: not supported by the model]\n'
+                    '[image/png content omitted: not supported by the model]\n'
+                    '[application/pdf content omitted: not supported by the model]\n'
+                    '[audio/wav content omitted: not supported by the model]\n'
+                    '[video/mp4 content omitted: not supported by the model]'
+                ),
+            }
+        ]
+
+    def test_strict_image_validation_degrades_empty_svg_non_http_and_normalizes_whitespace(self) -> None:
+        """Empty/non-base64 data images, SVG, empty/gs:// URLs degrade; base64 whitespace is stripped."""
+        message = Message(
+            role=Role.TOOL,
+            content=[
+                Part(
+                    tool_response=ToolResponse(
+                        ref='call_1',
+                        name='images',
+                        output=None,
+                        content=[
+                            Part.from_media('data:image/png,', content_type='image/png'),
+                            Part.from_media('data:image/svg+xml,<svg/>', content_type='image/svg+xml'),
+                            Part.from_media('', content_type='image/png'),
+                            Part.from_media('gs://bucket/cat.png', content_type='image/png'),
+                            Part.from_media('DATA:image/png;base64,iVBO Rw0K\nGgo='),
+                        ],
+                    )
+                )
+            ],
+        )
+
+        result = MessageConverter.to_openai(message)
+        assert [m['role'] for m in result] == ['tool', 'user']
+        assert result[0] == {
+            'role': 'tool',
+            'tool_call_id': 'call_1',
+            'content': (
+                '[image/png content omitted: not supported by the model]\n'
+                '[image/svg+xml content omitted: not supported by the model]\n'
+                '[image/png content omitted: not supported by the model]\n'
+                '[image/png content omitted: not supported by the model]'
+            ),
+        }
+        assert result[1]['content'][1:] == [
+            {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,iVBORw0KGgo='}}
+        ]
+
+    def test_omitted_mime_data_url_uppercase_scheme_and_untyped_http_image(self) -> None:
+        """RFC 2397 omitted-MIME data URLs decode as text, uppercase DATA: works, untyped HTTP images infer MIME."""
+        message = Message(
+            role=Role.TOOL,
+            content=[
+                Part(
+                    tool_response=ToolResponse(
+                        ref='call_1',
+                        name='mixed',
+                        output=None,
+                        content=[
+                            Part.from_media('data:,Hello%20world'),
+                            Part.from_media('DATA:,Upper%20scheme'),
+                            Part.from_media('https://example.com/cat.png'),
+                        ],
+                    )
+                )
+            ],
+        )
+
+        result = MessageConverter.to_openai(message)
+        assert [m['role'] for m in result] == ['tool', 'user']
+        assert result[0] == {
+            'role': 'tool',
+            'tool_call_id': 'call_1',
+            'content': 'Hello world\nUpper scheme',
+        }
+        assert result[1]['content'][1:] == [{'type': 'image_url', 'image_url': {'url': 'https://example.com/cat.png'}}]
+
+    def test_part_with_explicit_none_data_emits_json_null(self) -> None:
+        """Part(data=None) explicitly set in content serializes as JSON 'null'."""
+        message = Message(
+            role=Role.TOOL,
+            content=[
+                Part(
+                    tool_response=ToolResponse(
+                        ref='call_1',
+                        name='nullable',
+                        output=None,
+                        content=[Part(data=None), {'data': None}],
+                    )
+                )
+            ],
+        )
+
+        result = MessageConverter.to_openai(message)
+        assert result == [{'role': 'tool', 'tool_call_id': 'call_1', 'content': 'null\nnull'}]
+
+    def test_empty_string_output_with_content_omits_leading_newline(self) -> None:
+        """output='' with non-empty content does not prepend a blank line, and alone returns ''."""
+        with_content = Message(
+            role=Role.TOOL,
+            content=[
+                Part(
+                    tool_response=ToolResponse(
+                        ref='call_1',
+                        name='describe',
+                        output='',
+                        content=[Part.from_text('hi')],
+                    )
+                )
+            ],
+        )
+        assert MessageConverter.to_openai(with_content) == [{'role': 'tool', 'tool_call_id': 'call_1', 'content': 'hi'}]
+
+        empty_only = Message(
+            role=Role.TOOL,
+            content=[Part(tool_response=ToolResponse(ref='call_2', name='noop', output=''))],
+        )
+        assert MessageConverter.to_openai(empty_only) == [{'role': 'tool', 'tool_call_id': 'call_2', 'content': ''}]
+
+    def test_image_jpg_data_url_normalizes_to_image_jpeg(self) -> None:
+        """Non-standard image/jpg data URLs normalize to image/jpeg for OpenAI."""
+        message = Message(
+            role=Role.TOOL,
+            content=[
+                Part(
+                    tool_response=ToolResponse(
+                        ref='call_1',
+                        name='photo',
+                        output=None,
+                        content=[Part.from_media('data:image/jpg;base64,/9j/4AAQ')],
+                    )
+                )
+            ],
+        )
+
+        result = MessageConverter.to_openai(message)
+        assert [m['role'] for m in result] == ['tool', 'user']
+        assert result[1]['content'][1:] == [
+            {'type': 'image_url', 'image_url': {'url': 'data:image/jpeg;base64,/9j/4AAQ'}}
+        ]
+
+
 def test_reraise_openai_error_marks_503_unavailable() -> None:
     """A provider 503 must stay retryable, not collapse to INTERNAL."""
     error = APIStatusError(

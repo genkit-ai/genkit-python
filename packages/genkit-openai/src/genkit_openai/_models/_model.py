@@ -495,9 +495,39 @@ class OpenAIModel:
         """
         if self._mistral:
             refuse_non_image_media(messages)
-        openai_messages = []
+        media_supported = self._supports is None or self._supports.media is not False
+        openai_messages: list[dict[str, Any]] = []
+        pending_tool_media: list[dict[str, Any]] = []
+
+        def _flush_tool_media() -> None:
+            if pending_tool_media:
+                openai_messages.append({
+                    'role': 'user',
+                    'content': [
+                        {'type': 'text', 'text': 'Tool response media attached.'},
+                        *pending_tool_media,
+                    ],
+                })
+                pending_tool_media.clear()
+
         for message in messages:
-            openai_messages.extend(MessageConverter.to_openai(message=message, replay_thinking=self._mistral))
+            if message.role != Role.TOOL:
+                _flush_tool_media()
+            converted = MessageConverter.to_openai(
+                message=message,
+                replay_thinking=self._mistral,
+                media_supported=media_supported,
+                mistral=self._mistral,
+            )
+            if message.role == Role.TOOL:
+                for item in converted:
+                    if item.get('role') == 'user' and isinstance(item.get('content'), list):
+                        pending_tool_media.extend(item['content'][1:])
+                    else:
+                        openai_messages.append(item)
+            else:
+                openai_messages.extend(converted)
+        _flush_tool_media()
         return openai_messages
 
     async def _get_tools_definition(self, tools: list[ToolDefinition]) -> list[dict]:

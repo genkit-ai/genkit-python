@@ -659,6 +659,11 @@ def json_schema_for(
 # -----------------------------------------------------------------------------
 
 
+def is_async_callable(fn: object) -> bool:
+    """Return True for ``async def`` functions and instances whose ``__call__`` is ``async def``."""
+    return inspect.iscoroutinefunction(fn) or inspect.iscoroutinefunction(type(fn).__call__)
+
+
 def signature_of(fn: Callable[..., object]) -> inspect.Signature:
     """``inspect.signature(fn)``, without failing on a name missing at runtime.
 
@@ -1184,7 +1189,7 @@ class Action(Generic[InputT, OutputT, ChunkT, InitT]):
         self._span_metadata: dict[str, SpanAttributeValue] = span_metadata if span_metadata is not None else {}
 
         # All action handlers must be async
-        if not inspect.iscoroutinefunction(fn):
+        if not is_async_callable(fn):
             raise TypeError(f"Action handlers must be async functions. Got sync function for '{name}'.")
 
         # Genkit calls fn. With a metadata_fn, fn is a wrapper (the tool wrapper

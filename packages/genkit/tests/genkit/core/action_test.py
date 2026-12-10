@@ -14,7 +14,7 @@ import anyio
 import pytest
 from pydantic import BaseModel, ConfigDict
 
-from genkit import FlowContext, Genkit, Message, Part, PublicError
+from genkit import Flow, FlowContext, Genkit, Message, Part, PublicError
 from genkit._core._action import (
     Action,
     ActionContext,
@@ -936,3 +936,28 @@ async def test_action_stream_async_with_calls_aclose() -> None:
 
     assert seen == ['steeping oolong']
     assert closed == [True]
+
+
+@pytest.mark.asyncio
+async def test_action_and_flow_accept_async_callable_instances() -> None:
+    """Async callable instances work in Action and Flow; sync callable instances are rejected."""
+
+    class Echo:
+        async def __call__(self, value: str) -> str:
+            return value
+
+    class SyncEcho:
+        def __call__(self, value: str) -> str:
+            return value
+
+    action = Action(name='echo', kind=ActionKind.CUSTOM, fn=Echo())
+    assert (await action.run('hi')).response == 'hi'
+
+    flow = Flow(Echo())
+    assert flow.name == 'Echo'
+    assert (await flow.run('yo')).response == 'yo'
+
+    with pytest.raises(TypeError, match='Action handlers must be async functions'):
+        Action(name='sync-echo', kind=ActionKind.CUSTOM, fn=SyncEcho())  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match='Flow must be async'):
+        Flow(SyncEcho())  # type: ignore[arg-type]

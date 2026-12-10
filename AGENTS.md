@@ -6,7 +6,7 @@ Read `.agents/skills/contributing-to-genkit-python/SKILL.md` before adding or ch
 
 - Use `uv` only (never `pip install` or `poetry`).
 - Run `uv sync --frozen` by default when dependencies are unchanged.
-- When `pyproject.toml` changes, resolve PyPI packages with `uv lock` and `uv sync` (or `uv add` / `uv remove`) and include both `pyproject.toml` and `uv.lock` (do not pull from git, URL, or local path overrides).
+- When `pyproject.toml` changes, resolve PyPI packages with `uv lock` and `uv sync` (or `uv add --package <package>` / `uv remove --package <package>`, or `--group dev`/`lint` for root dependency groups, since bare `uv add` edits the root `pyproject.toml`) and include both `pyproject.toml` and `uv.lock` (do not pull from git, URL, or local path overrides). Follow `docs/dependencies.md` for version bounds enforced by `just check`.
 
 ## Tests & License Headers
 

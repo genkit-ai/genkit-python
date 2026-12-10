@@ -24,13 +24,28 @@ See:
     - Document input: https://docs.anthropic.com/en/docs/build-with-claude/pdf-support
 """
 
+import base64
+import binascii
+import json
+import mimetypes
 import re
-from typing import Any
+import urllib.parse
+from typing import Any, NamedTuple
+
+from pydantic import ValidationError
 
 from genkit import Part, get_logger
-from genkit.model import GenerationUsage, ModelRequest
+from genkit.model import GenerationUsage, ModelRequest, ToolResponse
 
 logger = get_logger(__name__)
+
+# Image MIME types supported by Anthropic's Base64ImageSourceParam.
+ANTHROPIC_IMAGE_MIME_TYPES = frozenset({
+    'image/jpeg',
+    'image/png',
+    'image/gif',
+    'image/webp',
+})
 
 # PDF MIME type for document handling.
 PDF_MIME_TYPE = 'application/pdf'
@@ -42,6 +57,7 @@ TEXT_MIME_TYPE = 'text/plain'
 DOCUMENT_MIME_TYPES = frozenset({PDF_MIME_TYPE, TEXT_MIME_TYPE})
 
 __all__ = [
+    'ANTHROPIC_IMAGE_MIME_TYPES',
     'DOCUMENT_MIME_TYPES',
     'PDF_MIME_TYPE',
     'TEXT_MIME_TYPE',
@@ -49,11 +65,14 @@ __all__ = [
     'get_cache_control',
     'get_redacted_thinking_data',
     'get_thinking_signature',
+    'is_tool_response_error',
     'maybe_strip_fences',
     'strip_markdown_fences',
     'to_anthropic_document',
     'to_anthropic_image',
     'to_anthropic_media',
+    'to_anthropic_tool_result_content',
+    'to_anthropic_tool_result_part',
 ]
 
 
@@ -250,6 +269,226 @@ def to_anthropic_media(media_part: Part) -> dict[str, Any]:
 
     # Default: image handling.
     return to_anthropic_image(url, content_type)
+
+
+class _ParsedDataUrl(NamedTuple):
+    """Parsed components of an RFC 2397 ``data:`` URL."""
+
+    media_type: str
+    charset: str
+    is_base64: bool
+    payload: str
+
+
+def _parse_data_url(url: str) -> _ParsedDataUrl | None:
+    """Parse an RFC 2397 ``data:`` URL without raising on malformed inputs."""
+    if url[:5].lower() != 'data:' or ',' not in url:
+        return None
+    header, payload = url[5:].split(',', 1)
+    raw_tokens = [token.strip() for token in header.split(';')]
+    is_base64 = len(raw_tokens) > 1 and raw_tokens[-1].lower() == 'base64'
+    param_tokens = raw_tokens[:-1] if is_base64 else raw_tokens
+
+    media_type = ''
+    charset = 'utf-8'
+    if param_tokens:
+        first = param_tokens[0]
+        if first and '=' not in first:
+            media_type = first.lower()
+            param_list = param_tokens[1:]
+        else:
+            param_list = param_tokens
+        for param in param_list:
+            key, sep, value = param.partition('=')
+            if sep and key.strip().lower() == 'charset' and value.strip():
+                charset = value.strip()
+
+    return _ParsedDataUrl(
+        media_type=media_type,
+        charset=charset,
+        is_base64=is_base64,
+        payload=payload,
+    )
+
+
+def _validate_base64(payload: str) -> str | None:
+    """Return whitespace-stripped base64 data if valid and non-empty, else None."""
+    cleaned = ''.join(payload.split())
+    if not cleaned:
+        return None
+    try:
+        base64.b64decode(cleaned, validate=True)
+    except (ValueError, binascii.Error):
+        return None
+    return cleaned
+
+
+def _decode_text_data_url(parsed: _ParsedDataUrl) -> str | None:
+    """Decode a ``text/*`` data URL (base64 or percent-encoded), or None if malformed."""
+    if parsed.is_base64:
+        cleaned = ''.join(parsed.payload.split())
+        try:
+            raw_bytes = base64.b64decode(cleaned, validate=True)
+        except (ValueError, binascii.Error):
+            return None
+        try:
+            return raw_bytes.decode(parsed.charset, errors='replace')
+        except LookupError:
+            return raw_bytes.decode('utf-8', errors='replace')
+
+    try:
+        return urllib.parse.unquote(parsed.payload, encoding=parsed.charset, errors='replace')
+    except LookupError:
+        return urllib.parse.unquote(parsed.payload, encoding='utf-8', errors='replace')
+
+
+def _is_http_url(url: str) -> bool:
+    """Return True if ``url`` uses an HTTP or HTTPS scheme."""
+    lower = url.lower()
+    return lower.startswith('http://') or lower.startswith('https://')
+
+
+def _omitted_media_block(mime_type: str) -> dict[str, Any]:
+    """Build a text fallback block for unsupported or malformed media."""
+    label = mime_type or 'media'
+    return {'type': 'text', 'text': f'[{label} content omitted: not supported by the model]'}
+
+
+def _serialize_tool_value(value: object) -> str:
+    """Serialize a tool output or fallback value to text.
+
+    Plain strings are preserved as-is; structured values are JSON-serialized so
+    the model receives valid JSON rather than Python ``repr()`` syntax.
+    """
+    if isinstance(value, str):
+        return value
+    try:
+        return json.dumps(value, default=str)
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def is_tool_response_error(part: Part) -> bool:
+    """Return True if ``part.metadata`` marks the tool response as an error."""
+    metadata = part.metadata
+    if not isinstance(metadata, dict):
+        return False
+    return bool(metadata.get('isError') or metadata.get('is_error'))
+
+
+def to_anthropic_tool_result_part(item: object) -> dict[str, Any]:
+    """Convert one ``ToolResponse.content`` item to an Anthropic tool_result content block.
+
+    Accepts both :class:`Part` instances and camelCase wire dicts produced by
+    ``parts_to_wire()``. Malformed or unsupported media degrades to a text note
+    rather than raising.
+    """
+    if isinstance(item, Part):
+        part = item
+    else:
+        try:
+            part = Part.model_validate(item)
+        except ValidationError:
+            return {'type': 'text', 'text': _serialize_tool_value(item)}
+
+    if part.text is not None:
+        return {'type': 'text', 'text': part.text}
+
+    if part.media is not None:
+        url = part.media.url
+        explicit_mime = (part.media.content_type or '').split(';', 1)[0].strip().lower()
+
+        if url[:5].lower() == 'data:':
+            parsed = _parse_data_url(url)
+            if parsed is None:
+                return _omitted_media_block(explicit_mime)
+            mime = explicit_mime or parsed.media_type
+            if not mime and not parsed.is_base64:
+                mime = TEXT_MIME_TYPE
+
+            if mime in ANTHROPIC_IMAGE_MIME_TYPES:
+                if parsed.is_base64:
+                    b64_data = _validate_base64(parsed.payload)
+                    if b64_data is not None:
+                        return {
+                            'type': 'image',
+                            'source': {
+                                'type': 'base64',
+                                'media_type': mime,
+                                'data': b64_data,
+                            },
+                        }
+                return _omitted_media_block(mime)
+
+            if mime == PDF_MIME_TYPE:
+                if parsed.is_base64:
+                    b64_data = _validate_base64(parsed.payload)
+                    if b64_data is not None:
+                        return {
+                            'type': 'document',
+                            'source': {
+                                'type': 'base64',
+                                'media_type': PDF_MIME_TYPE,
+                                'data': b64_data,
+                            },
+                        }
+                return _omitted_media_block(mime)
+
+            if mime.startswith('text/'):
+                decoded = _decode_text_data_url(parsed)
+                if decoded is not None:
+                    return {'type': 'text', 'text': decoded}
+                return _omitted_media_block(mime)
+
+            return _omitted_media_block(mime)
+
+        if _is_http_url(url):
+            mime = explicit_mime
+            if not mime:
+                try:
+                    path = urllib.parse.urlsplit(url).path
+                except ValueError:
+                    return _omitted_media_block('')
+                guessed, encoding = mimetypes.guess_type(path, strict=False)
+                if encoding:
+                    return _omitted_media_block(f'application/{encoding}')
+                mime = guessed.lower() if guessed else ''
+            if mime == PDF_MIME_TYPE:
+                return {'type': 'document', 'source': {'type': 'url', 'url': url}}
+            if mime in ANTHROPIC_IMAGE_MIME_TYPES or not mime:
+                return {'type': 'image', 'source': {'type': 'url', 'url': url}}
+            return _omitted_media_block(mime)
+
+        return _omitted_media_block(explicit_mime)
+
+    if part.resource is not None:
+        return {'type': 'text', 'text': f'Resource: {part.resource.uri}'}
+
+    if part.data is not None:
+        return {'type': 'text', 'text': _serialize_tool_value(part.data)}
+
+    if part.custom is not None:
+        return {'type': 'text', 'text': _serialize_tool_value(part.custom)}
+
+    return {'type': 'text', 'text': _serialize_tool_value(part.model_dump(exclude_none=True, by_alias=True))}
+
+
+def to_anthropic_tool_result_content(tool_response: ToolResponse) -> str | list[dict[str, Any]]:
+    """Build the ``content`` payload for an Anthropic ``tool_result`` block."""
+    blocks: list[dict[str, Any]] = []
+    if tool_response.output is not None:
+        text = _serialize_tool_value(tool_response.output)
+        if text:
+            blocks.append({'type': 'text', 'text': text})
+    if tool_response.content:
+        for item in tool_response.content:
+            block = to_anthropic_tool_result_part(item)
+            if block['type'] == 'text' and not block['text']:
+                continue
+            blocks.append(block)
+    if not blocks:
+        return ''
+    return blocks
 
 
 def build_cache_usage(

@@ -50,8 +50,10 @@ from genkit_anthropic._utils import (
     get_cache_control,
     get_redacted_thinking_data,
     get_thinking_signature,
+    is_tool_response_error,
     maybe_strip_fences,
     to_anthropic_media,
+    to_anthropic_tool_result_content,
 )
 
 logger = get_logger(__name__)
@@ -795,11 +797,14 @@ class AnthropicModel:
                 'input': part.tool_request.input,
             }
         if part.tool_response is not None:
-            return {
+            block: dict[str, Any] = {
                 'type': 'tool_result',
                 'tool_use_id': part.tool_response.ref,
-                'content': str(part.tool_response.output),
+                'content': to_anthropic_tool_result_content(part.tool_response),
             }
+            if is_tool_response_error(part):
+                block['is_error'] = True
+            return block
         return None
 
     def _to_genkit_content(self, content_blocks: list[Any]) -> list[Part]:

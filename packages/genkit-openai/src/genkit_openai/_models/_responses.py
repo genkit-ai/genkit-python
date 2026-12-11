@@ -121,11 +121,10 @@ def _plain(value: object) -> object:
 
 
 def _function_tool(tool: ToolDefinition) -> dict[str, Any]:
-    parameters = copy.deepcopy(tool.input_schema or {})
+    parameters: dict[str, Any] = copy.deepcopy(tool.input_schema or {'type': 'object', 'properties': {}})
     if _is_wrapped_tool_schema(parameters):
         parameters = _wrap_tool_schema(parameters)
-    if parameters:
-        parameters = _ensure_strict_json_schema(parameters, path=(), root=parameters)
+    parameters = _ensure_strict_json_schema(parameters, path=(), root=parameters)
     return {
         'type': 'function',
         'name': tool.name,
@@ -157,6 +156,8 @@ def _usage(usage: dict[str, Any] | None) -> GenerationUsage:
 
 
 _LOGPROBS_INCLUDE = 'message.output_text.logprobs'
+# An unstored reasoning item can only be replayed with its encrypted content.
+_ENCRYPTED_REASONING_INCLUDE = 'reasoning.encrypted_content'
 
 
 def _failure_status(code: object) -> StatusName:
@@ -290,6 +291,8 @@ class OpenAIResponsesModel:
             body['text'] = text
 
         include = [_LOGPROBS_INCLUDE] if config.top_logprobs is not None else []
+        if not store:
+            include.append(_ENCRYPTED_REASONING_INCLUDE)
         for value in extra.pop('include', None) or []:
             if value not in include:
                 include.append(value)

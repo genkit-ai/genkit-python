@@ -257,6 +257,20 @@ def test_an_image_from_an_unstored_response_is_not_replayed(stored: bool | None,
     assert [entry['log_level'] for entry in logs if 'ig_1' in str(entry)] == ['warning']
 
 
+@pytest.mark.parametrize('stored', [True, False, None])
+@pytest.mark.parametrize('stateless', [True, False])
+def test_an_image_call_without_an_image_is_not_replayed(stored: bool | None, stateless: bool) -> None:
+    """A failed image call has no image to send back, stored or not, so it is dropped with a warning."""
+    failed = {'id': 'ig_1', 'type': 'image_generation_call', 'status': 'failed', 'result': None}
+    msg = _model_message([failed, message('No image.')], stored=stored)
+
+    with capture_logs() as logs:
+        items = _replay(msg, stateless=stateless)
+
+    assert [i['type'] for i in items] == ['message']
+    assert [entry['log_level'] for entry in logs if 'ig_1' in str(entry)] == ['warning']
+
+
 def test_an_image_from_a_stored_response_keeps_its_id_in_mixed_regime() -> None:
     """Replayed with store false, a stored image keeps its id while the rest of its turn loses theirs."""
     msg = _model_message([reasoning('r', encrypted=None), _IMAGE, message('Here it is.')])
@@ -466,8 +480,24 @@ _CALL = function_call('lookup_menu', {'dish': 'pho'})
         ({**_CALL, 'arguments': '{"price": NaN}'}, True),
         ({**_CALL, 'arguments': '{"price": Infinity}'}, True),
         ({**_CALL, 'arguments': {'dish': 'pho'}}, True),
+        ({**_CALL, 'arguments': {}}, True),
+        ({**_CALL, 'arguments': []}, True),
+        ({**_CALL, 'arguments': 0}, True),
+        ({**_CALL, 'arguments': False}, True),
     ],
-    ids=['item-incomplete', 'item-in-progress', 'response-incomplete', 'bad-json', 'nan', 'infinity', 'not-a-string'],
+    ids=[
+        'item-incomplete',
+        'item-in-progress',
+        'response-incomplete',
+        'bad-json',
+        'nan',
+        'infinity',
+        'not-a-string',
+        'empty-object',
+        'empty-list',
+        'zero',
+        'false',
+    ],
 )
 def test_a_call_that_cannot_run_becomes_a_custom_part(item: dict[str, Any], response_completed: bool) -> None:
     """A cut-off, unfinished or malformed call carries its item in a custom part and is never replayed."""
@@ -476,6 +506,14 @@ def test_a_call_that_cannot_run_becomes_a_custom_part(item: dict[str, Any], resp
     assert [(p.tool_request, p.custom) for p in parts] == [(None, {'openai': {'type': 'function_call'}})]
     assert parts[0].metadata == {'openai': {'item': item}}
     assert _replay(Message(role=Role.MODEL, content=parts)) == []
+
+
+@pytest.mark.parametrize('item', [{**_CALL, 'arguments': ''}, {k: v for k, v in _CALL.items() if k != 'arguments'}])
+def test_a_call_without_arguments_has_empty_input(item: dict[str, Any]) -> None:
+    """An empty or absent arguments string is a call with no arguments."""
+    parts, _ = parts_from_output([item], response_completed=True)
+
+    assert parts[0].tool_request == ToolRequest(ref='call_1', name='lookup_menu', input={})
 
 
 def test_a_completed_call_without_a_status_is_a_tool_request() -> None:

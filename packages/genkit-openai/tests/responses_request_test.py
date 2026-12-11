@@ -59,7 +59,7 @@ def _with_tools(server: ResponsesServer) -> Genkit:
 
 @pytest.mark.asyncio
 async def test_minimal_body() -> None:
-    """store defaults to false, no include, and the transport is never sent."""
+    """store defaults to false with encrypted reasoning asked for, and the transport is never sent."""
     server = ResponsesServer()
 
     await server.genkit().generate(model=MODEL, prompt='hi')
@@ -68,6 +68,7 @@ async def test_minimal_body() -> None:
         'model': 'gpt-5-nano',
         'input': [{'role': 'user', 'content': [{'type': 'input_text', 'text': 'hi'}]}],
         'store': False,
+        'include': ['reasoning.encrypted_content'],
     }
 
 
@@ -201,7 +202,7 @@ async def test_declared_fields_map_to_the_wire() -> None:
         'prompt_cache_key': 'menu',
         'prompt_cache_retention': '24h',
         'top_logprobs': 2,
-        'include': ['message.output_text.logprobs'],
+        'include': ['message.output_text.logprobs', 'reasoning.encrypted_content'],
         'reasoning': {'effort': 'low', 'summary': 'auto', 'context': 'all_turns'},
         'text': {'verbosity': 'low', 'other': 1},
         'truncation': 'auto',
@@ -228,7 +229,7 @@ async def test_chat_only_fields_are_not_sent() -> None:
         },
     )
 
-    assert set(server.bodies[0]) == {'model', 'input', 'store'}
+    assert set(server.bodies[0]) == {'model', 'input', 'store', 'include'}
 
 
 def test_every_config_field_has_a_responses_rule() -> None:
@@ -285,6 +286,28 @@ async def test_rejected_config(config: dict[str, Any]) -> None:
 
     _failed(result, 'INVALID_ARGUMENT')
     assert server.requests == []
+
+
+@pytest.mark.asyncio
+async def test_a_tool_without_input_sends_an_empty_strict_object() -> None:
+    """Strict mode takes only an object schema, so a tool with no input sends one with no properties."""
+    server = ResponsesServer()
+    ai = server.genkit()
+
+    @ai.tool()
+    async def get_time() -> str:
+        """Tell the time."""
+        return 'noon'
+
+    await ai.generate(model=MODEL, prompt='hi', tools=['get_time'])
+
+    assert server.bodies[0]['tools'][0]['parameters'] == {
+        'type': 'object',
+        'properties': {},
+        'required': [],
+        'additionalProperties': False,
+    }
+    assert server.bodies[0]['tools'][0]['strict'] is True
 
 
 @pytest.mark.asyncio
@@ -495,26 +518,24 @@ async def test_audio_and_video_input_are_rejected(content_type: str) -> None:
 
 
 @pytest.mark.asyncio
-async def test_top_logprobs_asks_for_logprobs_in_include() -> None:
-    """The API returns logprobs only when include asks for them; extra include entries are kept."""
+async def test_include_asks_for_logprobs_and_unstored_reasoning() -> None:
+    """include asks for logprobs with top_logprobs and encrypted reasoning with store false; extra entries are kept."""
     server = ResponsesServer()
     ai = server.genkit()
+    extra_include = ['reasoning.encrypted_content', 'message.output_text.logprobs', 'file_search_call.results']
 
     await ai.generate(model=MODEL, prompt='hi', config={'topLogprobs': 2})
-    await ai.generate(
-        model=MODEL,
-        prompt='hi',
-        config={
-            'topLogprobs': 2,
-            'extra': {'include': ['reasoning.encrypted_content', 'message.output_text.logprobs']},
-        },
-    )
-    await ai.generate(model=MODEL, prompt='hi', config={'extra': {'include': ['reasoning.encrypted_content']}})
+    await ai.generate(model=MODEL, prompt='hi', config={'topLogprobs': 2, 'extra': {'include': extra_include}})
+    await ai.generate(model=MODEL, prompt='hi', config={'store': True})
+    await ai.generate(model=MODEL, prompt='hi', config={'store': True, 'topLogprobs': 2})
+    await ai.generate(model=MODEL, prompt='hi', config={'store': True, 'extra': {'include': extra_include}})
 
     assert [b.get('include') for b in server.bodies] == [
-        ['message.output_text.logprobs'],
         ['message.output_text.logprobs', 'reasoning.encrypted_content'],
-        ['reasoning.encrypted_content'],
+        ['message.output_text.logprobs', 'reasoning.encrypted_content', 'file_search_call.results'],
+        None,
+        ['message.output_text.logprobs'],
+        extra_include,
     ]
 
 

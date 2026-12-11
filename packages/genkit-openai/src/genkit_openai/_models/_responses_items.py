@@ -132,7 +132,10 @@ def _function_call_part(item: Item, *, response_completed: bool) -> Part:
     executable = response_completed and item.get('status') in (None, 'completed')
     if executable:
         try:
-            tool_input = json.loads(item.get('arguments') or '{}', parse_constant=_reject_constant)
+            raw_args = item.get('arguments')
+            tool_input = json.loads(
+                '{}' if raw_args is None or raw_args == '' else raw_args, parse_constant=_reject_constant
+            )
         except (ValueError, TypeError):
             executable = False
     # Genkit runs every tool request, so a cut-off or malformed call must not become one.
@@ -333,7 +336,6 @@ def _model_items(message: Message, *, stateless: bool) -> list[Item]:
         if env is not None and _foreign_role(env):
             open_item = None
             continue
-        joined = open_item is not None and env is not None and _same_item(open_item, env)
         if part.tool_response is not None:
             items.append(_function_call_output(part))
             open_item = None
@@ -341,14 +343,14 @@ def _model_items(message: Message, *, stateless: bool) -> list[Item]:
             if env is None or env['type'] != 'reasoning':
                 open_item = None
                 continue
-            if not joined:
+            if open_item is None or not _same_item(open_item, env):
                 open_item = {**_without(env, 'summary'), 'summary': []}
                 items.append(open_item)
             if part.reasoning:
                 own = cast(list[dict[str, Any]], env.get('summary') or [{'type': 'summary_text'}])
-                open_item['summary'].append({**copy.deepcopy(own[0]), 'text': part.reasoning})  # type: ignore[index]
+                open_item['summary'].append({**copy.deepcopy(own[0]), 'text': part.reasoning})
         elif (part.text is not None or part.custom is not None) and env is not None and env['type'] == 'message':
-            if not joined:
+            if open_item is None or not _same_item(open_item, env):
                 open_item = {**_without(env, 'content'), 'role': 'assistant', 'content': []}
                 items.append(open_item)
             own_entries = cast(list[dict[str, Any]], env.get('content') or [{'type': 'output_text'}])
@@ -357,7 +359,7 @@ def _model_items(message: Message, *, stateless: bool) -> list[Item]:
                 entry['type'] = 'output_text'
                 entry['text'] = part.text
                 entry['annotations'] = copy.deepcopy(_openai_metadata(part).get('annotations') or [])
-            open_item['content'].append(entry)  # type: ignore[index]
+            open_item['content'].append(entry)
         elif part.text is not None or _is_data(part):
             text = part.text if part.text is not None else json.dumps(part.data, ensure_ascii=False)
             if open_item is None or 'id' in open_item or open_item.get('type') != 'message':
@@ -390,7 +392,9 @@ def _model_items(message: Message, *, stateless: bool) -> list[Item]:
                 )
             open_item = None
         elif part.custom is not None and env is not None:
-            if env['type'] != 'function_call' and not _input_only(env):
+            if env['type'] == 'image_generation_call':
+                logger.warning('Not replaying an image call that produced no image', item_id=env.get('id'))
+            elif env['type'] != 'function_call' and not _input_only(env):
                 items.append(copy.deepcopy(env))
             open_item = None
         else:

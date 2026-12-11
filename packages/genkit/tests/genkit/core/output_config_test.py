@@ -56,18 +56,18 @@ def test_rejects_old_python_name() -> None:
         OutputConfig.model_validate({'schema_': _SAMPLE})
 
 
-def test_output_config_is_not_output_config_data() -> None:
+def test_output_config_subclasses_output_config_data() -> None:
     cfg = OutputConfig(json_schema=_SAMPLE)
     assert type(cfg) is OutputConfig
-    assert isinstance(cfg, OutputConfigData) is False
+    assert isinstance(cfg, OutputConfigData)
     assert cfg.model_dump() == {'schema': _SAMPLE}
 
 
-def test_as_output_config_unwraps_output_config_data() -> None:
+def test_as_output_config_upgrades_output_config_data() -> None:
     data = OutputConfigData(json_schema=_SAMPLE)
     cfg = as_output_config(data)
     assert type(cfg) is OutputConfig
-    assert isinstance(cfg, OutputConfigData) is False
+    assert isinstance(cfg, OutputConfigData)
     assert cfg.json_schema == _SAMPLE
     assert cfg.model_dump() == {'schema': _SAMPLE}
 

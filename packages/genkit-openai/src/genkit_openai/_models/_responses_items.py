@@ -14,56 +14,202 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Responses API items to Genkit parts and back."""
+"""Responses API items to Genkit parts and back.
 
+Each part made from an output item keeps that item, without the content the
+part holds, at ``metadata['openai']['item']`` (the envelope). Replay rebuilds
+the item from the envelope plus the part's current content, so an edited part
+sends its edit and fields the plugin does not know survive.
+
+Items are wire JSON dicts. The OpenAI SDK's typed objects misread item types
+it does not know, so nothing here reads them.
+"""
+
+import base64
+import binascii
+import copy
 import json
 import mimetypes
 from typing import Any, Final, TypeAlias, cast
 
 from genkit_openai._models._utils import parse_data_uri_content_type
 
-from genkit import GenkitError, Media, Message, Part, Role
+from genkit import GenkitError, Media, Message, Part, Role, get_logger
+from genkit.model import ToolRequest
+
+logger = get_logger(__name__)
 
 Item: TypeAlias = dict[str, Any]
 
 OPENAI_METADATA_KEY: Final = 'openai'
+
+# Items that ask the caller to act (run a command, approve a call). Genkit has no part that can answer them.
+CALLER_ACTION_ITEM_TYPES: Final = frozenset({
+    'computer_call',
+    'local_shell_call',
+    'shell_call',
+    'apply_patch_call',
+    'mcp_approval_request',
+    'custom_tool_call',
+})
+
+# Items that carry what the caller sends, not what the model produced.
+_INPUT_ONLY_ITEM_TYPES: Final = frozenset({
+    'function_call_output',
+    'custom_tool_call_output',
+    'computer_call_output',
+    'local_shell_call_output',
+    'shell_call_output',
+    'apply_patch_call_output',
+    'mcp_approval_response',
+    'item_reference',
+    'compaction_trigger',
+})
+
+
+def _openai_metadata(holder: Part | Message) -> dict[str, Any]:
+    value = (holder.metadata or {}).get(OPENAI_METADATA_KEY)
+    return cast(dict[str, Any], value) if isinstance(value, dict) else {}
+
+
+def envelope(part: Part) -> Item | None:
+    """The stored item envelope of ``part``, or None when it has none."""
+    item = _openai_metadata(part).get('item')
+    if isinstance(item, dict) and isinstance(cast(Item, item).get('type'), str):
+        return cast(Item, item)
+    return None
+
+
+def _metadata(item: Item, annotations: list[Any] | None = None) -> dict[str, Any]:
+    openai: dict[str, Any] = {'item': item}
+    if annotations:
+        openai['annotations'] = annotations
+    return {OPENAI_METADATA_KEY: openai}
+
+
+def _without(item: Item, *keys: str) -> Item:
+    return {k: copy.deepcopy(v) for k, v in item.items() if k not in keys}
+
+
+def _custom_part(item: Item) -> Part:
+    return Part(custom={OPENAI_METADATA_KEY: {'type': item['type']}}, metadata=_metadata(copy.deepcopy(item)))
 
 
 def _message_parts(item: Item, refusals: list[str]) -> list[Part]:
     parts: list[Part] = []
     for entry in item.get('content') or []:
         entry = cast(dict[str, Any], entry)
+        own = {**_without(item, 'content'), 'content': [_without(entry, 'text', 'annotations')]}
         if entry.get('type') == 'output_text':
-            parts.append(Part(text=entry.get('text') or ''))
+            parts.append(Part(text=entry.get('text') or '', metadata=_metadata(own, entry.get('annotations'))))
         elif entry.get('type') == 'refusal':
             refusals.append(entry.get('refusal') or '')
+        else:
+            own['content'] = [copy.deepcopy(entry)]
+            parts.append(Part(custom={OPENAI_METADATA_KEY: {'type': 'message'}}, metadata=_metadata(own)))
     return parts
 
 
 def _reasoning_parts(item: Item) -> list[Part]:
     summary = cast(list[dict[str, Any]], item.get('summary') or [])
-    return [Part(reasoning=entry.get('text') or '') for entry in summary]
+    if not summary:
+        return [_custom_part(item)]
+    return [
+        Part(
+            reasoning=entry.get('text') or '',
+            metadata=_metadata({**_without(item, 'summary'), 'summary': [_without(entry, 'text')]}),
+        )
+        for entry in summary
+    ]
 
 
-def parts_from_output(output: list[Item]) -> tuple[list[Part], str | None]:
+def _reject_constant(name: str) -> object:
+    raise ValueError(f'{name} is not JSON')
+
+
+def _function_call_part(item: Item, *, response_completed: bool) -> Part:
+    tool_input: object = None
+    executable = response_completed and item.get('status') in (None, 'completed')
+    if executable:
+        try:
+            raw_args = item.get('arguments')
+            tool_input = json.loads(
+                '{}' if raw_args is None or raw_args == '' else raw_args, parse_constant=_reject_constant
+            )
+        except (ValueError, TypeError):
+            executable = False
+    # Genkit runs every tool request, so a cut-off or malformed call must not become one.
+    if not executable:
+        return _custom_part(item)
+    return Part(
+        tool_request=ToolRequest(ref=item.get('call_id'), name=item.get('name') or '', input=tool_input),
+        metadata=_metadata(_without(item, 'name', 'arguments')),
+    )
+
+
+_IMAGE_SIGNATURES: Final = (
+    (b'\x89PNG\r\n\x1a\n', 'image/png'),
+    (b'\xff\xd8\xff', 'image/jpeg'),
+    (b'GIF8', 'image/gif'),
+)
+
+
+def _image_type(result: str, output_format: object) -> str:
+    """The generated image's type from its leading bytes, else ``output_format``, else png."""
+    head_b64 = result[:24]
+    try:
+        head = base64.b64decode(head_b64 + '=' * (-len(head_b64) % 4))
+    except (binascii.Error, ValueError):
+        head = b''
+    for signature, content_type in _IMAGE_SIGNATURES:
+        if head.startswith(signature):
+            return content_type
+    if head[:4] == b'RIFF' and head[8:12] == b'WEBP':
+        return 'image/webp'
+    return f'image/{output_format}' if isinstance(output_format, str) and output_format else 'image/png'
+
+
+def image_part(item: Item) -> Part:
+    """A media part for a finished ``image_generation_call`` item, with its envelope."""
+    content_type = _image_type(item['result'], item.get('output_format'))
+    return Part(
+        media=Media(url=f'data:{content_type};base64,{item["result"]}', content_type=content_type),
+        metadata=_metadata(_without(item, 'result')),
+    )
+
+
+def parts_from_output(output: list[Item], *, response_completed: bool) -> tuple[list[Part], str | None]:
     """Genkit parts for a response's ``output`` items, in order, and the refusal text if the model refused.
 
+    A function call becomes a tool request only when it and its response
+    completed and its arguments are strict JSON; otherwise it becomes a custom part.
+
+    Args:
+        output: The response's ``output`` items.
+        response_completed: The response's status is ``completed``.
+
     Raises:
-        GenkitError: UNIMPLEMENTED for an item other than a message or reasoning.
+        GenkitError: UNIMPLEMENTED for an item that asks the caller to act.
     """
     parts: list[Part] = []
     refusals: list[str] = []
     for item in output:
         item_type = item.get('type')
+        if item_type in CALLER_ACTION_ITEM_TYPES:
+            raise GenkitError(
+                status='UNIMPLEMENTED',
+                message=f'The model returned a {item_type} item, which the Genkit OpenAI plugin cannot handle.',
+            )
         if item_type == 'message':
             parts.extend(_message_parts(item, refusals))
         elif item_type == 'reasoning':
             parts.extend(_reasoning_parts(item))
+        elif item_type == 'function_call':
+            parts.append(_function_call_part(item, response_completed=response_completed))
+        elif item_type == 'image_generation_call' and isinstance(item.get('result'), str):
+            parts.append(image_part(item))
         else:
-            raise GenkitError(
-                status='UNIMPLEMENTED',
-                message=f'The model returned a {item_type} item, which the Genkit OpenAI plugin cannot handle yet.',
-            )
+            parts.append(_custom_part(item))
     return parts, ''.join(refusals) if refusals else None
 
 
@@ -76,6 +222,17 @@ def _text_of(message: Message, role: str) -> str:
             )
         texts.append(part.text)
     return ''.join(texts)
+
+
+def _function_call_output(part: Part) -> Item:
+    response = part.tool_response
+    assert response is not None
+    output = response.output
+    return {
+        'type': 'function_call_output',
+        'call_id': response.ref or '',
+        'output': output if isinstance(output, str) else json.dumps(output, ensure_ascii=False),
+    }
 
 
 def _is_data(part: Part) -> bool:
@@ -126,42 +283,144 @@ def _user_items(message: Message) -> list[Item]:
             content.append({'type': 'input_text', 'text': part.text})
         elif part.media is not None:
             content.append(_user_media(part.media))
+        elif part.tool_response is not None:
+            flush()
+            items.append(_function_call_output(part))
         elif _is_data(part):
             content.append({'type': 'input_text', 'text': json.dumps(part.data, ensure_ascii=False)})
     flush()
     return items
 
 
-def _model_items(message: Message) -> list[Item]:
+def _same_item(item: Item, env: Item) -> bool:
+    item_id = item.get('id')
+    return bool(item_id) and item_id == env.get('id') and item.get('type') == env.get('type')
+
+
+def _base64_of(url: str) -> str | None:
+    if not url.startswith('data:') or ',' not in url:
+        return None
+    return url.split(',', 1)[1]
+
+
+def _input_only(env: Item) -> bool:
+    if env['type'] not in _INPUT_ONLY_ITEM_TYPES:
+        return False
+    logger.warning(
+        'Not sending an item from a model message back to OpenAI: it is an input item, not model output',
+        item_type=env['type'],
+    )
+    return True
+
+
+def _foreign_role(env: Item) -> bool:
+    role = env.get('role')
+    if env['type'] == 'message' or role is None or role == 'assistant':
+        return False
+    logger.warning(
+        'Not sending an item from a model message back to OpenAI: its role is not assistant',
+        item_type=env['type'],
+        role=role,
+    )
+    return True
+
+
+def _model_items(message: Message, *, stateless: bool) -> list[Item]:
     items: list[Item] = []
+    stored = _openai_metadata(message).get('stored') is True
     # The item the previous part added to, while the next part may still join it.
     open_item: Item | None = None
 
     for part in message.content:
-        if part.text is not None or _is_data(part):
+        env = envelope(part)
+        if env is not None and _foreign_role(env):
+            open_item = None
+            continue
+        if part.tool_response is not None:
+            items.append(_function_call_output(part))
+            open_item = None
+        elif part.reasoning is not None:
+            if env is None or env['type'] != 'reasoning':
+                open_item = None
+                continue
+            if open_item is None or not _same_item(open_item, env):
+                open_item = {**_without(env, 'summary'), 'summary': []}
+                items.append(open_item)
+            if part.reasoning:
+                own = cast(list[dict[str, Any]], env.get('summary') or [{'type': 'summary_text'}])
+                open_item['summary'].append({**copy.deepcopy(own[0]), 'text': part.reasoning})
+        elif (part.text is not None or part.custom is not None) and env is not None and env['type'] == 'message':
+            if open_item is None or not _same_item(open_item, env):
+                open_item = {**_without(env, 'content'), 'role': 'assistant', 'content': []}
+                items.append(open_item)
+            own_entries = cast(list[dict[str, Any]], env.get('content') or [{'type': 'output_text'}])
+            entry = copy.deepcopy(own_entries[0])
+            if part.text is not None:
+                entry['type'] = 'output_text'
+                entry['text'] = part.text
+                entry['annotations'] = copy.deepcopy(_openai_metadata(part).get('annotations') or [])
+            open_item['content'].append(entry)
+        elif part.text is not None or _is_data(part):
             text = part.text if part.text is not None else json.dumps(part.data, ensure_ascii=False)
-            if open_item is None:
+            if open_item is None or 'id' in open_item or open_item.get('type') != 'message':
                 open_item = {'type': 'message', 'role': 'assistant', 'content': []}
                 items.append(open_item)
             open_item['content'].append({'type': 'output_text', 'text': text, 'annotations': []})
+        elif part.tool_request is not None:
+            request = part.tool_request
+            base = _without(env, 'name', 'arguments') if env is not None and env['type'] == 'function_call' else {}
+            items.append({
+                **base,
+                'type': 'function_call',
+                'call_id': request.ref or base.get('call_id') or '',
+                'name': request.name,
+                'arguments': json.dumps(request.input, ensure_ascii=False),
+            })
+            open_item = None
         elif part.media is not None:
-            raise GenkitError(
-                status='INVALID_ARGUMENT',
-                message='An assistant message on the Responses API cannot hold media.',
-            )
+            if env is None or env['type'] != 'image_generation_call':
+                logger.warning(
+                    'Not sending media from a model message back to OpenAI: '
+                    'the Responses API takes only text in assistant input.'
+                )
+            elif stored:
+                items.append({**_without(env, 'result'), 'result': _base64_of(part.media.url)})
+            else:
+                logger.warning(
+                    'Not replaying a generated image from an unstored response; the API cannot find it',
+                    item_id=env.get('id'),
+                )
+            open_item = None
+        elif part.custom is not None and env is not None:
+            if env['type'] == 'image_generation_call':
+                logger.warning('Not replaying an image call that produced no image', item_id=env.get('id'))
+            elif env['type'] != 'function_call' and not _input_only(env):
+                items.append(copy.deepcopy(env))
+            open_item = None
         else:
             open_item = None
+
+    if stateless and any(i.get('type') == 'reasoning' and not i.get('encrypted_content') for i in items):
+        # A reasoning item from a stored response has no encrypted_content to stand in for it, and the ids of
+        # its turn point at server state this request does not use.
+        # A stored image is the exception: the API finds it only by its id.
+        items = [
+            i if i.get('type') == 'image_generation_call' else _without(i, 'id')
+            for i in items
+            if i.get('type') != 'reasoning' or i.get('encrypted_content')
+        ]
     return items
 
 
-def input_from_messages(messages: list[Message]) -> tuple[str | None, list[Item]]:
+def input_from_messages(messages: list[Message], *, stateless: bool) -> tuple[str | None, list[Item]]:
     """The ``instructions`` and ``input`` items for ``messages``.
 
     The leading system messages become ``instructions``; a later one becomes a
     ``developer`` item.
 
     Args:
-        messages: The conversation.
+        messages: The conversation, with any wrapped tool inputs already wrapped.
+        stateless: The request has ``store: false``, so stored items can't be referenced by id.
 
     Raises:
         GenkitError: INVALID_ARGUMENT for content the Responses API can't take in that role.
@@ -179,9 +438,31 @@ def input_from_messages(messages: list[Message]) -> tuple[str | None, list[Item]
             continue
         leading = False
         if message.role == Role.MODEL:
-            items.extend(_model_items(message))
+            items.extend(_model_items(message, stateless=stateless))
         elif message.role in (Role.USER, Role.TOOL):
             items.extend(_user_items(message))
         else:
             raise GenkitError(status='INVALID_ARGUMENT', message=f'Unknown message role {message.role!r}.')
-    return ('\n\n'.join(instructions) if instructions else None), items
+    return ('\n\n'.join(instructions) if instructions else None), _without_repeated_ids(items)
+
+
+def _without_repeated_ids(items: list[Item]) -> list[Item]:
+    """``items`` with the id stripped from any item whose id an earlier item already sent.
+
+    A repeated image is dropped instead: the API needs its id and rejects the duplicate.
+    """
+    seen: set[str] = set()
+    result: list[Item] = []
+    for item in items:
+        item_id = item.get('id')
+        if isinstance(item_id, str) and item_id in seen:
+            if item.get('type') == 'image_generation_call':
+                logger.warning(
+                    'Not replaying a generated image a second time; the API rejects a repeated id', item_id=item_id
+                )
+                continue
+            item = _without(item, 'id')
+        elif isinstance(item_id, str):
+            seen.add(item_id)
+        result.append(item)
+    return result

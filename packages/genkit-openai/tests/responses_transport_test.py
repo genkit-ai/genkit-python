@@ -261,7 +261,7 @@ async def test_chat_body_unchanged_by_transport_and_new_fields() -> None:
     ['gpt-6-astra', 'gpt-6.1-sol', 'gpt-6-astra-healthcare', 'gpt-6.1-sol-healthcare', 'gpt-6-astra-2026-09-15'],
 )
 async def test_no_tools_model_refuses_tools_on_chat_only(model: str) -> None:
-    """Tools on Chat Completions fail naming the transport; nothing is sent."""
+    """Tools on Chat Completions fail naming the transport; the same request on Responses is sent."""
     server = ResponsesServer()
     ai = server.genkit()
 
@@ -273,6 +273,10 @@ async def test_no_tools_model_refuses_tools_on_chat_only(model: str) -> None:
     response = await ai.generate(model=f'openai/{model}', prompt='hi', tools=['lookup_menu'])
     assert 'Responses API' in _failed(response, 'INVALID_ARGUMENT')
     assert server.requests == []
+
+    await ai.generate(model=OpenAI.responses_model(model), prompt='hi', tools=['lookup_menu'])
+    assert server.paths == ['/v1/responses']
+    assert server.bodies[0]['tools'][0]['name'] == 'lookup_menu'
 
 
 @pytest.mark.asyncio

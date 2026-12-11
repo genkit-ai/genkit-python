@@ -23,10 +23,9 @@ from genkit_openai import OpenAI, OpenAIConfig
 from genkit_openai._models._responses import CHAT_ONLY_FIELDS
 from genkit_openai._models._transport import RESPONSES_ONLY_FIELDS
 from pydantic import BaseModel
-from responses_fakes import ResponsesServer, message, response
+from responses_fakes import ResponsesServer, function_call, message, response
 
 from genkit import FinishReason, Genkit, GenkitError, Media, Message, ModelResponse, Part, Role
-from genkit.model import ToolResponse
 
 MODEL = OpenAI.responses_model('gpt-5-nano')
 
@@ -60,7 +59,7 @@ def _with_tools(server: ResponsesServer) -> Genkit:
 
 @pytest.mark.asyncio
 async def test_minimal_body() -> None:
-    """store defaults to false, no include, and the transport is never sent."""
+    """store defaults to false with encrypted reasoning asked for, and the transport is never sent."""
     server = ResponsesServer()
 
     await server.genkit().generate(model=MODEL, prompt='hi')
@@ -69,6 +68,7 @@ async def test_minimal_body() -> None:
         'model': 'gpt-5-nano',
         'input': [{'role': 'user', 'content': [{'type': 'input_text', 'text': 'hi'}]}],
         'store': False,
+        'include': ['reasoning.encrypted_content'],
     }
 
 
@@ -202,7 +202,7 @@ async def test_declared_fields_map_to_the_wire() -> None:
         'prompt_cache_key': 'menu',
         'prompt_cache_retention': '24h',
         'top_logprobs': 2,
-        'include': ['message.output_text.logprobs'],
+        'include': ['message.output_text.logprobs', 'reasoning.encrypted_content'],
         'reasoning': {'effort': 'low', 'summary': 'auto', 'context': 'all_turns'},
         'text': {'verbosity': 'low', 'other': 1},
         'truncation': 'auto',
@@ -229,7 +229,7 @@ async def test_chat_only_fields_are_not_sent() -> None:
         },
     )
 
-    assert set(server.bodies[0]) == {'model', 'input', 'store'}
+    assert set(server.bodies[0]) == {'model', 'input', 'store', 'include'}
 
 
 def test_every_config_field_has_a_responses_rule() -> None:
@@ -288,6 +288,96 @@ async def test_rejected_config(config: dict[str, Any]) -> None:
     assert server.requests == []
 
 
+@pytest.mark.asyncio
+async def test_a_tool_without_input_sends_an_empty_strict_object() -> None:
+    """Strict mode takes only an object schema, so a tool with no input sends one with no properties."""
+    server = ResponsesServer()
+    ai = server.genkit()
+
+    @ai.tool()
+    async def get_time() -> str:
+        """Tell the time."""
+        return 'noon'
+
+    await ai.generate(model=MODEL, prompt='hi', tools=['get_time'])
+
+    assert server.bodies[0]['tools'][0]['parameters'] == {
+        'type': 'object',
+        'properties': {},
+        'required': [],
+        'additionalProperties': False,
+    }
+    assert server.bodies[0]['tools'][0]['strict'] is True
+
+
+@pytest.mark.asyncio
+async def test_tools_are_flat_strict_functions() -> None:
+    """Genkit tools go as strict flat functions (a scalar input wrapped)."""
+    server = ResponsesServer()
+    ai = _with_tools(server)
+
+    await ai.generate(model=MODEL, prompt='hi', tools=['lookup_menu', 'place_order'])
+
+    tools = server.bodies[0]['tools']
+    assert tools[0] == {
+        'type': 'function',
+        'name': 'lookup_menu',
+        'description': 'Look up a dish.',
+        'parameters': {
+            'type': 'object',
+            'properties': {'input': {'type': 'string'}},
+            'required': ['input'],
+            'additionalProperties': False,
+        },
+        'strict': True,
+    }
+    assert tools[1]['name'] == 'place_order'
+    assert tools[1]['strict'] is True
+    assert tools[1]['parameters']['additionalProperties'] is False
+    assert 'tool_choice' not in server.bodies[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('tool_choice', ['auto', 'required', 'none'])
+async def test_tool_choice_sent_only_with_tools(tool_choice: Any) -> None:  # noqa: ANN401
+    """tool_choice goes out with Genkit tools, and not without tools."""
+    server = ResponsesServer()
+    ai = _with_tools(server)
+
+    await ai.generate(model=MODEL, prompt='hi', tool_choice=tool_choice, tools=['lookup_menu'])
+    await ai.generate(model=MODEL, prompt='hi', tool_choice=tool_choice)
+
+    assert server.bodies[0]['tool_choice'] == tool_choice
+    assert 'tool_choice' not in server.bodies[1]
+
+
+@pytest.mark.asyncio
+async def test_required_tool_choice_relaxes_after_a_tool_response() -> None:
+    """'required' is sent on the first turn and 'auto' once the tool has answered, so the loop ends."""
+    server = ResponsesServer(
+        response([function_call('lookup_menu', {'input': 'pho'})]),
+        response([message('The pho is in stock.')]),
+    )
+    ai = _with_tools(server)
+
+    result = await ai.generate(
+        model=MODEL, prompt='Is the pho in stock?', tools=['lookup_menu'], tool_choice='required'
+    )
+
+    assert result.text == 'The pho is in stock.'
+    assert [b['tool_choice'] for b in server.bodies] == ['required', 'auto']
+    second = server.bodies[1]['input']
+    assert second[1] == {
+        'id': 'fc_1',
+        'type': 'function_call',
+        'status': 'completed',
+        'call_id': 'call_1',
+        'name': 'lookup_menu',
+        'arguments': '{"input": "pho"}',
+    }
+    assert second[2] == {'type': 'function_call_output', 'call_id': 'call_1', 'output': 'pho: in stock'}
+
+
 class Dish(BaseModel):
     """A menu dish."""
 
@@ -320,6 +410,17 @@ async def test_scalar_output_schema_is_wrapped_and_unwrapped() -> None:
     schema = server.bodies[0]['text']['format']['schema']
     assert schema['properties']['value'] == {'type': 'integer'}
     assert result.output == 42
+
+
+@pytest.mark.asyncio
+async def test_text_beside_a_call_that_cannot_run_is_not_unwrapped() -> None:
+    """Text beside a function call is a preamble, also when the call did not become a tool request."""
+    cut = {**function_call('lookup_menu', {}), 'status': 'incomplete', 'arguments': '{"dish'}
+    server = ResponsesServer(response([message('{"value": 42}'), cut], status='incomplete'))
+
+    result = await server.genkit().generate(model=MODEL, prompt='A number', output_schema=int)
+
+    assert result.text == '{"value": 42}'
 
 
 @pytest.mark.asyncio
@@ -417,60 +518,34 @@ async def test_audio_and_video_input_are_rejected(content_type: str) -> None:
 
 
 @pytest.mark.asyncio
-async def test_top_logprobs_asks_for_logprobs_in_include() -> None:
-    """The API returns logprobs only when include asks for them; extra include entries are kept."""
+async def test_include_asks_for_logprobs_and_unstored_reasoning() -> None:
+    """include asks for logprobs with top_logprobs and encrypted reasoning with store false; extra entries are kept."""
     server = ResponsesServer()
     ai = server.genkit()
+    extra_include = ['reasoning.encrypted_content', 'message.output_text.logprobs', 'file_search_call.results']
 
     await ai.generate(model=MODEL, prompt='hi', config={'topLogprobs': 2})
-    await ai.generate(
-        model=MODEL,
-        prompt='hi',
-        config={
-            'topLogprobs': 2,
-            'extra': {'include': ['reasoning.encrypted_content', 'message.output_text.logprobs']},
-        },
-    )
-    await ai.generate(model=MODEL, prompt='hi', config={'extra': {'include': ['reasoning.encrypted_content']}})
+    await ai.generate(model=MODEL, prompt='hi', config={'topLogprobs': 2, 'extra': {'include': extra_include}})
+    await ai.generate(model=MODEL, prompt='hi', config={'store': True})
+    await ai.generate(model=MODEL, prompt='hi', config={'store': True, 'topLogprobs': 2})
+    await ai.generate(model=MODEL, prompt='hi', config={'store': True, 'extra': {'include': extra_include}})
 
     assert [b.get('include') for b in server.bodies] == [
-        ['message.output_text.logprobs'],
         ['message.output_text.logprobs', 'reasoning.encrypted_content'],
-        ['reasoning.encrypted_content'],
+        ['message.output_text.logprobs', 'reasoning.encrypted_content', 'file_search_call.results'],
+        None,
+        ['message.output_text.logprobs'],
+        extra_include,
     ]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    'options',
-    [
-        {'tools': ['lookup_menu']},
-        {
-            'messages': [
-                Message(role=Role.TOOL, content=[Part(tool_response=ToolResponse(name='lookup_menu', output=1))])
-            ]
-        },
-        {'config': {'tools': [{'type': 'web_search'}]}},
-        {'config': {'previousResponseId': 'resp_1'}},
-    ],
-)
-async def test_tools_and_threading_are_unimplemented(options: dict[str, Any]) -> None:
-    """Function tools, config tools and previous_response_id fail before anything is sent."""
+@pytest.mark.parametrize('config', [{'tools': [{'type': 'web_search'}]}, {'previousResponseId': 'resp_1'}])
+async def test_config_tools_and_threading_are_unimplemented(config: dict[str, Any]) -> None:
+    """Config tools and previous_response_id fail before anything is sent."""
     server = ResponsesServer()
 
-    result = await _with_tools(server).generate(model=MODEL, prompt='hi', **options)
+    result = await server.genkit().generate(model=MODEL, prompt='hi', config=config)
 
     _failed(result, 'UNIMPLEMENTED')
-    assert server.requests == []
-
-
-@pytest.mark.asyncio
-async def test_streaming_is_unimplemented() -> None:
-    """A streamed request fails before anything is sent."""
-    server = ResponsesServer()
-
-    result = server.genkit().generate_stream(model=MODEL, prompt='hi')
-    _ = [chunk async for chunk in result.stream]
-
-    _failed(await result.response, 'UNIMPLEMENTED')
     assert server.requests == []

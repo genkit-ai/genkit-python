@@ -698,6 +698,73 @@ async def test_threaded_tool_loop_chains_on_each_response() -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_prompt_only_threaded_tool_loop_chains_on_each_response() -> None:
+    """With only the configured id to go on, each turn chains on the previous turn's response."""
+    server = ResponsesServer(
+        response([function_call('lookup_menu', {'input': 'pho'})], response_id='resp_a', previous_response_id='resp_0'),
+        response(
+            [function_call('lookup_menu', {'input': 'bun'}, call_id='call_2', item_id='fc_2')],
+            response_id='resp_b',
+            previous_response_id='resp_a',
+        ),
+        response([message('Both in stock.')], response_id='resp_c', previous_response_id='resp_b'),
+    )
+    ai = _with_tools(server)
+
+    result = await ai.generate(
+        model=MODEL, prompt='pho and bun?', tools=['lookup_menu'], config={'previousResponseId': 'resp_0'}
+    )
+
+    assert result.text == 'Both in stock.'
+    assert [b['previous_response_id'] for b in server.bodies] == ['resp_0', 'resp_a', 'resp_b']
+    assert server.bodies[1]['input'] == [
+        {'type': 'function_call_output', 'call_id': 'call_1', 'output': 'pho: in stock'}
+    ]
+    assert server.bodies[2]['input'] == [
+        {'type': 'function_call_output', 'call_id': 'call_2', 'output': 'bun: in stock'}
+    ]
+    assert result.message is not None
+    assert result.message.metadata == {
+        'openai': {'responseId': 'resp_c', 'stored': True, 'previousResponseId': 'resp_b'}
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_response_without_a_previous_response_id_records_none() -> None:
+    """A response the API did not chain leaves previousResponseId out of the model message metadata."""
+    server = ResponsesServer(response([message('Hi.')], previous_response_id=None))
+
+    result = await server.genkit().generate(model=MODEL, prompt='hi', config={'store': True})
+
+    assert result.message is not None
+    assert result.message.metadata == {'openai': {'responseId': 'resp_1', 'stored': True}}
+
+
+@pytest.mark.asyncio
+async def test_an_unstored_message_chained_on_the_configured_id_is_not_a_chain_point() -> None:
+    """Only a stored response continues the configured id's chain."""
+    server = ResponsesServer()
+
+    await server.genkit().generate(
+        model=MODEL,
+        messages=[
+            Message(role=Role.USER, content=[Part.from_text('one')]),
+            Message(
+                role=Role.MODEL,
+                content=[Part.from_text('1')],
+                metadata={'openai': {'responseId': 'resp_a', 'stored': False, 'previousResponseId': 'resp_0'}},
+            ),
+            Message(role=Role.USER, content=[Part.from_text('two')]),
+        ],
+        config={'previousResponseId': 'resp_0'},
+    )
+
+    body = server.bodies[0]
+    assert body['previous_response_id'] == 'resp_0'
+    assert len(body['input']) == 3
+
+
+@pytest.mark.asyncio
 async def test_media_type_parameters_do_not_hide_the_file_extension() -> None:
     """A content type with parameters still names the file's extension."""
     server = ResponsesServer()

@@ -235,11 +235,13 @@ class OpenAIConfig(ModelConfig):
             ``'chat_completions'``. Only ``OpenAI()`` serves ``'responses'``.
 
         previous_response_id: Responses only. Continue a stored response. When
-            a model message in the history has this ``responseId``, the request
-            chains on the newest model message from a stored response after
-            it, else on that message, so a tool loop chains on: only the leading
-            system messages and the messages after the one it chains on are
-            sent. Otherwise this id is used and all messages are sent.
+            a model message in the history has this ``responseId``, or comes
+            from a stored response chained on this id (its
+            ``previousResponseId``), the request chains on the newest model
+            message from a stored response from there on, else on that message,
+            so a tool loop chains on: only the leading system messages and the
+            messages after the one it chains on are sent. Otherwise this id is
+            used and all messages are sent.
             See: https://platform.openai.com/docs/api-reference/responses/create#responses-create-previous_response_id
 
         reasoning_summary: Responses only. Ask for reasoning summaries

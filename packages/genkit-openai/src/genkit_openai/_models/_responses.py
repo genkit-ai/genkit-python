@@ -346,11 +346,13 @@ class OpenAIResponsesModel:
         if not message.content and finish_reason is FinishReason.STOP:
             raise ValueError('Unable to determine content part')
 
+        recorded: dict[str, Any] = {'responseId': response.get('id'), 'stored': stored}
+        previous_response_id = response.get('previous_response_id')
+        if isinstance(previous_response_id, str) and previous_response_id:
+            recorded['previousResponseId'] = previous_response_id
         return ModelResponse(
             request=request,
-            message=message.model_copy(
-                update={'metadata': {OPENAI_METADATA_KEY: {'responseId': response.get('id'), 'stored': stored}}}
-            ),
+            message=message.model_copy(update={'metadata': {OPENAI_METADATA_KEY: recorded}}),
             finish_reason=finish_reason,
             finish_message=finish_message,
             usage=_usage(cast(dict[str, Any] | None, response.get('usage'))),

@@ -220,21 +220,34 @@ def _response_id(message: Message) -> str | None:
     return response_id if isinstance(response_id, str) and response_id else None
 
 
+def _is_stored(message: Message) -> bool:
+    return _openai_metadata(message).get('stored') is True
+
+
 def chain_point(messages: list[Message], previous_response_id: str) -> tuple[int, str] | None:
     """Where a request chained on ``previous_response_id`` continues, as a message index and a ``responseId``.
 
-    That is the newest model message from a stored response after the model
-    message whose ``responseId`` is ``previous_response_id``, else that message
-    and ``previous_response_id``. None when no model message has that id.
+    The chain starts at the newest model message whose ``responseId`` is
+    ``previous_response_id``, or that comes from a stored response whose
+    ``previousResponseId`` is ``previous_response_id``. It continues at the
+    newest model message from a stored response from that message on, else at
+    that message with ``previous_response_id``. None when no model message
+    matches.
     """
-    start = next(
-        (i for i in range(len(messages) - 1, -1, -1) if _response_id(messages[i]) == previous_response_id), None
-    )
+
+    def matches(message: Message) -> bool:
+        response_id = _response_id(message)
+        return response_id is not None and (
+            response_id == previous_response_id
+            or (_is_stored(message) and _openai_metadata(message).get('previousResponseId') == previous_response_id)
+        )
+
+    start = next((i for i in range(len(messages) - 1, -1, -1) if matches(messages[i])), None)
     if start is None:
         return None
-    for index in range(len(messages) - 1, start, -1):
+    for index in range(len(messages) - 1, start - 1, -1):
         response_id = _response_id(messages[index])
-        if response_id is not None and _openai_metadata(messages[index]).get('stored') is True:
+        if response_id is not None and _is_stored(messages[index]):
             return index, response_id
     return start, previous_response_id
 

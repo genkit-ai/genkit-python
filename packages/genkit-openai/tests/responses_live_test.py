@@ -282,6 +282,31 @@ async def test_previous_response_id_threading_with_tool_loop(ai: Genkit, recorde
     assert 'ana' in second.text.lower()
 
 
+async def test_prompt_only_previous_response_id_tool_loop_chains_on_each_response(
+    ai: Genkit, recorder: _Recorder
+) -> None:
+    """With previousResponseId and a prompt only, each tool-loop turn chains on the newest response."""
+    first = _ok(await ai.generate(model=OpenAI.responses_model(MINI), prompt='My name is Ana.', config={'store': True}))
+    assert first.message is not None
+    response_id = first.message.metadata['openai']['responseId']  # type: ignore[index]
+
+    second = _ok(
+        await ai.generate(
+            model=OpenAI.responses_model(MINI),
+            prompt='Use the tool for the weather in Paris, then tell me my name.',
+            tools=['get_weather'],
+            config={'previousResponseId': response_id, 'reasoningEffort': 'low'},
+        )
+    )
+
+    threaded = recorder.responses()[1:]
+    assert len(threaded) >= 2
+    assert threaded[0]['previous_response_id'] == response_id
+    assert threaded[1]['previous_response_id'] != response_id
+    assert all(i.get('type') == 'function_call_output' for b in threaded[1:] for i in b['input'])
+    assert 'ana' in second.text.lower()
+
+
 async def test_dual_transport_model_on_chat_is_unchanged(ai: Genkit, recorder: _Recorder) -> None:
     """gpt-5.4-nano without a transport stays on Chat Completions, tools and streaming included."""
     _ok(await ai.generate(model=OpenAI.gpt(NANO_PHASE), prompt='Weather in Paris?', tools=['get_weather']))

@@ -95,19 +95,25 @@ res = await ai.generate(
 )
 ```
 
-- Requests are stateless (`store: false`) unless you set `store`. The reply
+- Requests are stateless (`store: false`) unless you set `store`. With
+  `store: false`, the request also sends
+  `include: ['reasoning.encrypted_content']`, merged with any `include` you
+  pass, so reasoning can be sent back on the next turn. The reply
   keeps each output item in `part.metadata['openai']['item']`, without the
   content the part holds, and the next turn rebuilds the item from it. Edit a
   part and the edit is what is sent. Encrypted reasoning, `phase` and built-in
   tool calls survive the replay. Items with no Genkit part (`web_search_call`,
   `code_interpreter_call`, ...) come back as `custom` parts that
   `response.text` skips.
-- The model message carries `metadata['openai']['responseId']`. With
+- The model message carries `metadata['openai']['responseId']`, and
+  `previousResponseId` when the response chained on one. With
   `previous_response_id` set, `store` defaults to true. When a model message in
-  the history has that `responseId`, the request chains on the newest model
-  message from a stored response after it, else on that message, and sends
-  only the leading system messages and the messages after the one it chains
-  on. Otherwise it chains on `previous_response_id` and sends every message.
+  the history has that `responseId`, or comes from a stored response whose
+  `previousResponseId` is that id, the request chains on the newest model
+  message from a stored response from there on, else on that message, and
+  sends only the leading system messages and the messages after the one it
+  chains on. Otherwise it chains on `previous_response_id` and sends every
+  message.
 - Set `store: True` for multi-turn image generation: an image from an
   unstored response is not sent back on the next turn.
 - Citations are in `part.metadata['openai']['annotations']`.

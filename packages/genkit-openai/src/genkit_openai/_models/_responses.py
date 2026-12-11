@@ -202,6 +202,14 @@ class OpenAIResponsesModel:
         extra = dict(config.extra or {})
         if extra:
             check_extra_body(extra, managed=_MANAGED_BODY_FIELDS, label='openai', hints=_MANAGED_FIELD_HINTS)
+            for name, kind, noun in (
+                ('instructions', str, 'a string'),
+                ('reasoning', dict, 'an object'),
+                ('text', dict, 'an object'),
+                ('include', list, 'a list'),
+            ):
+                if extra.get(name) is not None and not isinstance(extra[name], kind):
+                    raise GenkitError(status='INVALID_ARGUMENT', message=f"openai: extra field '{name}' must be {noun}")
             text_extra = extra.get('text')
             if isinstance(text_extra, dict) and 'format' in text_extra:
                 raise GenkitError(
@@ -245,12 +253,11 @@ class OpenAIResponsesModel:
         if text:
             body['text'] = text
 
-        if config.top_logprobs is not None:
-            extra_include = extra.pop('include', None)
-            include = [_LOGPROBS_INCLUDE]
-            for value in extra_include if isinstance(extra_include, list) else []:
-                if value not in include:
-                    include.append(value)
+        include = [_LOGPROBS_INCLUDE] if config.top_logprobs is not None else []
+        for value in extra.pop('include', None) or []:
+            if value not in include:
+                include.append(value)
+        if include:
             body['include'] = include
 
         body.update(extra)

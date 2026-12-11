@@ -25,7 +25,7 @@ from genkit_openai._models._transport import RESPONSES_ONLY_FIELDS
 from pydantic import BaseModel
 from responses_fakes import ResponsesServer, message, response
 
-from genkit import FinishReason, Genkit, Media, Message, ModelResponse, Part, Role
+from genkit import FinishReason, Genkit, GenkitError, Media, Message, ModelResponse, Part, Role
 from genkit.model import ToolResponse
 
 MODEL = OpenAI.responses_model('gpt-5-nano')
@@ -115,6 +115,29 @@ async def test_empty_previous_response_id_and_tools_are_unset(config: dict[str, 
     assert 'previous_response_id' not in body
     assert 'tools' not in body
     assert [item['role'] for item in body['input']] == ['user', 'assistant', 'user']
+
+
+@pytest.mark.parametrize('config', [{'previousResponseId': []}, {'tools': ''}])
+@pytest.mark.asyncio
+async def test_wrong_typed_empty_previous_response_id_and_tools_are_rejected(config: dict[str, Any]) -> None:
+    """Only an empty value of the field's own type counts as unset."""
+    server = ResponsesServer()
+
+    with pytest.raises(GenkitError) as error:
+        await server.genkit().generate(model=MODEL, prompt='hi', config=config)
+
+    assert error.value.status == 'INVALID_ARGUMENT'
+    assert server.requests == []
+
+
+@pytest.mark.asyncio
+async def test_a_null_extra_include_is_unset() -> None:
+    """An extra include of None is never sent as null."""
+    server = ResponsesServer()
+
+    await server.genkit().generate(model=MODEL, prompt='hi', config={'store': True, 'extra': {'include': None}})
+
+    assert 'include' not in server.bodies[0]
 
 
 @pytest.mark.asyncio
@@ -247,6 +270,11 @@ def test_every_config_field_has_a_responses_rule() -> None:
         {'extra': {'previous_response_id': 'resp_1'}},
         {'extra': {'store': True}},
         {'extra': {'text': {'format': {'type': 'text'}}}},
+        {'extra': {'instructions': 1}},
+        {'extra': {'reasoning': 1}},
+        {'extra': {'reasoning': ['ab']}},
+        {'extra': {'text': 'low'}},
+        {'extra': {'include': 'reasoning.encrypted_content'}},
         {'reasoningEffort': 'max'},
     ],
 )

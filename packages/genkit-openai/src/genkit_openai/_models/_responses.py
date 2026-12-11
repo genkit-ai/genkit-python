@@ -288,6 +288,8 @@ class OpenAIResponsesModel:
                 finish_message = f'Response incomplete: {reason}'
         elif status == 'completed':
             finish_reason = FinishReason.STOP
+        elif status == 'cancelled':
+            finish_reason, finish_message = FinishReason.ABORTED, 'Response cancelled.'
         else:
             finish_reason = FinishReason.OTHER
         if not message.content and finish_reason is FinishReason.STOP:

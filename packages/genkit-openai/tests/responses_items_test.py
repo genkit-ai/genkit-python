@@ -157,6 +157,18 @@ async def test_incomplete_maps_finish_reason(reason: str, finish_reason: FinishR
 
 
 @pytest.mark.asyncio
+async def test_cancelled_response_is_aborted() -> None:
+    """A cancelled response keeps its partial output and finishes as aborted."""
+    server = ResponsesServer(response([message('Pho is')], status='cancelled'))
+
+    result = await server.genkit().generate(model=MODEL, prompt='hi')
+
+    assert result.finish_reason == FinishReason.ABORTED
+    assert result.finish_message == 'Response cancelled.'
+    assert result.text == 'Pho is'
+
+
+@pytest.mark.asyncio
 async def test_failed_response_raises_with_mapped_status() -> None:
     """A failed response is an error, never an empty success."""
     server = ResponsesServer(

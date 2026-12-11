@@ -276,6 +276,7 @@ def test_every_config_field_has_a_responses_rule() -> None:
         {'extra': {'text': 'low'}},
         {'extra': {'include': 'reasoning.encrypted_content'}},
         {'reasoningEffort': 'max'},
+        {'previousResponseId': 'resp_1', 'store': False},
     ],
 )
 async def test_rejected_config(config: dict[str, Any]) -> None:
@@ -311,12 +312,17 @@ async def test_a_tool_without_input_sends_an_empty_strict_object() -> None:
 
 
 @pytest.mark.asyncio
-async def test_tools_are_flat_strict_functions() -> None:
-    """Genkit tools go as strict flat functions (a scalar input wrapped)."""
+async def test_tools_are_flat_strict_functions_then_builtins() -> None:
+    """Genkit tools go first as strict flat functions (a scalar input wrapped), then config tools."""
     server = ResponsesServer()
     ai = _with_tools(server)
 
-    await ai.generate(model=MODEL, prompt='hi', tools=['lookup_menu', 'place_order'])
+    await ai.generate(
+        model=MODEL,
+        prompt='hi',
+        tools=['lookup_menu', 'place_order'],
+        config={'tools': [{'type': 'web_search'}]},
+    )
 
     tools = server.bodies[0]['tools']
     assert tools[0] == {
@@ -334,17 +340,18 @@ async def test_tools_are_flat_strict_functions() -> None:
     assert tools[1]['name'] == 'place_order'
     assert tools[1]['strict'] is True
     assert tools[1]['parameters']['additionalProperties'] is False
+    assert tools[2] == {'type': 'web_search'}
     assert 'tool_choice' not in server.bodies[0]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('tool_choice', ['auto', 'required', 'none'])
 async def test_tool_choice_sent_only_with_tools(tool_choice: Any) -> None:  # noqa: ANN401
-    """tool_choice goes out with Genkit tools, and not without tools."""
+    """tool_choice goes out with Genkit or built-in tools, and not without tools."""
     server = ResponsesServer()
     ai = _with_tools(server)
 
-    await ai.generate(model=MODEL, prompt='hi', tool_choice=tool_choice, tools=['lookup_menu'])
+    await ai.generate(model=MODEL, prompt='hi', tool_choice=tool_choice, config={'tools': [{'type': 'web_search'}]})
     await ai.generate(model=MODEL, prompt='hi', tool_choice=tool_choice)
 
     assert server.bodies[0]['tool_choice'] == tool_choice
@@ -478,6 +485,285 @@ async def test_user_content_kinds() -> None:
     ]
 
 
+def _turn(text: str, response_id: str | None, *, stored: bool = True) -> Message:
+    metadata = {'openai': {'responseId': response_id, 'stored': stored}} if response_id else None
+    return Message(role=Role.MODEL, content=[Part.from_text(text)], metadata=metadata)
+
+
+def _history() -> list[Message]:
+    return [
+        Message(role=Role.SYSTEM, content=[Part.from_text('Be brief.')]),
+        Message(role=Role.USER, content=[Part.from_text('one')]),
+        _turn('1', 'resp_old'),
+        Message(role=Role.USER, content=[Part.from_text('two')]),
+        _turn('2', 'resp_new'),
+        Message(role=Role.USER, content=[Part.from_text('three')]),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_previous_response_id_threading() -> None:
+    """From the configured id on, the newest stored model message is chained on and only later messages are sent."""
+    server = ResponsesServer()
+
+    await server.genkit().generate(model=MODEL, messages=_history(), config={'previousResponseId': 'resp_old'})
+
+    body = server.bodies[0]
+    assert body['previous_response_id'] == 'resp_new'
+    assert body['store'] is True
+    assert body['instructions'] == 'Be brief.'
+    assert body['input'] == [{'role': 'user', 'content': [{'type': 'input_text', 'text': 'three'}]}]
+
+
+@pytest.mark.asyncio
+async def test_a_configured_id_not_in_the_history_is_chained_on_with_every_message() -> None:
+    """Stored model messages in the history do not replace a configured id that none of them has."""
+    server = ResponsesServer()
+
+    await server.genkit().generate(model=MODEL, messages=_history(), config={'previousResponseId': 'resp_seed'})
+
+    body = server.bodies[0]
+    assert body['previous_response_id'] == 'resp_seed'
+    assert body['instructions'] == 'Be brief.'
+    assert len(body['input']) == 5
+
+
+@pytest.mark.asyncio
+async def test_a_configured_id_on_an_unstored_message_is_chained_on() -> None:
+    """The configured id wins when no stored model message comes after its message."""
+    server = ResponsesServer()
+    messages = _history()
+    messages[4] = Message(
+        role=Role.MODEL, content=[Part.from_text('2')], metadata={'openai': {'responseId': 'resp_new'}}
+    )
+
+    await server.genkit().generate(model=MODEL, messages=messages, config={'previousResponseId': 'resp_new'})
+
+    body = server.bodies[0]
+    assert body['previous_response_id'] == 'resp_new'
+    assert body['input'] == [{'role': 'user', 'content': [{'type': 'input_text', 'text': 'three'}]}]
+
+
+@pytest.mark.asyncio
+async def test_a_system_message_after_the_chain_point_is_a_developer_item() -> None:
+    """Only system messages before any other message become instructions."""
+    server = ResponsesServer()
+
+    await server.genkit().generate(
+        model=MODEL,
+        messages=[
+            Message(role=Role.SYSTEM, content=[Part.from_text('Be brief.')]),
+            Message(role=Role.USER, content=[Part.from_text('one')]),
+            _turn('1', 'resp_1'),
+            Message(role=Role.SYSTEM, content=[Part.from_text('Answer in French.')]),
+            Message(role=Role.USER, content=[Part.from_text('two')]),
+        ],
+        config={'previousResponseId': 'resp_1'},
+    )
+
+    body = server.bodies[0]
+    assert body['previous_response_id'] == 'resp_1'
+    assert body['instructions'] == 'Be brief.'
+    assert body['input'] == [
+        {'role': 'developer', 'content': 'Answer in French.'},
+        {'role': 'user', 'content': [{'type': 'input_text', 'text': 'two'}]},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_model_turns_after_the_chain_point_are_replayed() -> None:
+    """A model message without a responseId after the chain point is sent, so its turn is not lost."""
+    server = ResponsesServer()
+
+    await server.genkit().generate(
+        model=MODEL,
+        messages=[
+            Message(role=Role.USER, content=[Part.from_text('one')]),
+            _turn('1', 'resp_1'),
+            Message(role=Role.USER, content=[Part.from_text('two')]),
+            _turn('2', None),
+            Message(role=Role.USER, content=[Part.from_text('three')]),
+        ],
+        config={'previousResponseId': 'resp_1'},
+    )
+
+    body = server.bodies[0]
+    assert body['previous_response_id'] == 'resp_1'
+    assert body['input'] == [
+        {'role': 'user', 'content': [{'type': 'input_text', 'text': 'two'}]},
+        {'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': '2', 'annotations': []}]},
+        {'role': 'user', 'content': [{'type': 'input_text', 'text': 'three'}]},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_an_unstored_response_id_is_not_a_chain_point() -> None:
+    """The newest response id is skipped when its response was not stored; the older stored one is chained on."""
+    server = ResponsesServer()
+
+    await server.genkit().generate(
+        model=MODEL,
+        messages=[
+            Message(role=Role.USER, content=[Part.from_text('one')]),
+            _turn('1', 'resp_1'),
+            Message(role=Role.USER, content=[Part.from_text('two')]),
+            _turn('2', 'resp_2', stored=False),
+            Message(role=Role.USER, content=[Part.from_text('three')]),
+        ],
+        config={'previousResponseId': 'resp_1'},
+    )
+
+    body = server.bodies[0]
+    assert body['previous_response_id'] == 'resp_1'
+    assert [item['role'] for item in body['input']] == ['user', 'assistant', 'user']
+
+
+@pytest.mark.asyncio
+async def test_history_without_a_stored_response_id_is_sent_whole_on_the_config_id() -> None:
+    """With no stored responseId in history, every message is sent, chained on the config value."""
+    server = ResponsesServer()
+
+    await server.genkit().generate(
+        model=MODEL,
+        messages=[
+            Message(role=Role.USER, content=[Part.from_text('one')]),
+            _turn('1', None),
+            Message(role=Role.USER, content=[Part.from_text('two')]),
+            _turn('2', 'resp_2', stored=False),
+            Message(role=Role.USER, content=[Part.from_text('three')]),
+        ],
+        config={'previousResponseId': 'resp_seed'},
+    )
+
+    body = server.bodies[0]
+    assert body['previous_response_id'] == 'resp_seed'
+    assert len(body['input']) == 5
+
+
+@pytest.mark.asyncio
+async def test_openai_metadata_that_is_not_a_mapping_is_not_a_chain_point() -> None:
+    """A model message whose openai metadata is not a dict is sent, and the config id is chained on."""
+    server = ResponsesServer()
+
+    await server.genkit().generate(
+        model=MODEL,
+        messages=[
+            Message(role=Role.USER, content=[Part.from_text('one')]),
+            Message(role=Role.MODEL, content=[Part.from_text('1')], metadata={'openai': 'oops'}),
+            Message(role=Role.USER, content=[Part.from_text('two')]),
+        ],
+        config={'previousResponseId': 'resp_seed'},
+    )
+
+    body = server.bodies[0]
+    assert body['previous_response_id'] == 'resp_seed'
+    assert len(body['input']) == 3
+
+
+@pytest.mark.asyncio
+async def test_previous_response_id_without_model_message_sends_all() -> None:
+    """With no model message, the config id seeds the chain and every message is sent."""
+    server = ResponsesServer()
+
+    await server.genkit().generate(model=MODEL, prompt='hi', config={'previousResponseId': 'resp_seed'})
+
+    body = server.bodies[0]
+    assert body['previous_response_id'] == 'resp_seed'
+    assert len(body['input']) == 1
+
+
+@pytest.mark.asyncio
+async def test_threaded_tool_loop_chains_on_each_response() -> None:
+    """In a tool loop, turn 2 chains on turn 1's response and sends only the tool output."""
+    server = ResponsesServer(
+        response([function_call('lookup_menu', {'input': 'pho'})], response_id='resp_a'),
+        response([message('In stock.')], response_id='resp_b'),
+    )
+    ai = _with_tools(server)
+
+    result = await ai.generate(
+        model=MODEL,
+        messages=[Message(role=Role.USER, content=[Part.from_text('hi')]), _turn('Hello.', 'resp_0')],
+        prompt='pho?',
+        tools=['lookup_menu'],
+        config={'previousResponseId': 'resp_0'},
+    )
+
+    assert result.text == 'In stock.'
+    assert [b['previous_response_id'] for b in server.bodies] == ['resp_0', 'resp_a']
+    assert server.bodies[0]['input'] == [{'role': 'user', 'content': [{'type': 'input_text', 'text': 'pho?'}]}]
+    assert server.bodies[1]['input'] == [
+        {'type': 'function_call_output', 'call_id': 'call_1', 'output': 'pho: in stock'}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_prompt_only_threaded_tool_loop_chains_on_each_response() -> None:
+    """With only the configured id to go on, each turn chains on the previous turn's response."""
+    server = ResponsesServer(
+        response([function_call('lookup_menu', {'input': 'pho'})], response_id='resp_a', previous_response_id='resp_0'),
+        response(
+            [function_call('lookup_menu', {'input': 'bun'}, call_id='call_2', item_id='fc_2')],
+            response_id='resp_b',
+            previous_response_id='resp_a',
+        ),
+        response([message('Both in stock.')], response_id='resp_c', previous_response_id='resp_b'),
+    )
+    ai = _with_tools(server)
+
+    result = await ai.generate(
+        model=MODEL, prompt='pho and bun?', tools=['lookup_menu'], config={'previousResponseId': 'resp_0'}
+    )
+
+    assert result.text == 'Both in stock.'
+    assert [b['previous_response_id'] for b in server.bodies] == ['resp_0', 'resp_a', 'resp_b']
+    assert server.bodies[1]['input'] == [
+        {'type': 'function_call_output', 'call_id': 'call_1', 'output': 'pho: in stock'}
+    ]
+    assert server.bodies[2]['input'] == [
+        {'type': 'function_call_output', 'call_id': 'call_2', 'output': 'bun: in stock'}
+    ]
+    assert result.message is not None
+    assert result.message.metadata == {
+        'openai': {'responseId': 'resp_c', 'stored': True, 'previousResponseId': 'resp_b'}
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_response_without_a_previous_response_id_records_none() -> None:
+    """A response the API did not chain leaves previousResponseId out of the model message metadata."""
+    server = ResponsesServer(response([message('Hi.')], previous_response_id=None))
+
+    result = await server.genkit().generate(model=MODEL, prompt='hi', config={'store': True})
+
+    assert result.message is not None
+    assert result.message.metadata == {'openai': {'responseId': 'resp_1', 'stored': True}}
+
+
+@pytest.mark.asyncio
+async def test_an_unstored_message_chained_on_the_configured_id_is_not_a_chain_point() -> None:
+    """Only a stored response continues the configured id's chain."""
+    server = ResponsesServer()
+
+    await server.genkit().generate(
+        model=MODEL,
+        messages=[
+            Message(role=Role.USER, content=[Part.from_text('one')]),
+            Message(
+                role=Role.MODEL,
+                content=[Part.from_text('1')],
+                metadata={'openai': {'responseId': 'resp_a', 'stored': False, 'previousResponseId': 'resp_0'}},
+            ),
+            Message(role=Role.USER, content=[Part.from_text('two')]),
+        ],
+        config={'previousResponseId': 'resp_0'},
+    )
+
+    body = server.bodies[0]
+    assert body['previous_response_id'] == 'resp_0'
+    assert len(body['input']) == 3
+
+
 @pytest.mark.asyncio
 async def test_media_type_parameters_do_not_hide_the_file_extension() -> None:
     """A content type with parameters still names the file's extension."""
@@ -537,15 +823,3 @@ async def test_include_asks_for_logprobs_and_unstored_reasoning() -> None:
         ['message.output_text.logprobs'],
         extra_include,
     ]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('config', [{'tools': [{'type': 'web_search'}]}, {'previousResponseId': 'resp_1'}])
-async def test_config_tools_and_threading_are_unimplemented(config: dict[str, Any]) -> None:
-    """Config tools and previous_response_id fail before anything is sent."""
-    server = ResponsesServer()
-
-    result = await server.genkit().generate(model=MODEL, prompt='hi', config=config)
-
-    _failed(result, 'UNIMPLEMENTED')
-    assert server.requests == []

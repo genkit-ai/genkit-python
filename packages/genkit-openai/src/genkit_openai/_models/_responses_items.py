@@ -213,6 +213,45 @@ def parts_from_output(output: list[Item], *, response_completed: bool) -> tuple[
     return parts, ''.join(refusals) if refusals else None
 
 
+def _response_id(message: Message) -> str | None:
+    if message.role != Role.MODEL:
+        return None
+    response_id = _openai_metadata(message).get('responseId')
+    return response_id if isinstance(response_id, str) and response_id else None
+
+
+def _is_stored(message: Message) -> bool:
+    return _openai_metadata(message).get('stored') is True
+
+
+def chain_point(messages: list[Message], previous_response_id: str) -> tuple[int, str] | None:
+    """Where a request chained on ``previous_response_id`` continues, as a message index and a ``responseId``.
+
+    The chain starts at the newest model message whose ``responseId`` is
+    ``previous_response_id``, or that comes from a stored response whose
+    ``previousResponseId`` is ``previous_response_id``. It continues at the
+    newest model message from a stored response from that message on, else at
+    that message with ``previous_response_id``. None when no model message
+    matches.
+    """
+
+    def matches(message: Message) -> bool:
+        response_id = _response_id(message)
+        return response_id is not None and (
+            response_id == previous_response_id
+            or (_is_stored(message) and _openai_metadata(message).get('previousResponseId') == previous_response_id)
+        )
+
+    start = next((i for i in range(len(messages) - 1, -1, -1) if matches(messages[i])), None)
+    if start is None:
+        return None
+    for index in range(len(messages) - 1, start - 1, -1):
+        response_id = _response_id(messages[index])
+        if response_id is not None and _is_stored(messages[index]):
+            return index, response_id
+    return start, previous_response_id
+
+
 def _text_of(message: Message, role: str) -> str:
     texts: list[str] = []
     for part in message.content:
@@ -412,7 +451,9 @@ def _model_items(message: Message, *, stateless: bool) -> list[Item]:
     return items
 
 
-def input_from_messages(messages: list[Message], *, stateless: bool) -> tuple[str | None, list[Item]]:
+def input_from_messages(
+    messages: list[Message], *, stateless: bool, chained_after: int = -1
+) -> tuple[str | None, list[Item]]:
     """The ``instructions`` and ``input`` items for ``messages``.
 
     The leading system messages become ``instructions``; a later one becomes a
@@ -421,22 +462,26 @@ def input_from_messages(messages: list[Message], *, stateless: bool) -> tuple[st
     Args:
         messages: The conversation, with any wrapped tool inputs already wrapped.
         stateless: The request has ``store: false``, so stored items can't be referenced by id.
+        chained_after: Index of the message the request chains on. Messages up
+            to it are not sent, except the leading system messages: the server
+            does not keep ``instructions``.
 
     Raises:
         GenkitError: INVALID_ARGUMENT for content the Responses API can't take in that role.
     """
     instructions: list[str] = []
     items: list[Item] = []
-    leading = True
-    for message in messages:
+    leading = next((i for i, m in enumerate(messages) if m.role != Role.SYSTEM), len(messages))
+    for index, message in enumerate(messages):
+        if leading <= index <= chained_after:
+            continue
         if message.role == Role.SYSTEM:
             text = _text_of(message, 'system')
-            if leading:
+            if index < leading:
                 instructions.append(text)
             else:
                 items.append({'role': 'developer', 'content': text})
             continue
-        leading = False
         if message.role == Role.MODEL:
             items.extend(_model_items(message, stateless=stateless))
         elif message.role in (Role.USER, Role.TOOL):

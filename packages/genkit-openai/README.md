@@ -72,6 +72,60 @@ res = await ai.generate(
 )
 ```
 
+## Responses API
+
+`OpenAI()` serves chat models over Chat Completions or the Responses API
+(`/v1/responses`). Models that OpenAI serves only on Responses, such as
+`gpt-5.5-pro` and `gpt-5.3-codex`, use it by default on OpenAI's own host.
+Any other model uses it when you ask:
+
+```python
+# 1. Pin one model to the Responses API
+res = await ai.generate(model=OpenAI.responses_model('gpt-6-astra'), prompt='Plan a tasting menu.', tools=['get_menu'])
+
+# 2. Or every model of the plugin; a request can still pick Chat Completions
+ai = Genkit(plugins=[OpenAI(transport='responses')])
+res = await ai.generate(model=OpenAI.gpt('gpt-5.5'), prompt='hi', config={'transport': 'chat_completions'})
+
+# 3. Built-in tools go in config tools, sent after any Genkit tools
+res = await ai.generate(
+    model=OpenAI.responses_model('gpt-5.4-nano'),
+    prompt='What opened on our street this week?',
+    config={'tools': [{'type': 'web_search'}], 'reasoning_summary': 'auto'},
+)
+```
+
+- Requests are stateless (`store: false`) unless you set `store`. With
+  `store: false`, the request also sends
+  `include: ['reasoning.encrypted_content']`, merged with any `include` you
+  pass, so reasoning can be sent back on the next turn. The reply
+  keeps each output item in `part.metadata['openai']['item']`, without the
+  content the part holds, and the next turn rebuilds the item from it. Edit a
+  part and the edit is what is sent. Encrypted reasoning, `phase` and built-in
+  tool calls survive the replay. Items with no Genkit part (`web_search_call`,
+  `code_interpreter_call`, ...) come back as `custom` parts that
+  `response.text` skips.
+- The model message carries `metadata['openai']['responseId']`, and
+  `previousResponseId` when the response chained on one. With
+  `previous_response_id` set, `store` defaults to true. When a model message in
+  the history has that `responseId`, or comes from a stored response whose
+  `previousResponseId` is that id, the request chains on the newest model
+  message from a stored response from there on, else on that message, and
+  sends only the leading system messages and the messages after the one it
+  chains on. Otherwise it chains on `previous_response_id` and sends every
+  message.
+- Set `store: True` for multi-turn image generation: an image from an
+  unstored response is not sent back on the next turn.
+- Citations are in `part.metadata['openai']['annotations']`.
+- `previous_response_id`, `reasoning_summary`, `strict` and `tools` work only
+  on Responses and raise on Chat Completions. Chat Completions fields with no
+  Responses counterpart (`seed`, `stop_sequences`, `frequency_penalty`, ...)
+  are not sent to Responses.
+- `gpt-6-astra` and `gpt-6.1-sol` take function tools only on Responses. A
+  tool request to them on Chat Completions raises `INVALID_ARGUMENT`.
+- Behind another `base_url` the default stays Chat Completions; set
+  `transport='responses'` for a gateway that serves it.
+
 ## Model discovery
 
 Discovery lists the host's `/v1/models` ids, minus ids this plugin cannot

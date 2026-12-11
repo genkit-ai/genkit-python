@@ -32,7 +32,7 @@ See Also:
 
 from typing import Any, Literal
 
-from pydantic import Field
+from pydantic import Field, field_validator
 
 from genkit.model import ModelConfig
 from genkit.plugin_api import StrEnum
@@ -113,10 +113,25 @@ class WebSearchContextSize(StrEnum):
     HIGH = 'high'
 
 
+# Tool types whose calls come back for the app to run; Genkit answers only function calls, as Genkit tools.
+_APP_RUN_TOOL_TYPES = frozenset({
+    'function',
+    'custom',
+    'computer',
+    'computer_use_preview',
+    'local_shell',
+    'shell',
+    'apply_patch',
+})
+
+
 class OpenAIConfig(ModelConfig):
     """OpenAI configuration for Genkit.
 
-    This schema provides full control over OpenAI Chat Completions API parameters.
+    This schema provides full control over OpenAI Chat Completions and
+    Responses API parameters. ``transport`` picks the API; the fields marked
+    "Responses only" raise on Chat Completions, and Chat Completions fields
+    with no Responses counterpart are not sent there.
 
     Official Documentation:
         - API Reference: https://platform.openai.com/docs/api-reference/chat/create
@@ -189,7 +204,8 @@ class OpenAIConfig(ModelConfig):
         service_tier: Processing tier (auto, default, flex, priority).
             See: https://platform.openai.com/docs/api-reference/chat/create#chat-create-service_tier
 
-        store: Store completion for distillation/evals.
+        store: Store completion for distillation/evals. On Responses, unset
+            sends ``false`` (history is replayed from the messages).
             See: https://platform.openai.com/docs/api-reference/chat/create#chat-create-store
 
         metadata: Key-value pairs for the object (up to 16).
@@ -211,6 +227,24 @@ class OpenAIConfig(ModelConfig):
             ``max_tokens`` to Mistral (see ``_models/_mistral.py``).
 
         stop_sequences: Genkit's cross-model stop strings. Sent as ``stop``.
+
+        transport: The OpenAI API that serves the request: ``'chat_completions'``
+            or ``'responses'``. Unset: the ``OpenAI(transport=...)`` option, else
+            ``'responses'`` for models OpenAI serves only there, else
+            ``'chat_completions'``. Only ``OpenAI()`` serves ``'responses'``.
+
+        previous_response_id: Responses only. Not supported yet on the
+            Responses transport: setting it raises ``UNIMPLEMENTED``.
+
+        reasoning_summary: Responses only. Ask for reasoning summaries
+            ('auto', 'concise', 'detailed'), returned as reasoning parts.
+            See: https://platform.openai.com/docs/api-reference/responses/create#responses-create-reasoning
+
+        strict: Responses only. Whether the output schema is enforced
+            strictly (``text.format.strict``). Defaults to true.
+
+        tools: Responses only. Not supported yet on the Responses transport:
+            setting it raises ``UNIMPLEMENTED``.
 
         extra: Request body fields this class doesn't declare, such as a
             field a newer API version or an OpenAI-compatible server added.
@@ -328,3 +362,43 @@ class OpenAIConfig(ModelConfig):
     # https://platform.openai.com/docs/api-reference/chat/create#chat-create-web_search_options
     # https://platform.openai.com/docs/guides/tools-web-search
     web_search_options: dict[str, Any] | None = None
+
+    transport: Literal['chat_completions', 'responses'] | None = None
+
+    # https://platform.openai.com/docs/api-reference/responses/create
+    previous_response_id: str | None = None
+
+    reasoning_summary: Literal['auto', 'concise', 'detailed'] | None = None
+
+    strict: bool | None = None
+
+    tools: list[dict[str, Any]] | None = None
+
+    @field_validator('previous_response_id', mode='before')
+    @classmethod
+    def _empty_response_id_is_unset(cls, value: object) -> object:
+        return None if value == '' else value
+
+    @field_validator('tools', mode='before')
+    @classmethod
+    def _empty_tools_is_unset(cls, value: object) -> object:
+        return None if value == [] else value
+
+    @field_validator('tools')
+    @classmethod
+    def _check_builtin_tools(cls, tools: list[dict[str, Any]] | None) -> list[dict[str, Any]] | None:
+        for tool in tools or []:
+            tool_type = tool.get('type')
+            if not isinstance(tool_type, str):
+                raise ValueError("each config tools entry needs a string 'type', such as {'type': 'web_search'}")
+            if tool_type in _APP_RUN_TOOL_TYPES:
+                raise ValueError(
+                    f'config tools takes tools OpenAI runs, not {tool_type!r}; '
+                    'pass tools your app runs as Genkit tools (generate(tools=[...]))'
+                )
+            if tool_type == 'mcp' and tool.get('require_approval') != 'never':
+                raise ValueError(
+                    'config tools takes an mcp tool only with require_approval: "never"; '
+                    'the plugin cannot answer an mcp_approval_request'
+                )
+        return tools

@@ -1,0 +1,343 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# SPDX-License-Identifier: Apache-2.0
+
+"""OpenAI models served over the Responses API (``/v1/responses``)."""
+
+import copy
+import enum
+from typing import Any, Final, cast
+
+from genkit_openai._models._model import OpenAIModel, _strict_view, _token_count, _unwrap_output
+from genkit_openai._models._output_root import has_object_root, wrap_schema_root
+from genkit_openai._models._responses_items import OPENAI_METADATA_KEY, Item, input_from_messages, parts_from_output
+from genkit_openai._models._utils import (
+    OPENAI_CALL_ERRORS,
+    check_extra_body,
+    error_status,
+    reraise_openai_error,
+)
+from genkit_openai._typing import OpenAIConfig, ReasoningEffort
+from openai import AsyncOpenAI
+from openai.lib._pydantic import _ensure_strict_json_schema
+
+from genkit import FinishReason, GenkitError, Message, ModelResponse, Role, get_logger
+from genkit.model import GenerationUsage, ModelContext, ModelRequest, ModelSupports
+from genkit.plugin_api import StatusName
+
+logger = get_logger(__name__)
+
+# Body fields Genkit builds from the request or a declared field, so extra can't set them.
+_MANAGED_BODY_FIELDS = (
+    'model',
+    'input',
+    'tools',
+    'tool_choice',
+    'stream',
+    'background',
+    'previous_response_id',
+    'store',
+)
+_MANAGED_FIELD_HINTS = {
+    'model': 'pin a model with version',
+    'tools': 'pass built-in tools in config tools',
+    'previous_response_id': 'set previous_response_id',
+    'store': 'set store',
+}
+
+# Declared fields the Responses API takes under the same name.
+_FORWARDED_FIELDS = (
+    'temperature',
+    'top_p',
+    'max_output_tokens',
+    'parallel_tool_calls',
+    'metadata',
+    'service_tier',
+    'safety_identifier',
+    'prompt_cache_key',
+    'prompt_cache_retention',
+    'top_logprobs',
+)
+
+# Chat Completions fields with no Responses counterpart. They are not sent.
+CHAT_ONLY_FIELDS: Final = (
+    'n',
+    'frequency_penalty',
+    'presence_penalty',
+    'logit_bias',
+    'logprobs',
+    'seed',
+    'response_format',
+    'modalities',
+    'audio',
+    'prediction',
+    'stream_options',
+    'web_search_options',
+    'stop_sequences',
+    'top_k',
+)
+
+_INCOMPLETE_REASONS: dict[str, FinishReason] = {
+    'max_output_tokens': FinishReason.LENGTH,
+    'content_filter': FinishReason.BLOCKED,
+}
+
+
+def _plain(value: object) -> object:
+    """An enum config value as its string, so it serializes into the request body."""
+    return value.value if isinstance(value, enum.Enum) else value
+
+
+def _unimplemented(feature: str) -> GenkitError:
+    return GenkitError(
+        status='UNIMPLEMENTED', message=f'The Genkit OpenAI plugin does not support {feature} on the Responses API yet.'
+    )
+
+
+def _usage(usage: dict[str, Any] | None) -> GenerationUsage:
+    if not usage:
+        return GenerationUsage()
+    input_details = cast(dict[str, Any], usage.get('input_tokens_details') or {})
+    output_details = cast(dict[str, Any], usage.get('output_tokens_details') or {})
+    return GenerationUsage(
+        input_tokens=usage.get('input_tokens'),
+        output_tokens=usage.get('output_tokens'),
+        total_tokens=usage.get('total_tokens'),
+        thoughts_tokens=_token_count(output_details.get('reasoning_tokens')),
+        cached_content_tokens=_token_count(input_details.get('cached_tokens')),
+        cache_write_tokens=_token_count(input_details.get('cache_write_tokens')),
+    )
+
+
+_LOGPROBS_INCLUDE = 'message.output_text.logprobs'
+
+
+def _failure_status(code: object) -> StatusName:
+    if code == 'vector_store_timeout':
+        return 'DEADLINE_EXCEEDED'
+    if isinstance(code, str) and (code == 'invalid_prompt' or 'image' in code):
+        return 'INVALID_ARGUMENT'
+    return error_status(code, None) or 'UNKNOWN'
+
+
+def _failure(code: object, message: object) -> GenkitError:
+    return GenkitError(
+        status=_failure_status(code),
+        message=message if isinstance(message, str) and message else 'The response failed.',
+    )
+
+
+class OpenAIResponsesModel:
+    """An OpenAI model served over the Responses API."""
+
+    def __init__(self, model: str, client: AsyncOpenAI, *, supports: ModelSupports | None = None) -> None:
+        """Initializes the model.
+
+        Args:
+            model: The action's model id.
+            client: The client the call goes through, already carrying its key.
+            supports: The action's advertised capabilities. ``'json'`` in
+                ``supports.output`` (or no entry) means schema-less JSON mode is sent.
+        """
+        self._model = model
+        self._client = client
+        self._supports = supports
+
+    def _wire_model(self, config: OpenAIConfig) -> str:
+        return config.model or config.version or self._model
+
+    def _output_format(self, request: ModelRequest, config: OpenAIConfig) -> tuple[dict[str, Any] | None, bool]:
+        """The ``text.format`` to send, and whether the output schema goes out wrapped."""
+        if request.output_format != 'json':
+            return None, False
+        schema = request.output_schema
+        if not schema:
+            outputs = self._supports.output if self._supports is not None else None
+            return ({'type': 'json_object'} if outputs is None or 'json' in outputs else None), False
+        strict = config.strict if config.strict is not None else True
+        wrapped = not has_object_root(_strict_view(schema) if strict else schema)
+        sent = copy.deepcopy(wrap_schema_root(schema) if wrapped else schema)
+        if strict:
+            sent = _ensure_strict_json_schema(sent, path=(), root=sent)
+        name = schema.get('title', 'Response')
+        return {'type': 'json_schema', 'name': name, 'schema': sent, 'strict': strict}, wrapped
+
+    def _body(self, request: ModelRequest, config: OpenAIConfig) -> tuple[dict[str, Any], bool]:
+        """The request body, and whether the output schema went out wrapped."""
+        if config.stream is not None:
+            raise GenkitError(
+                status='INVALID_ARGUMENT',
+                message='stream is not a Responses API setting; call generate_stream() to stream.',
+            )
+        if config.reasoning_effort == ReasoningEffort.MAX:
+            raise GenkitError(
+                status='INVALID_ARGUMENT',
+                message=(
+                    "reasoning_effort='max' is Mistral's; OpenAI's API stops at 'xhigh'. For another host "
+                    "that takes it, pass extra={'reasoning': {'effort': 'max'}}."
+                ),
+            )
+        if request.tools or any(
+            part.tool_request is not None or part.tool_response is not None
+            for message in request.messages
+            for part in message.content
+        ):
+            raise _unimplemented('function tools')
+        if config.tools is not None:
+            raise _unimplemented('config tools')
+        if config.previous_response_id is not None:
+            raise _unimplemented('previous_response_id')
+        extra = dict(config.extra or {})
+        if extra:
+            check_extra_body(extra, managed=_MANAGED_BODY_FIELDS, label='openai', hints=_MANAGED_FIELD_HINTS)
+            for name, kind, noun in (
+                ('instructions', str, 'a string'),
+                ('reasoning', dict, 'an object'),
+                ('text', dict, 'an object'),
+                ('include', list, 'a list'),
+            ):
+                if extra.get(name) is not None and not isinstance(extra[name], kind):
+                    raise GenkitError(status='INVALID_ARGUMENT', message=f"openai: extra field '{name}' must be {noun}")
+            text_extra = extra.get('text')
+            if isinstance(text_extra, dict) and 'format' in text_extra:
+                raise GenkitError(
+                    status='INVALID_ARGUMENT',
+                    message=(
+                        "openai: extra field 'text.format' is built by Genkit from the request's output format "
+                        'and cannot be set from config'
+                    ),
+                )
+        dropped = [name for name in CHAT_ONLY_FIELDS if getattr(config, name) is not None]
+        if dropped:
+            logger.debug('Chat Completions fields not sent to the Responses API', fields=dropped)
+
+        store = config.store if config.store is not None else False
+        instructions, items = input_from_messages(request.messages)
+
+        body: dict[str, Any] = {'model': self._wire_model(config), 'input': items, 'store': store}
+        extra_instructions = extra.pop('instructions', None)
+        joined = [text for text in (instructions, extra_instructions) if text]
+        if joined:
+            body['instructions'] = '\n\n'.join(joined)
+        for name in _FORWARDED_FIELDS:
+            value = getattr(config, name)
+            if value is not None:
+                body[name] = _plain(value)
+
+        reasoning = dict(cast(dict[str, Any], extra.pop('reasoning', None) or {}))
+        if config.reasoning_effort is not None:
+            reasoning['effort'] = _plain(config.reasoning_effort)
+        if config.reasoning_summary is not None:
+            reasoning['summary'] = config.reasoning_summary
+        if reasoning:
+            body['reasoning'] = reasoning
+
+        text = dict(cast(dict[str, Any], extra.pop('text', None) or {}))
+        if config.verbosity is not None:
+            text['verbosity'] = _plain(config.verbosity)
+        text_format, wraps_output = self._output_format(request, config)
+        if text_format is not None:
+            text['format'] = text_format
+        if text:
+            body['text'] = text
+
+        include = [_LOGPROBS_INCLUDE] if config.top_logprobs is not None else []
+        for value in extra.pop('include', None) or []:
+            if value not in include:
+                include.append(value)
+        if include:
+            body['include'] = include
+
+        body.update(extra)
+        return body, wraps_output
+
+    def _to_model_response(
+        self, response: dict[str, Any], request: ModelRequest, *, wraps_output: bool, stored: bool
+    ) -> ModelResponse:
+        status = response.get('status')
+        if status == 'failed':
+            error = cast(dict[str, Any], response.get('error') or {})
+            raise _failure(error.get('code'), error.get('message'))
+        if status in ('queued', 'in_progress'):
+            raise GenkitError(status='INTERNAL', message=f'The response is still {status}.')
+
+        parts, refusal = parts_from_output(cast(list[Item], response.get('output') or []))
+        message = Message(role=Role.MODEL, content=parts)
+        if wraps_output:
+            message = _unwrap_output(message)
+
+        finish_message: str | None = None
+        if refusal is not None:
+            finish_reason, finish_message = FinishReason.BLOCKED, refusal
+        elif status == 'incomplete':
+            reason = cast(dict[str, Any], response.get('incomplete_details') or {}).get('reason')
+            finish_reason = _INCOMPLETE_REASONS.get(reason or '', FinishReason.OTHER)
+            if finish_reason is FinishReason.OTHER:
+                finish_message = f'Response incomplete: {reason}'
+        elif status == 'completed':
+            finish_reason = FinishReason.STOP
+        elif status == 'cancelled':
+            finish_reason, finish_message = FinishReason.ABORTED, 'Response cancelled.'
+        else:
+            finish_reason = FinishReason.OTHER
+        if not message.content and finish_reason is FinishReason.STOP:
+            raise ValueError('Unable to determine content part')
+
+        return ModelResponse(
+            request=request,
+            message=message.model_copy(
+                update={'metadata': {OPENAI_METADATA_KEY: {'responseId': response.get('id'), 'stored': stored}}}
+            ),
+            finish_reason=finish_reason,
+            finish_message=finish_message,
+            usage=_usage(cast(dict[str, Any] | None, response.get('usage'))),
+            raw=response,
+        )
+
+    async def _create(self, body: dict[str, Any]) -> Any:  # noqa: ANN401
+        # The body rides in extra_body so every field is sent whatever keywords the installed SDK declares.
+        rest = dict(body)
+        model = rest.pop('model')
+        items = rest.pop('input')
+        return await self._client.responses.create(model=model, input=items, extra_body=rest)
+
+    async def _generate(self, request: ModelRequest, body: dict[str, Any], wraps_output: bool) -> ModelResponse:
+        response = await self._create(body)
+        return self._to_model_response(
+            response.to_dict(mode='json', warnings=False), request, wraps_output=wraps_output, stored=body['store']
+        )
+
+    async def generate(self, request: ModelRequest, ctx: ModelContext) -> ModelResponse:
+        """Run ``request`` on the Responses API.
+
+        Args:
+            request: The request containing messages and configurations.
+            ctx: The context of the action run.
+
+        Returns:
+            The model's response.
+
+        Raises:
+            GenkitError: UNIMPLEMENTED when the caller streams.
+        """
+        try:
+            config = OpenAIModel._normalize_config(request.config or {})
+            request.config = config
+            body, wraps_output = self._body(request, config)
+            if ctx.is_streaming:
+                raise _unimplemented('streaming')
+            return await self._generate(request, body, wraps_output)
+        except OPENAI_CALL_ERRORS as e:
+            reraise_openai_error(e)

@@ -2055,7 +2055,7 @@ async def test_middleware_contributed_tools_available_to_model() -> None:
     assert response.text == 'done'
 
     # The contributed tool must NOT be visible in the root registry after the call.
-    assert await ai._registry.resolve_action(ActionKind.TOOL, 'middleware_tool') is None
+    assert await ai._registry.resolve_action(ActionKind.TOOL_V2, 'middleware_tool') is None
 
 
 @pytest.mark.asyncio
@@ -2144,7 +2144,7 @@ async def test_middleware_contributed_tools_do_not_outlive_the_call() -> None:
     assert response.text == 'ok'
     assert pm.last_request is not None
     assert [t.name for t in pm.last_request.tools or []] == ['shared_tool']
-    assert await ai._registry.resolve_action(ActionKind.TOOL, 'shared_tool') is None
+    assert await ai._registry.resolve_action(ActionKind.TOOL_V2, 'shared_tool') is None
 
 
 @pytest.mark.asyncio
@@ -2796,7 +2796,7 @@ async def test_generate_inline_tool_without_root_registration() -> None:
 
     inline_tool = define_tool(other, inline_yell, name='inline_yell')
 
-    assert await ai._registry.resolve_action(ActionKind.TOOL, 'inline_yell') is None
+    assert await ai._registry.resolve_action(ActionKind.TOOL_V2, 'inline_yell') is None
 
     pm.responses.append(
         ModelResponse(
@@ -2823,7 +2823,7 @@ async def test_generate_inline_tool_without_root_registration() -> None:
     )
 
     assert response.text == 'after_inline'
-    assert await ai._registry.resolve_action(ActionKind.TOOL, 'inline_yell') is None
+    assert await ai._registry.resolve_action(ActionKind.TOOL_V2, 'inline_yell') is None
 
 
 @pytest.mark.asyncio

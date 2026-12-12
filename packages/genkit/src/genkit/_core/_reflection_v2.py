@@ -498,7 +498,7 @@ class ReflectionServerV2:
     @staticmethod
     def run_action_success_body(result: object, trace_id: str | None) -> dict[str, Any]:
         if isinstance(result, BaseModel):
-            result_body = result.model_dump(by_alias=True, exclude_none=True)
+            result_body = result.model_dump(by_alias=True, exclude_none=True, mode='json')
         else:
             result_body = result
         body: dict[str, Any] = {'result': result_body}

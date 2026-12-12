@@ -119,6 +119,10 @@ class GenkitLike(Protocol):
         """Return the tool registered under ``name``, or None."""
         ...
 
+    async def list_tools(self) -> list[Tool]:
+        """Return every tool registered on this app."""
+        ...
+
     def lookup_value(self, *, kind: str, name: str) -> object | None:
         """Return the value defined under ``kind`` and ``name``, or None."""
         ...

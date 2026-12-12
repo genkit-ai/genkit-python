@@ -206,16 +206,21 @@ async def test_flow_return_with_hidden_input_model_omits_value_from_error() -> N
 
 
 @pytest.mark.asyncio
-async def test_tool_returning_wrong_shape_is_not_checked() -> None:
-    """A `@ai.tool` `-> int` returning `'x'` gives back `'x'`."""
+async def test_tool_returning_wrong_shape_raises_invalid_output() -> None:
+    """A `@ai.tool` `-> int` returning `'x'` raises INTERNAL / INVALID_OUTPUT."""
     ai = Genkit()
 
     @ai.tool()
     async def echo(_name: str) -> int:
         return 'x'  # type: ignore[return-value]
 
-    result = await echo('ada')
-    assert result == 'x'
+    with pytest.raises(GenkitError) as exc:
+        await echo('ada')
+
+    assert exc.value.status == 'INTERNAL'
+    assert exc.value.reason is ErrorReason.INVALID_OUTPUT
+    assert isinstance(exc.value.__cause__, ValidationError)
+    assert "Tool 'echo' returned an output that doesn't match its return annotation" in str(exc.value)
 
 
 @pytest.mark.asyncio

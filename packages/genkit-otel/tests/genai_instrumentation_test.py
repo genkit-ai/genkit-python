@@ -421,15 +421,14 @@ async def test_tool_span_skipped_when_disabled(harness) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('kind', ['tool', 'tool.v2'])
-async def test_tool_span_emitted_for_tool_v2_when_enabled(harness, kind: str) -> None:
-    """A tool (generate) or tool.v2 (Dev UI) action with emit_tool_spans=True mints execute_tool <name>."""
+async def test_tool_span_emitted_for_tool_v2_when_enabled(harness) -> None:
+    """A tool.v2 action with emit_tool_spans=True mints execute_tool <name>."""
     on = harness.instrumentation(emit_tool_spans=True)
 
     async def sunny(span=None):
         return 'sunny'
 
-    await on.run_in_new_span(SpanMetadata(name='weather', action_type=kind), sunny)
+    await on.run_in_new_span(SpanMetadata(name='weather', action_type='tool.v2'), sunny)
     span = harness.span_named('execute_tool weather')
     assert span is not None
     assert harness.attr(span, GenAiAttr.OPERATION_NAME) == 'execute_tool'
@@ -570,7 +569,7 @@ async def test_tool_string_arguments_and_result_are_json_encoded(harness) -> Non
     instr = harness.instrumentation(content_capturing_mode='SPAN_AND_EVENT', emit_tool_spans=True)
 
     await instr.run_in_new_span(
-        SpanMetadata(name='confirm_order', action_type='tool', input='ORD-555'),
+        SpanMetadata(name='confirm_order', action_type='tool.v2', input='ORD-555'),
         lambda span=None: _awaitable('CONFIRMED:ORD-555'),
     )
     span = harness.span_named('execute_tool confirm_order')

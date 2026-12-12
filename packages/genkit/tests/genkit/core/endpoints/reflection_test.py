@@ -514,8 +514,8 @@ class Shot(BaseModel):
 
 
 @pytest.mark.asyncio
-async def test_reflection_lists_tool_and_tool_v2_rows_with_their_schemas() -> None:
-    """A tool lists as /tool/<name> (its return type) and /tool.v2/<name> (the envelope the Dev UI shows)."""
+async def test_reflection_lists_single_tool_v2_row_with_declared_schema() -> None:
+    """A tool lists once at /tool.v2/<name> with its declared return schema as outputSchema."""
     ai = Genkit()
 
     @ai.tool()
@@ -528,17 +528,16 @@ async def test_reflection_lists_tool_and_tool_v2_rows_with_their_schemas() -> No
     finally:
         await client.aclose()
 
-    tool_row, wire_row = listed['/tool/snap'], listed['/tool.v2/snap']
-    assert tool_row['inputSchema'] == wire_row['inputSchema'] == {'type': 'string'}
-    assert tool_row['outputSchema']['title'] == 'Shot'
-    assert set(wire_row['outputSchema']['properties']) == {'output', 'content', 'metadata'}
-    assert tool_row['metadata']['originalOutputSchema']['title'] == 'Shot'
-    assert wire_row['metadata']['originalOutputSchema']['title'] == 'Shot'
+    assert '/tool/snap' not in listed
+    wire_row = listed['/tool.v2/snap']
+    assert wire_row['inputSchema'] == {'type': 'string'}
+    assert wire_row['outputSchema']['title'] == 'Shot'
+    assert 'originalOutputSchema' not in (wire_row.get('metadata') or {})
 
 
 @pytest.mark.asyncio
-async def test_reflection_run_tool_v2_returns_envelope_and_tool_returns_value() -> None:
-    """Running /tool.v2/<name> (what the Dev UI runs) returns the envelope; /tool/<name> returns the value."""
+async def test_reflection_run_tool_v2_returns_envelope_and_tool_returns_404() -> None:
+    """Running /tool.v2/<name> returns the envelope; /tool/<name> is not registered."""
     ai = Genkit()
 
     @ai.tool()
@@ -548,12 +547,12 @@ async def test_reflection_run_tool_v2_returns_envelope_and_tool_returns_value() 
     client = await _registry_asgi_client(ai._registry)
     try:
         wire = (await client.post('/api/runAction', json={'key': '/tool.v2/snap', 'input': 'deck'})).json()
-        raw = (await client.post('/api/runAction', json={'key': '/tool/snap', 'input': 'deck'})).json()
+        raw = await client.post('/api/runAction', json={'key': '/tool/snap', 'input': 'deck'})
     finally:
         await client.aclose()
 
     assert wire['result'] == {'output': {'label': 'deck'}}
-    assert raw['result'] == {'label': 'deck'}
+    assert raw.status_code == 404
 
 
 @pytest.mark.asyncio

@@ -425,6 +425,20 @@ async def test_prompt_describe_resolves_namespaced_prompt() -> None:
     assert (await namespaced_handle.describe()).description == 'Namespaced hello.'
 
 
+@pytest.mark.asyncio
+async def test_prompt_describe_resolves_registered_string_input_schema(tmp_path: Path) -> None:
+    """`Prompt.describe()` resolves a string `input_schema` registered via `ai.define_schema()`."""
+    (tmp_path / 'greet.prompt').write_text(
+        '---\ndescription: Say hello.\ninput:\n  schema: Guest\n---\nHello {{name}}\n'
+    )
+    ai = Genkit(prompt_dir=tmp_path)
+    ai.define_schema('Guest', Guest)
+
+    assert await ai.prompt('greet').describe() == PromptDescription(
+        name='greet', description='Say hello.', input_schema=Guest.model_json_schema()
+    )
+
+
 def test_define_value_then_lookup_value_returns_it() -> None:
     """A value stored with `ai.define_value(...)` comes back from `ai.lookup_value(...)` for the same kind and name."""
     ai = Genkit()

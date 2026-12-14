@@ -37,7 +37,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+from datetime import datetime, timezone
 from typing import Any
+from uuid import UUID
 
 import pytest
 import pytest_asyncio
@@ -585,6 +587,59 @@ async def test_reflection_server_v2_run_tool_that_interrupts_replies_with_error(
         assert err.get('data', {}).get('code') == StatusCodes.INTERNAL.value
         # Same wording as every other boundary, not Interrupt's empty str().
         assert str(err.get('message')).startswith('INTERNAL: Interrupt raised outside a tool')
+    finally:
+        await _stop_client(client, task)
+
+
+class _ReflectionShot(BaseModel):
+    label: str
+    taken_at: datetime
+    shot_id: UUID
+
+
+@pytest.mark.asyncio
+async def test_reflection_v2_tool_v2_serializes_datetime_and_uuid_output(
+    fake_manager: FakeReflectionManager,
+) -> None:
+    """Running a /tool.v2 action returning a model with datetime and UUID serializes cleanly to JSON."""
+    from genkit import Genkit
+
+    ai = Genkit()
+
+    @ai.tool()
+    async def snap(label: str) -> _ReflectionShot:
+        return _ReflectionShot(
+            label=label,
+            taken_at=datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc),
+            shot_id=UUID('12345678-1234-5678-1234-567812345678'),
+        )
+
+    client, task = await _run_client_lifecycle(ai._registry, fake_manager)
+    try:
+        await ack_register(fake_manager)
+        await fake_manager.write_rpc({
+            'jsonrpc': '2.0',
+            'method': 'runAction',
+            'params': {'key': '/tool.v2/snap', 'input': 'deck'},
+            'id': 'r-shot',
+        })
+        resp: dict[str, Any] | None = None
+        while resp is None:
+            msg = await asyncio.wait_for(fake_manager.read_rpc(), timeout=2.0)
+            if msg.get('method') == 'runActionState':
+                continue
+            resp = msg
+        assert resp.get('id') == 'r-shot'
+        assert resp.get('error') is None
+        result = resp.get('result')
+        assert isinstance(result, dict)
+        assert result.get('result') == {
+            'output': {
+                'label': 'deck',
+                'taken_at': '2026-01-02T03:04:05Z',
+                'shot_id': '12345678-1234-5678-1234-567812345678',
+            }
+        }
     finally:
         await _stop_client(client, task)
 

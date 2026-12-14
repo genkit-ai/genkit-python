@@ -2465,12 +2465,7 @@ async def to_model_request(
 
 def to_tool_definition(tool: Action) -> ToolDefinition:
     """Convert an Action to a ToolDefinition for model requests."""
-    return ToolDefinition(
-        name=tool.name,
-        description=tool.description or '',
-        input_schema=tool.input_schema,
-        output_schema=tool.output_schema,
-    )
+    return Tool.from_action(tool).definition()
 
 
 async def resolve_tool_requests(

@@ -7,10 +7,12 @@
 
 import re
 from collections.abc import Awaitable, Callable
+from typing import Any
 
 import pytest
 
-from genkit import FinishReason, Genkit, Message, ModelResponse, Operation, Part, Role, Tool
+from genkit import FinishReason, Genkit, Message, ModelResponse, MultipartToolResponse, Operation, Part, Role, Tool
+from genkit._ai._generate import to_tool_definition
 from genkit._core._typing import MiddlewareRef
 from genkit.middleware import Middleware, MiddlewareContext, ModelHookParams
 from genkit.model import GenerateActionOptions, Model, ModelContext, ModelRequest
@@ -163,6 +165,45 @@ async def test_lookup_tool_wraps_plain_tool_action_via_from_action() -> None:
     assert found.definition().output_schema == {'type': 'string'}
     assert await found('T4') == 'table T4: seated'
     assert Tool.from_action(found) is found
+
+
+@pytest.mark.asyncio
+async def test_manual_tool_v2_multipart_action_peels_output_schema_in_lookup_and_generate() -> None:
+    """Hand-registered Action(TOOL_V2) returning MultipartToolResponse peels output_schema consistently."""
+    seen_tool_defs: list[object] = []
+
+    ai = Genkit()
+
+    async def capture_model(request: ModelRequest, ctx: ModelContext) -> ModelResponse:
+        seen_tool_defs.extend(request.tools or [])
+        return _answer('done')
+
+    ai.define_model(name='capture', fn=capture_model)
+
+    async def typed_tool(x: str) -> MultipartToolResponse[str]:
+        return MultipartToolResponse(output=x)
+
+    async def any_tool(x: str) -> MultipartToolResponse[Any]:
+        return MultipartToolResponse(output=x)
+
+    async def object_tool(x: str) -> MultipartToolResponse[object]:
+        return MultipartToolResponse(output=x)
+
+    for name, fn in (('typed_tool', typed_tool), ('any_tool', any_tool), ('object_tool', object_tool)):
+        raw = Action(kind=ActionKind.TOOL_V2, name=name, fn=fn)
+        ai._registry.register_action_from_instance(raw)
+
+    for name, expected in (('typed_tool', {'type': 'string'}), ('any_tool', None), ('object_tool', None)):
+        looked_up = await ai.lookup_tool(name)
+        assert looked_up is not None
+        assert looked_up.output_schema == expected
+        raw_action = await ai._registry.resolve_action(ActionKind.TOOL_V2, name)
+        assert raw_action is not None
+        assert to_tool_definition(raw_action).output_schema == expected
+
+    await ai.generate(model='capture', prompt='hi', tools=['typed_tool', 'any_tool', 'object_tool'])
+    by_name = {td.name: td.output_schema for td in seen_tool_defs}  # type: ignore[attr-defined]
+    assert by_name == {'typed_tool': {'type': 'string'}, 'any_tool': None, 'object_tool': None}
 
 
 def test_define_value_then_lookup_value_returns_it() -> None:

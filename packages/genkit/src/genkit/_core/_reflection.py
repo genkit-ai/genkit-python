@@ -87,6 +87,13 @@ def resolve_agent_init(action: Action, init_val: object) -> AgentInit:
     return init
 
 
+def dump_reflection_value(value: object) -> Any:  # noqa: ANN401 - arbitrary JSON payload for reflection
+    """Convert an action result or registered value into JSON-safe primitives."""
+    if isinstance(value, BaseModel):
+        return value.model_dump(by_alias=True, exclude_none=True, mode='json')
+    return value
+
+
 def as_agent_input_dict(input_val: object) -> dict[str, Any]:
     """Narrow a wire JSON value to an agent-input object."""
     if isinstance(input_val, dict):
@@ -165,11 +172,7 @@ class ActionRunner:
                     telemetry_labels=self.payload.get('telemetryLabels'),
                     init=init,
                 )
-                result = (
-                    output.response.model_dump(by_alias=True, exclude_none=True, mode='json')
-                    if isinstance(output.response, BaseModel)
-                    else output.response
-                )
+                result = dump_reflection_value(output.response)
                 payload: dict[str, Any] = {'result': result}
                 if output.trace_id:
                     payload['telemetry'] = {'traceId': output.trace_id, 'spanId': output.span_id}
@@ -330,7 +333,7 @@ def create_reflection_asgi_app(
                     assert isinstance(val, _MiddlewareMetadata), (
                         f'registry middleware/{key!r} must be _MiddlewareMetadata, got {type(val).__name__}'
                     )
-                    serialized[key] = val.model_dump(by_alias=True, exclude_none=True, mode='json')
+                    serialized[key] = dump_reflection_value(val)
                 raw_values = serialized
             elif type_param == 'defaultModel':
                 # Dev UI lists a model name. A stored ModelRef is an object;

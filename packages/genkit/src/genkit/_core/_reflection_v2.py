@@ -56,7 +56,12 @@ from genkit._core._error import (
 from genkit._core._logger import get_logger
 from genkit._core._middleware import _MiddlewareMetadata
 from genkit._core._model import AgentInput, ModelRef
-from genkit._core._reflection import as_agent_input_dict, resolve_agent_init, resolve_runnable_key
+from genkit._core._reflection import (
+    as_agent_input_dict,
+    dump_reflection_value,
+    resolve_agent_init,
+    resolve_runnable_key,
+)
 from genkit._core._reflection_config import REFLECTION_AUTH_ERROR_CODE
 from genkit._core._registry import Registry
 from genkit._core._telemetry._http import connect_developer_ui_collector, flush_developer_ui_collector
@@ -497,11 +502,7 @@ class ReflectionServerV2:
 
     @staticmethod
     def run_action_success_body(result: object, trace_id: str | None) -> dict[str, Any]:
-        if isinstance(result, BaseModel):
-            result_body = result.model_dump(by_alias=True, exclude_none=True, mode='json')
-        else:
-            result_body = result
-        body: dict[str, Any] = {'result': result_body}
+        body: dict[str, Any] = {'result': dump_reflection_value(result)}
         if trace_id:
             body['telemetry'] = {'traceId': trace_id}
         return body
@@ -748,7 +749,7 @@ class ReflectionServerV2:
                 assert isinstance(value, _MiddlewareMetadata), (
                     f'registry middleware/{name!r} must be _MiddlewareMetadata, got {type(value).__name__}'
                 )
-                mapped[name] = value.model_dump(by_alias=True, exclude_none=True, mode='json')
+                mapped[name] = dump_reflection_value(value)
             elif p.type == 'defaultModel':
                 # Dev UI lists a model name. A stored ModelRef is an object;
                 # only the name is JSON-serializable here.

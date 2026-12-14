@@ -38,8 +38,10 @@ from __future__ import annotations
 
 import json
 from collections.abc import AsyncIterator, Awaitable, Callable
+from datetime import datetime, timezone
 from typing import Any, cast
 from unittest.mock import ANY, AsyncMock, MagicMock
+from uuid import UUID
 
 import pytest
 import pytest_asyncio
@@ -511,6 +513,12 @@ async def test_reflection_run_slash_retriever_key_returns_404() -> None:
 
 class Shot(BaseModel):
     label: str
+    taken_at: datetime
+    shot_id: UUID
+
+
+_SHOT_TIME = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+_SHOT_ID = UUID('12345678-1234-5678-1234-567812345678')
 
 
 @pytest.mark.asyncio
@@ -520,7 +528,7 @@ async def test_reflection_lists_single_tool_v2_row_with_declared_schema() -> Non
 
     @ai.tool()
     async def snap(label: str) -> Shot:
-        return Shot(label=label)
+        return Shot(label=label, taken_at=_SHOT_TIME, shot_id=_SHOT_ID)
 
     client = await _registry_asgi_client(ai._registry)
     try:
@@ -537,12 +545,12 @@ async def test_reflection_lists_single_tool_v2_row_with_declared_schema() -> Non
 
 @pytest.mark.asyncio
 async def test_reflection_run_tool_v2_returns_envelope_and_tool_returns_404() -> None:
-    """Running /tool.v2/<name> returns the envelope; /tool/<name> is not registered."""
+    """Running /tool.v2/<name> returns the envelope with JSON-serialized fields; /tool/<name> is not registered."""
     ai = Genkit()
 
     @ai.tool()
     async def snap(label: str) -> Shot:
-        return Shot(label=label)
+        return Shot(label=label, taken_at=_SHOT_TIME, shot_id=_SHOT_ID)
 
     client = await _registry_asgi_client(ai._registry)
     try:
@@ -551,7 +559,13 @@ async def test_reflection_run_tool_v2_returns_envelope_and_tool_returns_404() ->
     finally:
         await client.aclose()
 
-    assert wire['result'] == {'output': {'label': 'deck'}}
+    assert wire['result'] == {
+        'output': {
+            'label': 'deck',
+            'taken_at': '2026-01-02T03:04:05Z',
+            'shot_id': '12345678-1234-5678-1234-567812345678',
+        }
+    }
     assert raw.status_code == 404
 
 

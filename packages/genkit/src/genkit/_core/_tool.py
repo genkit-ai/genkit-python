@@ -150,6 +150,14 @@ def envelope_output_type(ret: object) -> object:
     return NOT_ENVELOPE
 
 
+def _is_envelope_schema(schema: dict[str, Any] | None) -> bool:
+    """True when ``schema`` is a Pydantic-generated ``MultipartToolResponse`` envelope schema."""
+    if schema is None:
+        return True
+    title = schema.get('title')
+    return isinstance(title, str) and (title == 'MultipartToolResponse' or title.startswith('MultipartToolResponse['))
+
+
 def _return_allows_none(ret: object) -> bool:
     """Return True when the outer return annotation permits returning ``None``."""
     if type(ret).__name__ == 'TypeAliasType':
@@ -428,8 +436,19 @@ class Tool(Action[InputT, Any, ChunkT, None], Generic[InputT, OutputT, ChunkT]):
             input_schema=input_schema,
         )
 
-        ret_hint = resolve_type_hints(func).get('return')
+        self._configure_output_schema(func)
+
+    def _configure_output_schema(
+        self,
+        user_fn: Callable[..., Any],
+        *,
+        preserve_custom_schema: bool = False,
+    ) -> None:
+        """Peel ``MultipartToolResponse[T]`` return annotations to ``T`` on ``output_schema``."""
+        ret_hint = resolve_type_hints(user_fn).get('return')
         inner = envelope_output_type(ret_hint)
+        # Recorded for downstream exporters (e.g. MCP server) that may only
+        # advertise structured output schemas for non-envelope tools.
         self._returns_envelope: bool = inner is not NOT_ENVELOPE
         self._allows_none_return: bool = _return_allows_none(ret_hint)
         if inner is NOT_ENVELOPE:
@@ -437,7 +456,8 @@ class Tool(Action[InputT, Any, ChunkT, None], Generic[InputT, OutputT, ChunkT]):
         elif inner is Any or inner is object or isinstance(inner, str):
             self._declared_output_type = None
             self._output_type = None
-            self._set_output_schema(None)
+            if not preserve_custom_schema or _is_envelope_schema(self.output_schema):
+                self._set_output_schema(None)
         else:
             output_adapter, output_schema = json_schema_for(
                 inner,
@@ -980,29 +1000,7 @@ class _ActionTool(Tool[InputT, OutputT, ChunkT]):
         self.input_schema = action.input_schema
         self._output_type = action._output_type
         self._set_output_schema(action.output_schema)
-        ret_hint = resolve_type_hints(action._user_fn).get('return')
-        inner = envelope_output_type(ret_hint)
-        # Recorded for downstream exporters (e.g. MCP server) that may only
-        # advertise structured output schemas for non-envelope tools.
-        self._returns_envelope = inner is not NOT_ENVELOPE
-        self._allows_none_return = _return_allows_none(ret_hint)
-        if inner is NOT_ENVELOPE:
-            self._declared_output_type = action._output_type
-        elif inner is Any or inner is object or isinstance(inner, str):
-            self._declared_output_type = None
-            self._output_type = None
-            if action.output_schema is None or action.output_schema.get('title') == 'MultipartToolResponse':
-                self._set_output_schema(None)
-        else:
-            output_adapter, output_schema = json_schema_for(
-                inner,
-                kind=self._kind,
-                name=self._name,
-                label='output',
-            )
-            self._declared_output_type = output_adapter
-            self._output_type = output_adapter
-            self._set_output_schema(output_schema)
+        self._configure_output_schema(action._user_fn, preserve_custom_schema=True)
         self._init_type = action._init_type
         if hasattr(action, '_init_schema'):
             self._init_schema = action._init_schema

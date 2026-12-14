@@ -14,10 +14,13 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Model veneer types for the Genkit framework.
+"""Hand-written model veneers over ``genkit._core._typing``.
 
-This module contains the hand-written wrapper classes that provide convenient
-properties and methods on top of the generated wire types.
+Prefer subclassing the generated ``_typing`` model directly, as
+``OutputConfig`` does. When field overrides break Liskov substitution (e.g.
+``Part`` instead of ``PartData``), set ``_wire_type`` to the generated class
+with a one-line comment explaining why and add it to ``_NON_SUBCLASS_VENEERS``
+in ``wire_parity_test.py``.
 """
 
 from __future__ import annotations
@@ -104,6 +107,9 @@ class ModelConfig(GenkitConfig):
     per-request API key goes in ``context={'secrets': {'api_key': ...}}``, not
     here.
     """
+
+    # Does not subclass GenerationCommonConfig: token counts narrow float -> int (Liskov) and extra holds provider keys.
+    _wire_type: ClassVar[type[BaseModel]] = typing_mod.GenerationCommonConfig
 
     version: str | None = Field(default=None, description='Model version to call, for providers that pin one.')
     """Model version to call, for providers that pin one per request."""
@@ -573,6 +579,9 @@ def _require_exactly_one_kind(raw: Mapping[str, object]) -> None:
 class Part(GenkitModel):
     """A single piece of content in a message or document."""
 
+    # Does not subclass PartData: flattens the RootModel union into one class without .root.
+    _wire_type: ClassVar[type[BaseModel]] = typing_mod.PartData
+
     model_config: ClassVar[ConfigDict] = ConfigDict(
         alias_generator=to_camel,
         extra='forbid',
@@ -1028,6 +1037,9 @@ def as_resume_restart(value: object) -> Part:
 class Resume(GenkitModel):
     """Resume payload whose respond/restart lists accept Part."""
 
+    # Does not subclass _typing.Resume: respond/restart hold Part instead of PartData (Liskov).
+    _wire_type: ClassVar[type[BaseModel]] = typing_mod.Resume
+
     respond: list[Part] | None = None
     restart: list[Part] | None = None
     metadata: dict[str, Any] | None = None
@@ -1133,6 +1145,9 @@ def reject_unanswered_interrupts(
 class Message(GenkitModel):
     """A single turn in a conversation."""
 
+    # Does not subclass MessageData: content holds Part instead of PartData (Liskov).
+    _wire_type: ClassVar[type[BaseModel]] = typing_mod.MessageData
+
     role: Role | str
     content: list[Part]
     metadata: dict[str, Any] | None = None
@@ -1208,6 +1223,9 @@ def check_max_turns(max_turns: object) -> None:
 class GenerateActionOptions(GenkitModel):
     """Generate options with messages as list[Message] for type-safe use with ai.generate()."""
 
+    # Does not subclass GenerateActionOptionsData: docs/resume hold Document/Resume instead of wire types (Liskov).
+    _wire_type: ClassVar[type[BaseModel]] = typing_mod.GenerateActionOptionsData
+
     model: str | None = None
     background: bool | None = None
     messages: list[Message]
@@ -1253,6 +1271,9 @@ class GenerateActionOptions(GenkitModel):
 
 class Document(GenkitModel):
     """Multi-part document that can be embedded, indexed, or retrieved."""
+
+    # Does not subclass DocumentData: content holds Part instead of PartData (Liskov).
+    _wire_type: ClassVar[type[BaseModel]] = typing_mod.DocumentData
 
     content: list[Part]
     metadata: dict[str, Any] | None = None
@@ -1307,6 +1328,9 @@ class Document(GenkitModel):
 
 class Artifact(GenkitModel):
     """Named session file whose parts are the public Part type."""
+
+    # Does not subclass _typing.Artifact: parts holds Part instead of PartData (Liskov).
+    _wire_type: ClassVar[type[BaseModel]] = typing_mod.Artifact
 
     name: str | None = None
     parts: list[Part]
@@ -1377,6 +1401,9 @@ class EmbedRequest(GenkitModel, Generic[RequestOptionsT]):
     helper annotated with it accepts any typed request.
     """
 
+    # Does not subclass _typing.EmbedRequest: input holds Document instead of DocumentData (Liskov) and is generic.
+    _wire_type: ClassVar[type[BaseModel]] = typing_mod.EmbedRequest
+
     model_config: ClassVar[ConfigDict] = ConfigDict(json_schema_extra=_untyped_options_schema)
     input: list[Document]
     # validate_default so EmbedRequest[Cfg]() builds Cfg() instead of keeping {}.
@@ -1444,6 +1471,9 @@ def count_message_usage(messages: Sequence[Message], response: Message) -> dict[
 class SessionState(GenkitModel):
     """Session state whose conversation uses Message and Artifact."""
 
+    # Does not subclass _typing.SessionState: messages/artifacts hold Message/Artifact instead of wire types (Liskov).
+    _wire_type: ClassVar[type[BaseModel]] = typing_mod.SessionState
+
     session_id: str | None = None
     messages: list[Message] | None = None
     custom: Any | None = Field(default=None)
@@ -1480,6 +1510,9 @@ def as_session_state(value: object) -> SessionState:
 class SessionSnapshot(GenkitModel):
     """Snapshot whose state uses the public SessionState type."""
 
+    # Does not subclass _typing.SessionSnapshot: state holds SessionState instead of _typing.SessionState (Liskov).
+    _wire_type: ClassVar[type[BaseModel]] = typing_mod.SessionSnapshot
+
     snapshot_id: str
     session_id: str | None = None
     parent_id: str | None = None
@@ -1502,6 +1535,9 @@ class SessionSnapshot(GenkitModel):
 class AgentInit(GenkitModel):
     """Init payload whose state uses the public SessionState type."""
 
+    # Does not subclass _typing.AgentInit: state holds SessionState instead of _typing.SessionState (Liskov).
+    _wire_type: ClassVar[type[BaseModel]] = typing_mod.AgentInit
+
     session_id: str | None = None
     snapshot_id: str | None = None
     state: SessionState | None = None
@@ -1516,6 +1552,9 @@ class AgentInit(GenkitModel):
 
 class AgentInput(GenkitModel):
     """Turn input whose message is the public Message type."""
+
+    # Does not subclass _typing.AgentInput: message/resume hold Message/Resume instead of wire types (Liskov).
+    _wire_type: ClassVar[type[BaseModel]] = typing_mod.AgentInput
 
     detach: bool | None = None
     message: Message | None = None
@@ -1538,6 +1577,9 @@ class AgentInput(GenkitModel):
 
 class AgentOutput(GenkitModel):
     """Turn output whose message and artifacts are the public types."""
+
+    # Does not subclass _typing.AgentOutput: message/artifacts hold Message/Artifact instead of wire types (Liskov).
+    _wire_type: ClassVar[type[BaseModel]] = typing_mod.AgentOutput
 
     session_id: str | None = None
     snapshot_id: str | None = None
@@ -1573,6 +1615,9 @@ class AgentOutput(GenkitModel):
 class AgentResult(GenkitModel):
     """Agent result whose message and artifacts are the public types."""
 
+    # Does not subclass _typing.AgentResult: message/artifacts hold Message/Artifact instead of wire types (Liskov).
+    _wire_type: ClassVar[type[BaseModel]] = typing_mod.AgentResult
+
     message: Message | None = None
     artifacts: list[Artifact] | None = None
     finish_reason: AgentFinishReason | None = None
@@ -1592,20 +1637,12 @@ class AgentResult(GenkitModel):
         return [as_artifact(a) for a in v]
 
 
-class OutputConfig(GenkitModel):
+class OutputConfig(OutputConfigData):
     """Output settings for a model request.
 
     Construct with ``json_schema=``; the serialized key on the wire is
     ``schema``.
     """
-
-    model_config: ClassVar[ConfigDict] = ConfigDict(
-        alias_generator=to_camel, extra='forbid', validate_by_name=True, validate_by_alias=True, protected_namespaces=()
-    )
-    format: str | None = None
-    json_schema: dict[str, Any] | None = Field(default=None, validation_alias='schema', serialization_alias='schema')
-    constrained: bool | None = None
-    content_type: str | None = None
 
     @property
     def schema(self) -> dict[str, Any] | None:  # pyright: ignore[reportIncompatibleMethodOverride]  # pyrefly: ignore[bad-override]
@@ -2050,6 +2087,9 @@ class ModelResponse(GenkitModel, Generic[OutputT]):
 class ModelResponseChunk(GenkitModel, Generic[OutputT]):
     """Streaming chunk with text, accumulated text, and output parsing."""
 
+    # Does not subclass _typing.ModelResponseChunk: content holds Part instead of PartData (Liskov) and is generic.
+    _wire_type: ClassVar[type[BaseModel]] = typing_mod.ModelResponseChunk
+
     role: Any | None = Field(default=None)
     index: float | None = None
     content: list[Part]
@@ -2212,6 +2252,9 @@ def chunk_for_stream(
 class AgentStreamChunk(GenkitModel):
     """One streamed piece of an agent turn."""
 
+    # Does not subclass _typing.AgentStreamChunk: model_chunk/artifact hold veneer types instead of wire types (Liskov).
+    _wire_type: ClassVar[type[BaseModel]] = typing_mod.AgentStreamChunk
+
     model_chunk: ModelResponseChunk | None = None
     custom_patch: JsonPatch | None = None
     artifact: Artifact | None = None
@@ -2261,6 +2304,9 @@ class MultipartToolResponse(GenkitModel, Generic[OutputT]):
             return MultipartToolResponse(output=Shot(label=label), content=[png])
         ```
     """
+
+    # Does not subclass _typing.MultipartToolResponse: content holds Part instead of PartData (Liskov) and is generic.
+    _wire_type: ClassVar[type[BaseModel]] = typing_mod.MultipartToolResponse
 
     output: OutputT | None = None
     content: list[Part] | None = None

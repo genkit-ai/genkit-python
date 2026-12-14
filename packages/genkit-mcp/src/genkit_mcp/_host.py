@@ -48,6 +48,11 @@ class McpHost:
     other failure to list a server, such as a protocol violation, an error the
     server returns, or two of its tools sharing a name, fails the listing.
 
+    A server that failed before completing a request, including one that never
+    finished its handshake, is started again only once the delay
+    :class:`McpClient` describes is up, not on every listing of the other
+    servers.
+
     A host holds no Genkit instance. Registering the provider is
     :func:`define_mcp_host`.
 
@@ -72,7 +77,9 @@ class McpHost:
                 entry whose ``disabled`` is true is validated but left out.
             request_timeout_millis: How long one MCP request may take before it
                 fails, for every server. Must be positive. ``None`` is the only
-                way to disable the timeout.
+                way to disable the timeout. A request that times out, or whose
+                caller is cancelled, is stopped and the server is sent
+                ``notifications/cancelled``.
 
         Raises:
             ValueError: If ``name`` cannot appear in a tool selector, if a
@@ -219,7 +226,8 @@ class McpHost:
 
         The calling loop reconnects and re-lists before this returns, so a
         server which still cannot be started says so here rather than on the
-        next generate. The server stays in this host either way.
+        next generate. The server stays in this host either way. A server
+        waiting to be started again after a failure is started at once.
 
         Args:
             server_name: Name of the server within this host.
@@ -421,7 +429,9 @@ def define_mcp_host(
             cache, so every lookup lists the tools again.
         request_timeout_millis: How long one MCP request may take before it
             fails, for every server. Must be positive. ``None`` is the only way
-            to disable the timeout.
+            to disable the timeout. A request that times out, or whose caller
+            is cancelled, is stopped and the server is sent
+            ``notifications/cancelled``.
 
     Returns:
         A handle for listing tools, connecting, reconnecting and disconnecting.

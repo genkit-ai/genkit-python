@@ -523,6 +523,10 @@ class BedrockEmbedder:
     async def _run_bounded(self, calls: list[tuple[int, Coroutine[Any, Any, _T]]]) -> list[_T]:
         """Runs the calls concurrently, cancelling the rest on the first failure.
 
+        Cancelling the caller cancels the whole batch, in-flight calls included.
+        A ``CancelledError`` raised by a call itself does not stop the others
+        and is re-raised once they finish.
+
         The semaphore is built per call rather than once per module: it binds
         to the running loop, and the Dev UI reflection server runs a second one.
         """
@@ -553,17 +557,39 @@ class BedrockEmbedder:
                 raise
 
         tasks = [asyncio.create_task(_bounded(index, call)) for index, call in calls]
-        _, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
+        try:
+            done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
+        except asyncio.CancelledError:
+            # create_task does not tie the tasks to this coroutine, and
+            # asyncio.wait does not cancel what it waits on, so a cancelled
+            # caller would leave the whole batch running and billing.
+            for task in tasks:
+                task.cancel()
+            # Same reason as below: retrieve the outcomes before letting the
+            # cancellation through. A second cancel can land on this gather,
+            # so swallow it and let the original exception surface.
+            try:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            except asyncio.CancelledError:
+                pass
+            raise
         for task in pending:
             # Without this the rest of the batch still bills one call each.
             task.cancel()
         # Also retrieves the cancelled outcomes, so none resurfaces later as
         # "Task exception was never retrieved".
         results = await asyncio.gather(*tasks, return_exceptions=True)
-        for result in results:
+        for task, result in zip(tasks, results, strict=True):
             # Index order, not completion order, so the reported failure is
-            # deterministic across the calls that were left to run.
-            if isinstance(result, BaseException) and not isinstance(result, asyncio.CancelledError):
+            # deterministic across the calls that were left to run. Only calls
+            # that finished on their own count: a call cancelled here may turn
+            # the cancellation into another error while cleaning up.
+            if task in done and isinstance(result, BaseException) and not isinstance(result, asyncio.CancelledError):
+                raise result
+        for result in results:
+            # Nothing failed, so nothing was cancelled here: this one came out
+            # of the call itself and must not be returned as a vector.
+            if isinstance(result, asyncio.CancelledError):
                 raise result
         return cast(list[_T], results)
 

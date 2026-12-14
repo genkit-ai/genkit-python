@@ -27,8 +27,42 @@ import pytest
 from genkit_ollama._models import OllamaConfig, OllamaModel, _convert_parameters, _ResolvedModel
 from pydantic import ConfigDict, ValidationError
 
-from genkit import GenkitError, Message, ModelResponseChunk, Part, Role
+from genkit import FinishReason, GenkitError, Message, ModelResponseChunk, Part, Role
 from genkit.model import GenerationUsage, ModelConfig, ModelContext, ModelRequest, ToolDefinition
+
+
+@pytest.mark.parametrize('streaming', [False, True])
+@pytest.mark.parametrize(
+    ('done_reason', 'expected'),
+    [
+        ('stop', FinishReason.STOP),
+        ('length', FinishReason.LENGTH),
+        (None, FinishReason.UNKNOWN),
+        ('unknown', FinishReason.UNKNOWN),
+    ],
+)
+@pytest.mark.asyncio
+async def test_generate_finish_reason(streaming: bool, done_reason: str | None, expected: FinishReason) -> None:
+    """Preserve the Ollama completion reason in the final model response."""
+    final = ollama_api.ChatResponse(
+        done=True,
+        done_reason=done_reason,
+        message=ollama_api.Message(role='assistant', content='' if streaming else 'Hello'),
+    )
+
+    async def chunks() -> AsyncIterator[ollama_api.ChatResponse]:
+        yield ollama_api.ChatResponse(done=False, message=ollama_api.Message(role='assistant', content='Hello'))
+        yield final
+
+    client = AsyncMock(spec=ollama_api.AsyncClient)
+    client.chat.return_value = chunks() if streaming else final
+    model = OllamaModel(client=MagicMock(return_value=client), model_definition=_ResolvedModel(name='chat-model'))
+    request = ModelRequest(messages=[Message(role=Role.USER, content=[Part.from_text('Hi')])])
+    ctx = ModelContext(streaming_callback=MagicMock()) if streaming else None
+
+    response = await model.generate(request, ctx)
+
+    assert response.finish_reason == expected
 
 
 class TestOllamaModelGenerate(unittest.IsolatedAsyncioTestCase):
@@ -1073,6 +1107,121 @@ class TestBuildChatMessagesWithMedia(unittest.IsolatedAsyncioTestCase):
         assert len(messages) == 1
         assert messages[0].content == ''
         assert len(messages[0]['images']) == 1
+
+
+class TestBuildChatMessagesWithTools(unittest.IsolatedAsyncioTestCase):
+    """Tests for build_chat_messages with tool request and tool response parts."""
+
+    async def test_tool_request_and_response_round_trip(self) -> None:
+        """The model's tool call and the matching tool result both reach Ollama."""
+        request = ModelRequest(
+            messages=[
+                Message(role=Role.USER, content=[Part.from_text('What time is it?')]),
+                Message(
+                    role=Role.MODEL,
+                    content=[Part.from_tool_request('getCurrentTime', input={'zone': 'CET'}, ref='0')],
+                ),
+                Message(
+                    role=Role.TOOL,
+                    content=[Part.from_tool_response('getCurrentTime', output={'time': '18:00'}, ref='0')],
+                ),
+            ]
+        )
+
+        messages = await OllamaModel.build_chat_messages(request)
+
+        assert len(messages) == 3
+        tool_calls = messages[1].tool_calls
+        assert tool_calls is not None
+        assert len(tool_calls) == 1
+        assert tool_calls[0].function.name == 'getCurrentTime'
+        assert dict(tool_calls[0].function.arguments) == {'zone': 'CET'}
+        assert messages[2].role == 'tool'
+        assert messages[2].tool_name == 'getCurrentTime'
+        assert json.loads(messages[2].content or '') == {'time': '18:00'}
+
+    async def test_parallel_tool_responses_become_separate_messages(self) -> None:
+        """Each tool response is its own message, and string output is sent as is."""
+        request = ModelRequest(
+            messages=[
+                Message(
+                    role=Role.MODEL,
+                    content=[
+                        Part.from_tool_request('getCurrentTime', input={}, ref='0'),
+                        Part.from_tool_request('getWeather', input={'city': 'Paris'}, ref='1'),
+                    ],
+                ),
+                Message(
+                    role=Role.TOOL,
+                    content=[
+                        Part.from_tool_response('getCurrentTime', output='18:00', ref='0'),
+                        Part.from_tool_response('getWeather', output={'sky': 'clear'}, ref='1'),
+                    ],
+                ),
+            ]
+        )
+
+        messages = await OllamaModel.build_chat_messages(request)
+
+        assert [call.function.name for call in messages[0].tool_calls or []] == ['getCurrentTime', 'getWeather']
+        assert [(m.tool_name, m.content) for m in messages[1:]] == [
+            ('getCurrentTime', '18:00'),
+            ('getWeather', '{"sky": "clear"}'),
+        ]
+
+    async def test_non_object_tool_input_is_sent_as_empty_arguments(self) -> None:
+        """Ollama only takes object arguments, so other input is sent as {}."""
+        request = ModelRequest(
+            messages=[
+                Message(
+                    role=Role.MODEL,
+                    content=[
+                        Part.from_tool_request('noInput', ref='0'),
+                        Part.from_tool_request('scalarInput', input='Paris', ref='1'),
+                    ],
+                ),
+            ]
+        )
+
+        messages = await OllamaModel.build_chat_messages(request)
+
+        assert [dict(call.function.arguments) for call in messages[0].tool_calls or []] == [{}, {}]
+
+    async def test_non_ascii_tool_output_is_not_escaped(self) -> None:
+        """Non-ASCII tool output reaches the model as written."""
+        request = ModelRequest(
+            messages=[
+                Message(
+                    role=Role.TOOL,
+                    content=[Part.from_tool_response('getWeather', output={'city': 'Zürich'}, ref='0')],
+                ),
+            ]
+        )
+
+        messages = await OllamaModel.build_chat_messages(request)
+
+        assert messages[0].content == '{"city": "Zürich"}'
+
+    async def test_other_parts_next_to_tool_responses_are_dropped(self) -> None:
+        """A message with tool responses sends only the responses."""
+        request = ModelRequest(
+            messages=[
+                Message(
+                    role=Role.TOOL,
+                    content=[
+                        Part.from_text('note'),
+                        Part.from_tool_response('getCurrentTime', output='18:00', ref='0'),
+                        Part.from_media('data:image/png;base64,AAAA', content_type='image/png'),
+                    ],
+                ),
+            ]
+        )
+
+        messages = await OllamaModel.build_chat_messages(request)
+
+        assert [(m.role, m.tool_name, m.content, m.images) for m in messages] == [
+            ('tool', 'getCurrentTime', '18:00', None)
+        ]
 
 
 class TestToOllamaRole:

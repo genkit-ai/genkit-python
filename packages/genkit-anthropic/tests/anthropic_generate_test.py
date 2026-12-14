@@ -27,9 +27,11 @@ from typing import Any, Literal, cast
 import httpx
 import pytest
 from genkit_anthropic import Anthropic, AnthropicConfig
+from genkit_anthropic._anthropic_api import BETA_APIS
 
-from genkit import FinishReason, Genkit, GenkitError
+from genkit import FinishReason, Genkit, GenkitError, Message, Part, Role
 from genkit.middleware import Middleware
+from genkit.model import ToolRequest, ToolResponse
 from genkit.plugin_api import ActionKind
 
 MODEL = 'anthropic/claude-sonnet-4-6'
@@ -110,6 +112,50 @@ def _genkit(
             Anthropic(api_key=api_key, base_url=base_url, client_options={'http_client': http_client, **client_options})
         ]
     )
+
+
+# --- system messages ----------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_generate_claude_sends_every_system_message_as_system() -> None:
+    """Every non-empty system message lands in `system`; none leak into `messages`."""
+    api = FakeClaudeApi()
+    ai = _genkit(api)
+
+    await ai.generate(
+        model=MODEL,
+        messages=[
+            Message(role=Role.SYSTEM, content=[Part.from_text('You are a sommelier.')]),
+            Message(role=Role.SYSTEM, content=[Part.from_text('')]),
+            Message(role=Role.USER, content=[Part.from_text('Pair a wine with salmon.')]),
+            Message(role=Role.MODEL, content=[Part.from_text('Try a Sancerre.')]),
+            Message(role=Role.SYSTEM, content=[Part.from_text('Answer in French.')]),
+        ],
+        prompt='And with steak?',
+    )
+
+    body = api.body()
+    assert body['system'] == 'You are a sommelier.\n\nAnswer in French.'
+    assert [m['role'] for m in body['messages']] == ['user', 'assistant', 'user']
+
+
+@pytest.mark.asyncio
+async def test_generate_claude_omits_system_when_system_messages_are_empty() -> None:
+    """System messages with only empty text don't send a whitespace `system` field."""
+    api = FakeClaudeApi()
+    ai = _genkit(api)
+
+    await ai.generate(
+        model=MODEL,
+        messages=[
+            Message(role=Role.SYSTEM, content=[Part.from_text('')]),
+            Message(role=Role.SYSTEM, content=[Part.from_text('')]),
+        ],
+        prompt='hi',
+    )
+
+    assert 'system' not in api.body()
 
 
 # --- config keys --------------------------------------------------------------
@@ -428,6 +474,41 @@ async def test_generate_claude_tool_choice_request_body(
     # 3. The body carries the translated object, or nothing for unset
     assert response.text == 'ok'
     assert api.body().get('tool_choice') == sent
+
+
+@pytest.mark.asyncio
+async def test_generate_claude_required_tool_choice_relaxes_to_auto_after_tool_result() -> None:
+    """'required' forces the first call; once a tool has answered, the follow-up sends {'type': 'auto'}."""
+    api = FakeClaudeApi()
+    ai = _genkit(api)
+
+    @ai.tool(name='lookup_menu')
+    async def lookup_menu(dish: str) -> str:
+        return 'ramen'
+
+    history = [
+        Message(role=Role.USER, content=[Part(text='Is ramen in stock?')]),
+        Message(
+            role=Role.MODEL,
+            content=[Part(tool_request=ToolRequest(ref='t1', name='lookup_menu', input='ramen'))],
+        ),
+        Message(
+            role=Role.TOOL,
+            content=[Part(tool_response=ToolResponse(ref='t1', name='lookup_menu', output='ramen'))],
+        ),
+    ]
+    await ai.generate(model=MODEL, messages=history, tools=['lookup_menu'], tool_choice='required')
+    assert api.body().get('tool_choice') == {'type': 'auto'}
+
+    # A new user turn after the tool round is forced again.
+    await ai.generate(
+        model=MODEL,
+        messages=[*history, Message(role=Role.MODEL, content=[Part(text='Yes.')])],
+        prompt='And pho?',
+        tools=['lookup_menu'],
+        tool_choice='required',
+    )
+    assert api.body().get('tool_choice') == {'type': 'any'}
 
 
 @pytest.mark.asyncio
@@ -835,3 +916,54 @@ async def test_anthropic_client_options_reach_the_client() -> None:
     await ai.generate(model=MODEL, prompt='hi')
 
     assert api.requests[-1].headers['x-team'] == 'search'
+
+
+@pytest.mark.asyncio
+async def test_generate_claude_sends_system_cache_control() -> None:
+    """A cached system part is sent as a block with cache_control, not flattened."""
+    api = FakeClaudeApi()
+    ai = _genkit(api)
+    cache = {'type': 'ephemeral'}
+
+    await ai.generate(
+        model=MODEL,
+        messages=[
+            Message(
+                role=Role.SYSTEM,
+                content=[Part.from_text('Long reference.', metadata={'cache_control': cache})],
+            ),
+        ],
+        prompt='Hi',
+    )
+
+    assert api.body()['system'] == [{'type': 'text', 'text': 'Long reference.', 'cache_control': cache}]
+
+
+# --- default betas -------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    'config',
+    [{'apiVersion': 'beta'}, {'taskBudget': 20000}],
+    ids=['beta-surface', 'task-budget-already-in-defaults'],
+)
+@pytest.mark.asyncio
+async def test_generate_claude_beta_call_sends_the_default_betas_once(config: dict[str, Any]) -> None:
+    """A beta call on the Anthropic API sends the default beta headers, each once, even when task_budget needs one."""
+    api = FakeClaudeApi()
+    ai = _genkit(api)
+
+    await ai.generate(model=MODEL, prompt='hi', config=config)
+
+    assert api.requests[-1].headers['anthropic-beta'].split(',') == list(BETA_APIS)
+
+
+@pytest.mark.asyncio
+async def test_generate_claude_sends_the_pinned_api_id_for_a_cataloged_model() -> None:
+    """On the Anthropic API, a cataloged model with a dated snapshot is sent as that snapshot."""
+    api = FakeClaudeApi()
+    ai = _genkit(api)
+
+    await ai.generate(model='anthropic/claude-haiku-4-5', prompt='hi')
+
+    assert api.body()['model'] == 'claude-haiku-4-5-20251001'

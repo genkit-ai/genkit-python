@@ -20,12 +20,13 @@ import asyncio
 import json
 import math
 from collections.abc import Callable, Collection, Iterable, Mapping
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import cached_property
 from typing import Annotated, Any, Any as JsonAny, Literal, TypeAlias, cast, get_args
+from urllib.parse import unquote
 
 from genkit_google_genai._auth import GOOGLE_AUTH_ERRORS, raise_auth_error
-from genkit_google_genai._constants import is_multi_regional_location
 from genkit_google_genai._models._context_caching._constants import DEFAULT_TTL
 from genkit_google_genai._models._context_caching._utils import generate_cache_key, validate_context_cache_request
 from genkit_google_genai._models._sdk_config import (
@@ -36,6 +37,7 @@ from genkit_google_genai._models._sdk_config import (
     attach_leftovers,
     check_timeout_seconds,
     dump_family_config,
+    new_request_client,
     reject_bool_timeout,
     request_client_kwargs,
     sdk_config_error,
@@ -75,6 +77,7 @@ from genkit import (
     ModelResponseChunk,
     Part,
     Role,
+    get_logger,
 )
 from genkit.model import (
     ConstrainedSupport,
@@ -86,6 +89,8 @@ from genkit.model import (
     ModelSupports,
     ToolDefinition,
 )
+
+logger = get_logger(__name__)
 
 
 def _to_dict(obj: JsonAny) -> JsonAny:  # noqa: ANN401
@@ -184,22 +189,261 @@ def _usage_from_metadata(usage_metadata: Any) -> GenerationUsage:  # noqa: ANN40
     if usage_metadata is None:
         return GenerationUsage()
 
+    tool_use_tokens = _to_float(usage_metadata, 'tool_use_prompt_token_count')
     return GenerationUsage(
         input_tokens=_to_float(usage_metadata, 'prompt_token_count'),
         output_tokens=_to_float(usage_metadata, 'candidates_token_count'),
         total_tokens=_to_float(usage_metadata, 'total_token_count'),
         thoughts_tokens=_to_float(usage_metadata, 'thoughts_token_count'),
         cached_content_tokens=_to_float(usage_metadata, 'cached_content_token_count'),
+        # Same key as the JS plugin; billed separately from the prompt, so not added to input_tokens.
+        custom={'toolUseTokens': tool_use_tokens} if tool_use_tokens else None,
     )
 
 
 def _custom_from_feedback(
     feedback: genai_types.GenerateContentResponsePromptFeedback | None,
+    candidates: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any] | None:
-    """The response's ``custom`` payload: the prompt feedback the service sent, if any."""
-    if feedback is None:
+    """The response's ``custom`` payload: ``candidates`` metadata and ``promptFeedback``, if any."""
+    custom: dict[str, Any] = {}
+    if candidates:
+        custom['candidates'] = candidates
+    if feedback is not None:
+        custom['promptFeedback'] = feedback.model_dump(mode='json', by_alias=True, exclude_none=True)
+    return custom or None
+
+
+# Model-valued candidate fields copied onto custom['candidates'][i] under their wire (camelCase) names.
+_CANDIDATE_CUSTOM_FIELDS = ('grounding_metadata', 'url_context_metadata', 'citation_metadata', 'logprobs_result')
+
+
+def _candidate_metadata(candidate: genai_types.Candidate | None) -> dict[str, Any]:
+    """Candidate-level Gemini metadata on *candidate*, keyed by wire name."""
+    if candidate is None:
+        return {}
+    out: dict[str, Any] = {}
+    for field in _CANDIDATE_CUSTOM_FIELDS:
+        value = getattr(candidate, field, None)
+        if value is None:
+            continue
+        dumped = value.model_dump(mode='json', by_alias=True, exclude_none=True)
+        if dumped:
+            out[to_camel(field)] = dumped
+    if candidate.safety_ratings:
+        ratings = [
+            dumped
+            for rating in candidate.safety_ratings
+            if (dumped := rating.model_dump(mode='json', by_alias=True, exclude_none=True))
+        ]
+        if ratings:
+            out['safetyRatings'] = ratings
+    if candidate.avg_logprobs is not None:
+        out['avgLogprobs'] = candidate.avg_logprobs
+    if candidate.finish_message:
+        out['finishMessage'] = candidate.finish_message
+    if candidate.token_count is not None:
+        out['tokenCount'] = candidate.token_count
+    return out
+
+
+def _candidates_custom(candidates_by_index: Mapping[int, dict[str, Any]]) -> list[dict[str, Any]] | None:
+    """Build ``custom['candidates']`` indexed by candidate index, or ``None`` when all are empty."""
+    populated = [idx for idx, meta in candidates_by_index.items() if meta]
+    if not populated:
         return None
-    return {'promptFeedback': feedback.model_dump(mode='json', by_alias=True, exclude_none=True)}
+    return [dict(candidates_by_index.get(idx, {})) for idx in range(max(populated) + 1)]
+
+
+def _merge_safety_ratings(before: list[Any], incoming: list[Any]) -> list[Any]:
+    """Merge streamed ``safetyRatings`` by ``category`` (latest rating for a category wins)."""
+    merged = list(before)
+    by_category: dict[str, int] = {
+        cat: i
+        for i, item in enumerate(merged)
+        if isinstance(item, dict) and isinstance(cat := cast(dict[str, Any], item).get('category'), str)
+    }
+    for item in incoming:
+        cat = cast(dict[str, Any], item).get('category') if isinstance(item, dict) else None
+        if isinstance(cat, str) and cat in by_category:
+            merged[by_category[cat]] = item
+        else:
+            if isinstance(cat, str):
+                by_category[cat] = len(merged)
+            merged.append(item)
+    return merged
+
+
+def _merge_metadata_block(before: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
+    """Merge a dict-valued block key by key: lists concatenate, dicts update, the rest is latest-wins."""
+    merged = dict(before)
+    for key, value in incoming.items():
+        if value is None:
+            continue
+        prev = merged.get(key)
+        if isinstance(prev, list) and isinstance(value, list):
+            merged[key] = [*prev, *value]
+        elif isinstance(prev, dict) and isinstance(value, dict):
+            merged[key] = {**prev, **value}
+        else:
+            merged[key] = value
+    return merged
+
+
+def _chunk_token_weight(chunk: dict[str, Any]) -> int | None:
+    """Tokens one chunk's ``avgLogprobs`` averages over: ``tokenCount``, else its chosen logprobs, else unknown."""
+    count = chunk.get('tokenCount')
+    if isinstance(count, int) and not isinstance(count, bool) and count > 0:
+        return count
+    logprobs = chunk.get('logprobsResult')
+    chosen = logprobs.get('chosenCandidates') if isinstance(logprobs, dict) else None
+    if isinstance(chosen, list) and chosen:
+        return len(cast(list[Any], chosen))
+    return None
+
+
+class _StreamCandidateMetadata:
+    """One candidate's metadata folded across stream chunks.
+
+    In a live gemini-2.5-flash stream ``groundingMetadata`` arrives whole on
+    the last chunk; the key-by-key merge only matters if Gemini ever splits
+    it. ``logprobsResult`` and ``citationMetadata`` are per-chunk deltas:
+    their lists concatenate and ``logprobsResult.logProbabilitySum`` adds up.
+    ``tokenCount`` is summed and ``avgLogprobs`` is the token-weighted mean,
+    so the merged values describe the whole reply. If a chunk's
+    ``avgLogprobs`` has no token count to weigh it by and more than one chunk
+    carried one, ``avgLogprobs`` is dropped rather than reported wrong.
+    ``safetyRatings`` updates per harm category; ``finishMessage`` is
+    latest-wins.
+    """
+
+    def __init__(self) -> None:
+        self._meta: dict[str, Any] = {}
+        self._token_count = 0
+        self._saw_token_count = False
+        self._weighted_logprobs = 0.0
+        self._avg_weight = 0
+        self._avg_chunks = 0
+        self._avg_unweighted = False
+        self._last_avg: float | None = None
+
+    def add(self, chunk: dict[str, Any]) -> None:
+        avg = chunk.get('avgLogprobs')
+        if isinstance(avg, int | float) and not isinstance(avg, bool):
+            self._avg_chunks += 1
+            self._last_avg = float(avg)
+            weight = _chunk_token_weight(chunk)
+            if weight is None:
+                self._avg_unweighted = True
+            else:
+                self._weighted_logprobs += float(avg) * weight
+                self._avg_weight += weight
+        count = chunk.get('tokenCount')
+        if isinstance(count, int) and not isinstance(count, bool):
+            self._token_count += count
+            self._saw_token_count = True
+        for key, value in chunk.items():
+            if value is None or key in ('avgLogprobs', 'tokenCount'):
+                continue
+            before = self._meta.get(key)
+            if key == 'safetyRatings' and isinstance(before, list) and isinstance(value, list):
+                self._meta[key] = _merge_safety_ratings(before, value)
+            elif key == 'logprobsResult' and isinstance(before, dict) and isinstance(value, dict):
+                merged = _merge_metadata_block(before, value)
+                prev_sum, new_sum = before.get('logProbabilitySum'), value.get('logProbabilitySum')
+                if isinstance(prev_sum, int | float) and isinstance(new_sum, int | float):
+                    merged['logProbabilitySum'] = prev_sum + new_sum
+                self._meta[key] = merged
+            elif isinstance(before, dict) and isinstance(value, dict):
+                self._meta[key] = _merge_metadata_block(before, value)
+            else:
+                self._meta[key] = value
+
+    def result(self) -> dict[str, Any]:
+        out = dict(self._meta)
+        if self._avg_chunks == 1 and self._last_avg is not None:
+            out['avgLogprobs'] = self._last_avg
+        elif self._avg_chunks > 1 and not self._avg_unweighted and self._avg_weight:
+            out['avgLogprobs'] = self._weighted_logprobs / self._avg_weight
+        if self._saw_token_count:
+            out['tokenCount'] = self._token_count
+        return out
+
+
+@dataclass
+class _StreamRun:
+    """A run of adjacent same-kind stream fragments, joined once at the end."""
+
+    kind: str | None
+    fragments: list[str]
+    metadata: dict[str, Any] | None
+    part: Part
+    merged: bool = False
+
+
+def _coalesce_stream_parts(parts: list[Part]) -> list[Part]:
+    """Join the text and reasoning fragments a stream delivers into whole parts.
+
+    Adjacent parts of the same kind merge while the earlier one carries no
+    metadata; the merged part takes the later part's metadata, so a
+    thought signature that closes a block stays on it. A trailing contentless
+    signature part attaches its metadata to the preceding unsigned text or
+    reasoning part. Empty text with no metadata is dropped. Other parts pass
+    through in order. Fragments are collected per run and joined once, so the
+    cost is linear in reply length.
+    """
+    runs: list[_StreamRun] = []
+    for part in parts:
+        kind = 'text' if part.text is not None else 'reasoning' if part.reasoning is not None else None
+        if kind == 'text' and not part.text and not part.metadata:
+            continue
+        prev = runs[-1] if runs else None
+        if prev is not None and not prev.metadata:
+            if kind == 'text' and not part.text and part.metadata and prev.kind == 'reasoning':
+                prev.metadata = part.metadata
+                prev.merged = True
+                continue
+            if kind is not None and prev.kind == kind:
+                prev.fragments.append((part.text if kind == 'text' else part.reasoning) or '')
+                prev.metadata = part.metadata
+                prev.merged = True
+                continue
+        text = (part.text if kind == 'text' else part.reasoning) if kind is not None else None
+        runs.append(_StreamRun(kind=kind, fragments=[text or ''], metadata=part.metadata, part=part))
+
+    out: list[Part] = []
+    for run in runs:
+        if not run.merged:
+            out.append(run.part)
+        elif run.kind == 'text':
+            out.append(Part.from_text(''.join(run.fragments), metadata=run.metadata))
+        else:
+            out.append(Part.from_reasoning(''.join(run.fragments), metadata=run.metadata))
+    return out or [Part.from_text('')]
+
+
+def _config_value(config: object, snake: str, camel: str | None = None) -> Any:  # noqa: ANN401
+    """Read *snake* (or *camel* on a Mapping) from a typed or dict config, preserving ``False``."""
+    if isinstance(config, Mapping):
+        mapping = cast(Mapping[str, Any], config)
+        if snake in mapping:
+            return mapping[snake]
+        if camel and camel in mapping:
+            return mapping[camel]
+        return None
+    return getattr(config, snake, None)
+
+
+def _strip_gemma_part(part: Part) -> Part | None:
+    """Drop reasoning parts and thoughtSignature metadata when replaying history to Gemma."""
+    if part.reasoning is not None:
+        return None
+    if not part.metadata or 'thoughtSignature' not in part.metadata:
+        return part
+    if part.text == '':
+        return None
+    clean_meta = {k: v for k, v in part.metadata.items() if k != 'thoughtSignature'} or None
+    return part.model_copy(update={'metadata': clean_meta})
 
 
 def _no_candidates_response(
@@ -1530,10 +1774,19 @@ class GeminiModel:
         Returns:
             Genai tool compatible with Gemini API, plus how it was declared.
         """
-        params = self._convert_schema_property(tool.input_schema)
+        dropped: list[str] = []
+        params = self._convert_schema_property(tool.input_schema, dropped=dropped)
+        if dropped:
+            logger.warning(
+                'Sending tool %s without required properties %s, which cannot be converted',
+                tool.name,
+                ', '.join(dict.fromkeys(dropped)),
+            )
         wrapped = False
         # Empty params: Gemini requires type=OBJECT even for no-arg tools.
         if not params:
+            if tool.input_schema:
+                logger.warning('Sending tool %s without its input schema, which cannot be converted', tool.name)
             params = genai_types.Schema(type=genai_types.Type.OBJECT, properties={})
         elif params.type != genai_types.Type.OBJECT:
             # wrap after convert so OBJECT / Type.OBJECT / $ref enums / ['null']
@@ -1545,12 +1798,22 @@ class GeminiModel:
                 required=[TOOL_INPUT_FIELD],
             )
 
+        response = None
+        if tool.output_schema:
+            try:
+                response = self._convert_schema_property(tool.output_schema)
+            except GenkitError as e:
+                logger.warning('Sending tool %s without its output schema: %s', tool.name, e.message)
+            else:
+                if response is None:
+                    logger.warning('Sending tool %s without its output schema, which cannot be converted', tool.name)
+
         wire_name = tool.name.replace('/', '__')
         function = genai_types.FunctionDeclaration(
             name=wire_name,
             description=tool.description,
             parameters=params,
-            response=self._convert_schema_property(tool.output_schema) if tool.output_schema else None,
+            response=response,
         )
         return genai_types.Tool(function_declarations=[function]), ToolWire(
             original_name=tool.name,
@@ -1587,27 +1850,30 @@ class GeminiModel:
     def _convert_schema_property(
         self,
         input_schema: dict[str, object] | None,
-        defs: dict[str, object] | None = None,
+        root: dict[str, object] | None = None,
         *,
         strict: bool = False,
-        refs: frozenset[str] = frozenset(),
+        ancestors: frozenset[int] = frozenset(),
+        dropped: list[str] | None = None,
     ) -> genai_types.Schema | None:
         """Convert a JSON Schema dict into a Gemini ``Schema``.
 
-        Resolves local ``$ref``, maps ``anyOf`` and ``oneOf`` on a node with
-        no ``type`` to ``any_of``, folds a ``null`` branch of either or of a
-        ``type`` list into ``nullable``, maps the ``enum`` type to STRING and a
-        string ``const`` to a one-value ``enum``. An ``enum`` is kept only on a
-        STRING node whose members are all strings, dropping a ``null`` member;
-        a node with such an ``enum`` and no ``type`` is treated as a string.
+        Resolves a local ``$ref`` as a JSON pointer into ``root``, maps
+        ``anyOf`` and ``oneOf`` on a node with no ``type`` to ``any_of``, folds
+        a ``null`` branch of either or of a ``type`` list into ``nullable``,
+        maps the ``enum`` type to STRING and a string ``const`` to a one-value
+        ``enum``. An ``enum`` is kept only on a STRING node whose members are
+        all strings, dropping a ``null`` member; a node with such an ``enum``
+        and no ``type`` is treated as a string.
         Any other node with no ``type``, an array with no ``items`` object or
-        whose ``items`` convert to None, and a ``$ref`` back to a definition
-        that contains it convert to None and are left out of the parent's
+        whose ``items`` convert to None, and a ``$ref`` to a node that
+        contains it convert to None and are left out of the parent's
         ``properties`` and ``required``.
 
         Args:
             input_schema: A JSON Schema dict.
-            defs: Dictionary with definitions. Optional.
+            root: The document a ``$ref`` resolves against. Defaults to
+                ``input_schema``.
             strict: Raise ``INVALID_ARGUMENT`` for a node that constrains
                 without a ``type``, for a required property that converts to
                 None, for a ``type`` list, ``anyOf`` or ``oneOf`` that would
@@ -1615,7 +1881,8 @@ class GeminiModel:
                 keyword value that cannot be coerced, instead of leaving them
                 out. An object with ``additionalProperties`` and no
                 ``properties`` also converts to None.
-            refs: Names of the definitions being expanded on the current path.
+            ancestors: Ids of the nodes being converted on the current path.
+            dropped: Collects the names of required properties left out.
 
         Returns:
             Schema or None
@@ -1623,28 +1890,20 @@ class GeminiModel:
         if input_schema is None:
             return None
 
-        if defs is None:
-            defs_value = input_schema.get('$defs')
-            defs = cast(dict[str, object], defs_value) if isinstance(defs_value, dict) else {}
+        if root is None:
+            root = input_schema
+        ancestors |= {id(input_schema)}
 
         if '$ref' in input_schema:
             ref_path = input_schema['$ref']
             if isinstance(ref_path, str):
-                ref_tokens = ref_path.split('/')
-                ref_name = ref_tokens[-1]
-
-                if defs is None or ref_name not in defs:
-                    raise GenkitError(
-                        status='INVALID_ARGUMENT',
-                        message=f'{self._version}: schema $ref {ref_path!r} cannot be resolved',
-                    )
-                if ref_name in refs:
+                ref_schema = self._resolve_ref(ref_path, root)
+                if id(ref_schema) in ancestors:
                     return None
 
-                ref_schema = defs[ref_name]
                 if isinstance(ref_schema, dict):
                     schema = self._convert_schema_property(
-                        cast(dict[str, object], ref_schema), defs, strict=strict, refs=refs | {ref_name}
+                        cast(dict[str, object], ref_schema), root, strict=strict, ancestors=ancestors, dropped=dropped
                     )
                 else:
                     schema = None
@@ -1659,13 +1918,19 @@ class GeminiModel:
                 branches = input_schema.get(keyword)
                 if isinstance(branches, list):
                     return self._convert_union(
-                        input_schema, keyword, cast(list[object], branches), defs, strict=strict, refs=refs
+                        input_schema,
+                        keyword,
+                        cast(list[object], branches),
+                        root,
+                        strict=strict,
+                        ancestors=ancestors,
+                        dropped=dropped,
                     )
             enum = input_schema.get('enum')
             if isinstance(enum, list) and self._string_enum_members(cast(list[object], enum)) is not None:
                 nullable = any(m is None for m in cast(list[object], enum))
                 typed: dict[str, object] = {**input_schema, 'type': ['string', 'null'] if nullable else 'string'}
-                return self._convert_schema_property(typed, defs, strict=strict, refs=refs)
+                return self._convert_schema_property(typed, root, strict=strict, ancestors=ancestors, dropped=dropped)
             if strict:
                 unsupported = sorted(set(input_schema) - self._SCHEMA_ANNOTATION_KEYS)
                 if unsupported:
@@ -1716,7 +1981,7 @@ class GeminiModel:
             items_value = input_schema.get('items')
             if isinstance(items_value, dict):
                 schema.items = self._convert_schema_property(
-                    cast(dict[str, object], items_value), defs, strict=strict, refs=refs
+                    cast(dict[str, object], items_value), root, strict=strict, ancestors=ancestors, dropped=dropped
                 )
             if schema.items is None:
                 return None
@@ -1731,7 +1996,9 @@ class GeminiModel:
                 properties = cast(dict[str, object], properties_value)
                 for key, value in properties.items():
                     nested_schema = (
-                        self._convert_schema_property(cast(dict[str, object], value), defs, strict=strict, refs=refs)
+                        self._convert_schema_property(
+                            cast(dict[str, object], value), root, strict=strict, ancestors=ancestors, dropped=dropped
+                        )
                         if isinstance(value, dict)
                         else None
                     )
@@ -1743,6 +2010,8 @@ class GeminiModel:
                                 status='INVALID_ARGUMENT',
                                 message=f'{self._version}: required property {key} cannot be converted',
                             )
+                        if dropped is not None:
+                            dropped.append(key)
                         schema.required = [name for name in schema.required or () if name != key] or None
 
         return schema
@@ -1752,10 +2021,11 @@ class GeminiModel:
         input_schema: dict[str, object],
         keyword: str,
         union: list[object],
-        defs: dict[str, object] | None,
+        root: dict[str, object],
         *,
         strict: bool,
-        refs: frozenset[str],
+        ancestors: frozenset[int],
+        dropped: list[str] | None,
     ) -> genai_types.Schema | None:
         """Convert an ``anyOf`` or ``oneOf`` node to ``any_of``; a ``null`` branch becomes ``nullable``.
 
@@ -1766,7 +2036,10 @@ class GeminiModel:
         branches = [cast(dict[str, object], b) for b in union if isinstance(b, dict)]
         typed = [b for b in branches if b.get('type') not in ('null', ['null'])]
         converted = [
-            s for b in typed if (s := self._convert_schema_property(b, defs, strict=strict, refs=refs)) is not None
+            s
+            for b in typed
+            if (s := self._convert_schema_property(b, root, strict=strict, ancestors=ancestors, dropped=dropped))
+            is not None
         ]
         if not converted:
             return None
@@ -1781,6 +2054,27 @@ class GeminiModel:
             schema.nullable = True
         self._copy_schema_keywords(input_schema, schema, strict=strict)
         return schema
+
+    def _resolve_ref(self, ref_path: str, root: dict[str, object]) -> object:
+        """Resolve a ``#`` or ``#/...`` JSON pointer ``$ref`` against ``root``."""
+        if ref_path == '#':
+            return root
+        if ref_path.startswith('#/'):
+            node: object = root
+            for token in unquote(ref_path[2:]).split('/'):
+                key = token.replace('~1', '/').replace('~0', '~')
+                if isinstance(node, dict) and key in node:
+                    node = cast(dict[str, object], node)[key]
+                elif isinstance(node, list) and key.isdecimal() and int(key) < len(node):
+                    node = cast(list[object], node)[int(key)]
+                else:
+                    break
+            else:
+                return node
+        raise GenkitError(
+            status='INVALID_ARGUMENT',
+            message=f'{self._version}: schema $ref {ref_path!r} cannot be resolved',
+        )
 
     def _copy_schema_keywords(
         self, input_schema: dict[str, object], schema: genai_types.Schema, *, strict: bool
@@ -1888,15 +2182,8 @@ class GeminiModel:
         Returns:
             The model's response to the generation request.
         """
-        model_name = self._version
-        if request.config:
-            version = (
-                cast(Mapping[str, Any], request.config).get('version')
-                if isinstance(request.config, Mapping)
-                else getattr(request.config, 'version', None)
-            )
-            if isinstance(version, str) and version:
-                model_name = version
+        version = _config_value(request.config, 'version')
+        model_name = version if isinstance(version, str) and version else self._version
 
         declared_tools, tool_table = self._declare_tools(request)
 
@@ -2045,33 +2332,7 @@ class GeminiModel:
         # the SDK rejects the two together -- so the probe is skipped there.
         if self._is_vertex() and not kwargs.get('project') and not kwargs.get('api_key'):
             kwargs['project'] = getattr(kwargs.get('credentials'), 'project_id', None) or await _adc_project()
-        if self._is_vertex() and not kwargs.get('project') and is_multi_regional_location(kwargs.get('location')):
-            if kwargs.get('api_key'):
-                raise GenkitError(
-                    status='FAILED_PRECONDITION',
-                    message='Multi-region locations are not available in Vertex AI express '
-                    'mode (api_key). Configure the plugin with a project and credentials '
-                    'to use multi-region locations.',
-                )
-            raise GenkitError(
-                status='FAILED_PRECONDITION',
-                message='A project is required when overriding the location with a '
-                'multi-region. Set the project parameter or GOOGLE_CLOUD_PROJECT '
-                'environment variable.',
-            )
-
-        try:
-            return genai.Client(**kwargs)
-        except GOOGLE_AUTH_ERRORS as e:
-            # A Vertex override with no key or explicit credentials makes the SDK look up ADC.
-            raise_auth_error(e)
-        except (ValueError, TypeError) as e:
-            # The SDK rejects bad override combinations (api_key with project, say).
-            raise GenkitError(
-                status='INVALID_ARGUMENT',
-                message='Failed to create google-genai client',
-                cause=e,
-            ) from e
+        return new_request_client(kwargs)
 
     async def _generate(
         self,
@@ -2121,8 +2382,15 @@ class GeminiModel:
 
         # The reply is candidate 0, the same one _contents_from_response reads.
         finish_reason = FinishReason.OTHER
-        if response.candidates:
+        finish_message: str | None = None
+        if response.candidates and response.candidates[0] is not None:
             finish_reason = _to_finish_reason(response.candidates[0].finish_reason)
+            finish_message = response.candidates[0].finish_message or None
+        candidates_custom = _candidates_custom({
+            (cand.index if cand.index is not None else pos): _candidate_metadata(cand)
+            for pos, cand in enumerate(response.candidates)
+            if cand is not None
+        })
 
         return ModelResponse(
             message=Message(
@@ -2130,8 +2398,9 @@ class GeminiModel:
                 role=Role.MODEL,
             ),
             finish_reason=finish_reason,
+            finish_message=finish_message,
             usage=_usage_from_metadata(response.usage_metadata),
-            custom=_custom_from_feedback(response.prompt_feedback),
+            custom=_custom_from_feedback(response.prompt_feedback, candidates_custom),
         )
 
     async def _streaming_generate(
@@ -2161,8 +2430,11 @@ class GeminiModel:
             raise missing_api_key_error()
         accumulated_content: list[Part] = []
         finish_reason = FinishReason.UNKNOWN
+        finish_message: str | None = None
         usage_metadata: Any = None
         prompt_feedback: genai_types.GenerateContentResponsePromptFeedback | None = None
+        # Grounding rides on the last chunk; logprobs and citations are per-chunk deltas.
+        candidates_metadata: dict[int, _StreamCandidateMetadata] = {}
         saw_chunk = False
         saw_candidates = False
         try:
@@ -2188,11 +2460,18 @@ class GeminiModel:
                 # The terminating reason and cumulative token usage ride on the trailing
                 # chunks, so hold onto the latest values we see as the stream drains —
                 # otherwise a streamed turn reports no finish reason and no usage at all.
-                if response_chunk.candidates and response_chunk.candidates[0] is not None:
-                    saw_candidates = True
-                    fr = response_chunk.candidates[0].finish_reason
-                    if fr:
-                        finish_reason = _to_finish_reason(fr)
+                if response_chunk.candidates:
+                    for pos, cand in enumerate(response_chunk.candidates):
+                        if cand is None:
+                            continue
+                        idx = cand.index if cand.index is not None else pos
+                        if pos == 0:
+                            saw_candidates = True
+                            if cand.finish_reason:
+                                finish_reason = _to_finish_reason(cand.finish_reason)
+                            if cand.finish_message:
+                                finish_message = cand.finish_message
+                        candidates_metadata.setdefault(idx, _StreamCandidateMetadata()).add(_candidate_metadata(cand))
                 if response_chunk.usage_metadata is not None:
                     usage_metadata = response_chunk.usage_metadata
                 if response_chunk.prompt_feedback is not None:
@@ -2213,11 +2492,14 @@ class GeminiModel:
         return ModelResponse(
             message=Message(
                 role=Role.MODEL,
-                content=accumulated_content,
+                content=_coalesce_stream_parts(accumulated_content),
             ),
             finish_reason=finish_reason,
+            finish_message=finish_message,
             usage=_usage_from_metadata(usage_metadata),
-            custom=_custom_from_feedback(prompt_feedback),
+            custom=_custom_from_feedback(
+                prompt_feedback, _candidates_custom({idx: acc.result() for idx, acc in candidates_metadata.items()})
+            ),
         )
 
     @cached_property
@@ -2260,19 +2542,26 @@ class GeminiModel:
         """
         request_contents: list[genai_types.Content] = []
         cache = None
+        gemma = is_gemma_model(model_name)
 
         for msg in request.messages:
             if msg.role == Role.SYSTEM:
                 continue
             content_parts: list[genai_types.Part] = []
             for p in msg.content:
+                if gemma:
+                    stripped = _strip_gemma_part(p)
+                    if stripped is None:
+                        continue
+                    p = stripped
                 converted = await PartConverter.to_gemini(p, tools=tools)
                 if isinstance(converted, list):
                     content_parts.extend(converted)
                 else:
                     content_parts.append(converted)
             role = 'model' if msg.role in (Role.MODEL, 'model') else 'user'
-            request_contents.append(genai_types.Content(parts=content_parts, role=role))
+            if content_parts:
+                request_contents.append(genai_types.Content(parts=content_parts, role=role))
 
             if msg.metadata and msg.metadata.get('cache'):
                 cache = await self._retrieve_cached_content(
@@ -2331,6 +2620,9 @@ class GeminiModel:
         5. Build GenerateContentConfig from known fields; leftovers ride on extra_body,
            and ``config.extra`` is merged over the top of the request body
         """
+        version = _config_value(request.config, 'version')
+        model_name = version if isinstance(version, str) and version else self._version
+        gemma = is_gemma_model(model_name)
         system_instruction: list[genai.types.Part] = []
 
         # 1. System messages
@@ -2338,6 +2630,11 @@ class GeminiModel:
         for m in system_messages:
             if m.content:
                 for p in m.content:
+                    if gemma:
+                        stripped = _strip_gemma_part(p)
+                        if stripped is None:
+                            continue
+                        p = stripped
                     converted = await PartConverter.to_gemini(p)
                     if isinstance(converted, list):
                         system_instruction.extend(converted)
@@ -2394,16 +2691,6 @@ class GeminiModel:
                 cfg = genai_types.GenerateContentConfig()
 
             if has_output:
-                model_name = self._version
-                if request.config:
-                    version = (
-                        cast(Mapping[str, Any], request.config).get('version')
-                        if isinstance(request.config, Mapping)
-                        else getattr(request.config, 'version', None)
-                    )
-                    if isinstance(version, str) and version:
-                        model_name = version
-
                 # Check if the model supports constrained generation with this configuration
                 model_info = google_model_info(model_name)
                 model_supports_constrained = (
@@ -2688,7 +2975,14 @@ class GeminiModel:
 
         usage = GenerationUsage.from_messages(request.messages, response.message)
         if response.usage:
-            for field in ('input_tokens', 'output_tokens', 'total_tokens', 'thoughts_tokens', 'cached_content_tokens'):
+            for field in (
+                'input_tokens',
+                'output_tokens',
+                'total_tokens',
+                'thoughts_tokens',
+                'cached_content_tokens',
+                'custom',
+            ):
                 val = getattr(response.usage, field, None)
                 if val is not None:
                     setattr(usage, field, val)

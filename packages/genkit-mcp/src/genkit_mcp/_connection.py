@@ -20,6 +20,7 @@ import asyncio
 import contextvars
 import os
 import sys
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import timedelta
@@ -31,6 +32,8 @@ import anyio
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from mcp.shared.exceptions import McpError
+from mcp.shared.message import MessageMetadata
+from mcp.shared.session import ProgressFnT
 from mcp.types import (
     CONNECTION_CLOSED,
     INTERNAL_ERROR,
@@ -39,10 +42,16 @@ from mcp.types import (
     METHOD_NOT_FOUND,
     PARSE_ERROR,
     CallToolResult,
+    CancelledNotification,
+    CancelledNotificationParams,
+    ClientNotification,
+    ClientRequest,
     Implementation,
     PaginatedRequestParams,
+    RequestId,
     Tool as McpTool,
 )
+from pydantic import BaseModel
 
 from genkit import get_logger
 from genkit.plugin_api import StatusName
@@ -61,6 +70,7 @@ if sys.version_info < (3, 11):
     from exceptiongroup import BaseExceptionGroup  # type: ignore[import-not-found]
 
 _T = TypeVar('_T')
+_Result = TypeVar('_Result', bound=BaseModel)
 
 logger = get_logger(__name__)
 
@@ -101,6 +111,9 @@ dead one: the opposite reading tears down a healthy connection over one slow
 reply.
 """
 
+_CANCEL_NOTICE_SECONDS = 1.0
+"""Bound on sending ``notifications/cancelled`` to a server that is not reading its stdin."""
+
 _CLOSE_GRACE_SECONDS = 6.0
 """How long ``close`` lets the SDK's stdio shutdown run before it kills the server outright.
 
@@ -122,6 +135,9 @@ _CLIENT_INFO = _client_info()
 
 _serving: contextvars.ContextVar['McpConnection | None'] = contextvars.ContextVar('genkit_mcp_serving', default=None)
 """The connection whose operation the current task, or a task it spawned, is running."""
+
+_abandon: contextvars.ContextVar[anyio.CancelScope | None] = contextvars.ContextVar('genkit_mcp_abandon', default=None)
+"""Cancelled once the caller of the operation the current task is running stops waiting for it."""
 
 
 class _ConnectionState(Enum):
@@ -245,6 +261,60 @@ async def _call_tool(
         raise
 
 
+class _Session(ClientSession):
+    """A session that sends ``notifications/cancelled`` for an operation's request that times out or is abandoned.
+
+    Only for the ``mcp<2`` pin: SDK 2 sends this notice itself and has no
+    ``_request_id`` counter, so this class goes when the pin is lifted.
+    """
+
+    async def send_request(
+        self,
+        request: ClientRequest,
+        result_type: type[_Result],
+        request_read_timeout_seconds: timedelta | None = None,
+        metadata: MessageMetadata = None,
+        progress_callback: ProgressFnT | None = None,
+    ) -> _Result:
+        """Send a request and wait for its reply, cancelling it on the server if the wait is given up."""
+        abandon = _abandon.get()
+        sent = super().send_request(
+            request,
+            result_type,
+            request_read_timeout_seconds=request_read_timeout_seconds,
+            metadata=metadata,
+            progress_callback=progress_callback,
+        )
+        # Outside an operation (the handshake, the liveness probe), a request is never cancelled.
+        if abandon is None:
+            return await sent
+        # The SDK takes the request's id from this counter before it first suspends.
+        request_id = self._request_id
+        try:
+            return await sent
+        except McpError as error:
+            if _timed_out(error):
+                await self._cancel(request_id, 'Request timed out')
+            raise
+        except asyncio.CancelledError:
+            if abandon.cancel_called:
+                await self._cancel(request_id, 'Request cancelled')
+            raise
+
+    async def _cancel(self, request_id: RequestId, reason: str) -> None:
+        """Ask the server to stop one request, giving up quietly if the notice cannot be written."""
+        connection = _serving.get()
+        # When the connection is ending, the reply to the cancelled request could arrive after the reader has gone.
+        if connection is None or connection.is_terminal:
+            return
+        notice = CancelledNotification(params=CancelledNotificationParams(requestId=request_id, reason=reason))
+        with anyio.move_on_after(_CANCEL_NOTICE_SECONDS, shield=True):
+            try:
+                await self.send_notification(ClientNotification(notice))
+            except _TRANSPORT_ERRORS:
+                pass
+
+
 def validate_request_timeout(request_timeout_millis: int | None) -> None:
     """Reject a request timeout that is not positive.
 
@@ -285,7 +355,9 @@ class McpConnection:
             config: How to launch the server.
             request_timeout_millis: How long one request may take before it
                 fails. Must be positive. ``None`` is the only way to disable
-                the timeout.
+                the timeout. A request that times out, or whose caller is
+                cancelled, is stopped and the server is sent
+                ``notifications/cancelled``.
             host: Name of the host serving this server, if any, which errors
                 and logs report alongside ``name``.
 
@@ -301,6 +373,8 @@ class McpConnection:
         )
         self._state = _ConnectionState.NEW
         self._failure: Exception | None = None
+        self._failed_at: float | None = None
+        self._answered = False
         self._queue: asyncio.Queue[_Request[Any]] = asyncio.Queue()
         self._ready = asyncio.Event()
         self._closed = asyncio.Event()
@@ -315,6 +389,21 @@ class McpConnection:
     def is_terminal(self) -> bool:
         """Whether this connection is closed or failed and serves nothing more."""
         return self._state in (_ConnectionState.FAILED, _ConnectionState.CLOSED)
+
+    @property
+    def failed_at(self) -> float | None:
+        """When this connection failed, by ``time.monotonic``, or ``None`` if it has not failed."""
+        return self._failed_at
+
+    @property
+    def answered(self) -> bool:
+        """Whether an operation after the handshake finished without timing out while the server stayed reachable."""
+        return self._answered
+
+    @property
+    def failure(self) -> Exception | None:
+        """What ended this connection, once known."""
+        return self._failure
 
     async def list_tools(self) -> list[McpTool]:
         """List every tool the server offers, following pagination cursors.
@@ -483,7 +572,7 @@ class McpConnection:
             )
             with shutdown:
                 async with stdio_client(parameters) as (read_stream, write_stream):
-                    async with ClientSession(
+                    async with _Session(
                         read_stream,
                         write_stream,
                         read_timeout_seconds=self._request_timeout,
@@ -538,33 +627,51 @@ class McpConnection:
                 operations.start_soon(self._execute, session, request, operations.cancel_scope)
 
     async def _execute(self, session: ClientSession, request: _Request[Any], serving: anyio.CancelScope) -> None:
-        """Run one operation and release its caller, however the body is left."""
+        """Run one operation and release its caller, however the body is left.
+
+        A caller that is cancelled cancels the operation with it, and the
+        connection stays open.
+        """
         _serving.set(self)
+        abandon = anyio.CancelScope()
+        _abandon.set(abandon)
+
+        def caller_gone(result: asyncio.Future[Any]) -> None:
+            if result.cancelled():
+                abandon.cancel()
+
+        request.result.add_done_callback(caller_gone)
         deferred = False
         try:
             try:
-                value = await request.operation(session)
+                with abandon:
+                    value = await request.operation(session)
+                    self._answered = True
+                    if not request.result.done():
+                        request.result.set_result(value)
             except Exception as error:
+                _abandon.set(None)
                 if await _transport_is_dead(session, error):
                     # Settle now rather than leaving callers waiting the seconds the SDK spends terminating the child.
                     self._settle(error)
                     serving.cancel()
-                elif not request.result.done():
-                    request.result.set_exception(self._answered_error(error))
-            else:
-                if not request.result.done():
-                    request.result.set_result(value)
+                else:
+                    if not _timed_out(error):
+                        self._answered = True
+                    if not request.result.done():
+                        request.result.set_exception(self._answered_error(error))
         except BaseException:
             # Only an ending connection cancels a child, and the state must say so before any caller is released.
             if self._state is _ConnectionState.CLOSED or self._failure is not None:
                 self._settle(None)
             else:
                 # The SDK cancels this child before its task group hands the owner the transport error.
-                self._state = _ConnectionState.FAILED
+                self._mark_failed()
                 self._unwinding.append(request)
                 deferred = True
             raise
         finally:
+            request.result.remove_done_callback(caller_gone)
             # A caller must never see the child's own CancelledError.
             if not deferred and not request.result.done():
                 request.result.set_exception(self._terminal_error())
@@ -588,11 +695,17 @@ class McpConnection:
         if self._state is _ConnectionState.CLOSED:
             self._fail_queued(self._closed_error)
             return
-        self._state = _ConnectionState.FAILED
+        self._mark_failed()
         if self._failure is None and error is not None:
             _drop_tracebacks(error)
             self._failure = error
         self._fail_queued(self._failed_error)
+
+    def _mark_failed(self) -> None:
+        """Enter the failed state, keeping the time it was first entered."""
+        self._state = _ConnectionState.FAILED
+        if self._failed_at is None:
+            self._failed_at = time.monotonic()
 
     def _fail_queued(self, build_error: Callable[[], BaseException]) -> None:
         """Release callers whose work was not yet started, or who wait for a failure's cause.

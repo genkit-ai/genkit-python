@@ -14,10 +14,13 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Model veneer types for the Genkit framework.
+"""Hand-written model veneers over ``genkit._core._typing``.
 
-This module contains the hand-written wrapper classes that provide convenient
-properties and methods on top of the generated wire types.
+Prefer subclassing the generated ``_typing`` model directly, as
+``OutputConfig`` does. When field overrides break Liskov substitution (e.g.
+``Part`` instead of ``PartData``), set ``_wire_type`` to the generated class
+with a one-line comment explaining why and add it to ``_NON_SUBCLASS_VENEERS``
+in ``wire_parity_test.py``.
 """
 
 from __future__ import annotations

@@ -14,7 +14,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Tests that every hand-written core model links to its generated wire type."""
+"""Tests that every hand-written Genkit model links to its generated wire type."""
 
 from __future__ import annotations
 
@@ -25,7 +25,8 @@ from typing import get_args
 
 from pydantic import BaseModel, RootModel
 
-import genkit._core as core_pkg
+import genkit
+from genkit._ai._formats._types import FormatterConfig
 from genkit._core import _typing as typing_mod
 from genkit._core._base import GenkitConfig, GenkitModel
 from genkit._core._model import (
@@ -75,41 +76,55 @@ _NON_SUBCLASS_VENEERS: dict[type[BaseModel], str] = {
     MultipartToolResponse: 'content holds Part instead of PartData (Liskov) and is generic over OutputT',
 }
 
-# Hand-written models explicitly listed in scripts/schema_to_typing.py EXCLUDED
-# (no generated class exists in genkit._core._typing).
-_SCHEMA_EXCLUDED_MODELS: frozenset[type[BaseModel]] = frozenset({
-    ModelRequest,
-    ModelResponse,
-    Operation,
-})
+# Hand-written GenkitModel subclasses that have no generated class in
+# genkit._core._typing (either excluded in scripts/schema_to_typing.py or
+# Python-only config objects).
+_NO_WIRE_TYPE_MODELS: dict[type[BaseModel], str] = {
+    ModelRequest: 'excluded in scripts/schema_to_typing.py (generic hand-written request)',
+    ModelResponse: 'excluded in scripts/schema_to_typing.py (generic hand-written response)',
+    Operation: 'excluded in scripts/schema_to_typing.py (generic over output, uses Failure)',
+    FormatterConfig: 'Python-only Formatter request defaults; not part of genkit-schema.json',
+}
 
 _SKIP_MODULES = frozenset({
     'genkit._core._base',
     'genkit._core._typing',
+    # Removed module tombstone that raises ModuleNotFoundError on import.
+    'genkit.evaluator',
 })
 
 
-def _discover_core_models() -> list[type[BaseModel]]:
-    """Return every GenkitModel/GenkitConfig subclass defined in genkit._core.*."""
-    found: list[type[BaseModel]] = []
-    for mod_info in pkgutil.walk_packages(core_pkg.__path__, prefix=f'{core_pkg.__name__}.'):
+def _discover_pydantic_models() -> tuple[list[type[BaseModel]], list[type[BaseModel]]]:
+    """Return (genkit_models, raw_basemodels) defined across genkit.*."""
+    genkit_models: list[type[BaseModel]] = []
+    raw_basemodels: list[type[BaseModel]] = []
+    for mod_info in pkgutil.walk_packages(genkit.__path__, prefix=f'{genkit.__name__}.'):
         if mod_info.name in _SKIP_MODULES:
             continue
         mod = importlib.import_module(mod_info.name)
         for _, obj in inspect.getmembers(mod, inspect.isclass):
             if obj.__module__ != mod.__name__:
                 continue
-            if issubclass(obj, (GenkitModel, GenkitConfig)) and obj not in (GenkitModel, GenkitConfig):
-                # Skip Pydantic runtime-parameterized generic classes like Operation[ModelResponse].
-                if obj.__pydantic_generic_metadata__['origin'] is not None:
-                    continue
-                found.append(obj)
-    return found
+            if not issubclass(obj, BaseModel) or obj in (GenkitModel, GenkitConfig):
+                continue
+            # Skip Pydantic runtime-parameterized generic classes like Operation[ModelResponse].
+            if obj.__pydantic_generic_metadata__['origin'] is not None:
+                continue
+            if issubclass(obj, (GenkitModel, GenkitConfig)):
+                genkit_models.append(obj)
+            else:
+                raw_basemodels.append(obj)
+    return genkit_models, raw_basemodels
 
 
 def _subclasses_typing_model(cls: type[BaseModel]) -> bool:
     """Return True if cls inherits directly or transitively from a _typing model."""
     return any(base.__module__ == typing_mod.__name__ for base in cls.__mro__[1:])
+
+
+def _subclasses_linked_veneer(cls: type[BaseModel]) -> bool:
+    """Return True if cls subclasses another veneer that already declares _wire_type."""
+    return any('_wire_type' in base.__dict__ for base in cls.__mro__[1:])
 
 
 def _wire_field_names(wire_type: type[BaseModel]) -> set[str]:
@@ -126,14 +141,15 @@ def _wire_field_names(wire_type: type[BaseModel]) -> set[str]:
     return set(wire_type.model_fields)
 
 
-def test_every_core_model_links_to_wire_type() -> None:
-    """Every hand-written core model must subclass _typing or be tracked with _wire_type."""
+def test_every_genkit_model_links_to_wire_type() -> None:
+    """Every GenkitModel/GenkitConfig across genkit.* must subclass _typing or link via _wire_type."""
     unlinked: list[str] = []
     undocumented: list[str] = []
     bad_links: list[str] = []
 
-    for cls in _discover_core_models():
-        if _subclasses_typing_model(cls) or cls in _SCHEMA_EXCLUDED_MODELS:
+    genkit_models, _ = _discover_pydantic_models()
+    for cls in genkit_models:
+        if _subclasses_typing_model(cls) or _subclasses_linked_veneer(cls) or cls in _NO_WIRE_TYPE_MODELS:
             continue
         wire_type = cls.__dict__.get('_wire_type')
         if wire_type is None:
@@ -149,12 +165,30 @@ def test_every_core_model_links_to_wire_type() -> None:
             undocumented.append(f'{cls.__module__}.{cls.__qualname__}')
 
     assert not unlinked, (
-        f'Hand-written core models must subclass a genkit._core._typing model or set `_wire_type`: {sorted(unlinked)}'
+        f'Hand-written Genkit models must subclass a genkit._core._typing model or set `_wire_type`: {sorted(unlinked)}'
     )
     assert not bad_links, f'`_wire_type` must reference a BaseModel in genkit._core._typing: {sorted(bad_links)}'
     assert not undocumented, (
         'Non-subclassing veneers must be listed in _NON_SUBCLASS_VENEERS with a reason why they '
         f'cannot subclass their _typing twin: {sorted(undocumented)}'
+    )
+
+
+def test_no_raw_basemodel_shadows_typing_model() -> None:
+    """A raw BaseModel subclass must not silently shadow a generated _typing model."""
+    typing_names = {
+        name
+        for name, obj in inspect.getmembers(typing_mod, inspect.isclass)
+        if obj.__module__ == typing_mod.__name__ and issubclass(obj, BaseModel)
+    }
+    _, raw_basemodels = _discover_pydantic_models()
+    shadowed: list[str] = []
+    for cls in raw_basemodels:
+        for candidate in (cls.__name__, f'{cls.__name__}Data'):
+            if candidate in typing_names:
+                shadowed.append(f'{cls.__module__}.{cls.__qualname__} -> _typing.{candidate}')
+    assert not shadowed, (
+        f'Use GenkitModel and subclass _typing or declare _wire_type instead of a raw BaseModel: {sorted(shadowed)}'
     )
 
 
@@ -169,14 +203,14 @@ def test_non_subclass_veneers_list_is_exact() -> None:
     assert not stale, f'Remove stale entries from _NON_SUBCLASS_VENEERS: {stale}'
 
 
-def test_schema_excluded_models_have_no_typing_twin() -> None:
-    """If an excluded model is later generated into _typing, link it instead of excluding."""
+def test_no_wire_type_models_have_no_typing_twin() -> None:
+    """If a model in _NO_WIRE_TYPE_MODELS is later generated into _typing, link it instead."""
     unexpected: list[str] = []
-    for cls in _SCHEMA_EXCLUDED_MODELS:
+    for cls in _NO_WIRE_TYPE_MODELS:
         for candidate in (cls.__name__, f'{cls.__name__}Data'):
             if hasattr(typing_mod, candidate):
                 unexpected.append(f'{cls.__name__} -> _typing.{candidate}')
-    assert not unexpected, f'Remove from _SCHEMA_EXCLUDED_MODELS and link via _wire_type: {sorted(unexpected)}'
+    assert not unexpected, f'Remove from _NO_WIRE_TYPE_MODELS and link via _wire_type: {sorted(unexpected)}'
 
 
 def test_linked_veneers_have_every_wire_field() -> None:
@@ -185,7 +219,8 @@ def test_linked_veneers_have_every_wire_field() -> None:
     missing_by_class: dict[str, list[str]] = {}
     duplicates: list[str] = []
 
-    for cls in _discover_core_models():
+    genkit_models, _ = _discover_pydantic_models()
+    for cls in genkit_models:
         wire_type = cls.__dict__.get('_wire_type')
         if wire_type is None:
             continue

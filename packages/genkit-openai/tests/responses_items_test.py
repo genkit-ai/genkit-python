@@ -18,12 +18,13 @@
 
 from typing import Any
 
+import httpx
 import pytest
 from genkit_openai import OpenAI
 from genkit_openai._models._responses_items import input_from_messages
 from responses_fakes import ResponsesServer, message, reasoning, response
 
-from genkit import FinishReason, GenkitError, Media, Message, ModelResponse, Part, Role
+from genkit import FinishReason, Genkit, GenkitError, Media, Message, ModelResponse, Part, Role
 
 MODEL = OpenAI.responses_model('gpt-5-nano')
 
@@ -219,3 +220,34 @@ async def test_failed_response_codes_map_to_statuses(code: str, status: str) -> 
     result = await server.genkit().generate(model=MODEL, prompt='hi')
 
     _failed(result, status)
+
+
+def _api_error(status_code: int, error_type: str, code: str | None) -> httpx.Response:
+    body = {'error': {'message': 'Request refused.', 'type': error_type, 'param': None, 'code': code}}
+    return httpx.Response(status_code, json=body)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('status_code', 'error_type', 'code', 'status'),
+    [
+        (429, 'requests', 'rate_limit_exceeded', 'RESOURCE_EXHAUSTED'),
+        (400, 'invalid_request_error', None, 'INVALID_ARGUMENT'),
+    ],
+)
+async def test_http_errors_get_the_chat_completions_statuses(
+    status_code: int, error_type: str, code: str | None, status: str
+) -> None:
+    """An HTTP error from /v1/responses fails with the status the same error gets on Chat Completions."""
+    server = ResponsesServer(_api_error(status_code, error_type, code))
+    chat_client = httpx.AsyncClient(transport=httpx.MockTransport(lambda _: _api_error(status_code, error_type, code)))
+    chat_ai = Genkit(
+        plugins=[OpenAI(api_key='test-key', client_options={'http_client': chat_client, 'max_retries': 0})]
+    )
+
+    responses_result = await server.genkit().generate(model=MODEL, prompt='hi')
+    chat_result = await chat_ai.generate(model='openai/gpt-5-nano', prompt='hi')
+
+    assert 'Request refused.' in _failed(responses_result, status)
+    assert 'Request refused.' in _failed(chat_result, status)
+    assert server.paths == ['/v1/responses']

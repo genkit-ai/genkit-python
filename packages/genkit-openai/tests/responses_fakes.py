@@ -109,11 +109,12 @@ def sse(events: list[dict[str, Any]]) -> str:
 class ResponsesServer:
     """Plays scripted /v1/responses replies in order and records every request.
 
-    A reply is a dict (JSON body) or a str (an SSE stream). /v1/chat/completions
-    always answers ``'chat answer'``.
+    A reply is a dict (JSON body), a str (an SSE stream) or an ``httpx.Response``
+    sent as it is, such as an error status. /v1/chat/completions always answers
+    ``'chat answer'``.
     """
 
-    def __init__(self, *replies: dict[str, Any] | str) -> None:
+    def __init__(self, *replies: dict[str, Any] | str | httpx.Response) -> None:
         """Script the /v1/responses replies."""
         self.replies = list(replies)
         self.requests: list[tuple[str, dict[str, Any]]] = []
@@ -135,6 +136,8 @@ class ResponsesServer:
         if request.url.path.endswith('/chat/completions'):
             return httpx.Response(200, json=_CHAT_REPLY)
         reply = self.replies.pop(0) if self.replies else response([message('ok')])
+        if isinstance(reply, httpx.Response):
+            return reply
         if isinstance(reply, str):
             return httpx.Response(200, text=reply, headers={'content-type': 'text/event-stream'})
         return httpx.Response(200, json=reply)

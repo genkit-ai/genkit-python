@@ -282,7 +282,7 @@ class PartConverter:
                                             mime_type=mime_type or url_mime,
                                         )
                                     )
-                        elif is_gemini_tool_result_mime_type(mime_type):
+                        elif url.strip() and is_gemini_tool_result_mime_type(mime_type):
                             try:
                                 converted = await cls.to_gemini(genkit_part)
                                 items = converted if isinstance(converted, list) else [converted]

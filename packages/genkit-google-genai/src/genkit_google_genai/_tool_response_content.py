@@ -149,7 +149,11 @@ def media_mime_type(media: Media) -> str:
         if not mime_type and not is_base64:
             return 'text/plain'
         return mime_type
-    guessed, _ = mimetypes.guess_type(urlsplit(url).path)
+    try:
+        path = urlsplit(url).path
+    except ValueError:
+        return ''
+    guessed, _ = mimetypes.guess_type(path)
     return guessed.lower() if guessed else ''
 
 

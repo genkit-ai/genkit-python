@@ -813,3 +813,27 @@ class TestThoughtSignatureDecoding:
 
         assert not isinstance(back, list)
         assert back.thought_signature == b'sign'
+
+
+@pytest.mark.asyncio
+async def test_tool_response_malformed_and_whitespace_urls_degrade_to_notes() -> None:
+    """Malformed URLs (urlsplit ValueError) and whitespace-only URLs degrade to omission notes."""
+    part = Part(
+        tool_response=ToolResponse(
+            name='inspect',
+            output={'ok': True},
+            content=[
+                Part.from_media('http://[::1/bad.png'),
+                Part.from_media('   ', content_type='image/png'),
+            ],
+        )
+    )
+    converted = await PartConverter.to_gemini(part)
+    assert not isinstance(converted, list)
+    fr = converted.function_response
+    assert fr is not None
+    assert not fr.parts
+    assert fr.response is not None
+    assert 'text' in fr.response
+    assert '[media content omitted:' in fr.response['text']
+    assert '[image/png content omitted:' in fr.response['text']

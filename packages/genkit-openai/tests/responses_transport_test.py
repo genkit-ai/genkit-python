@@ -342,6 +342,26 @@ def test_responses_model_pins_transport() -> None:
     assert replaced.config.transport == 'responses'
 
 
+@pytest.mark.asyncio
+async def test_ref_version_is_the_wire_model_and_picks_the_api() -> None:
+    """A ref's version is the model id sent, and routing reads it instead of the action's id."""
+    server = ResponsesServer()
+    ai = server.genkit()
+
+    await ai.generate(
+        model=dataclasses.replace(OpenAI.responses_model('gpt-5.5'), version='gpt-5.5-2026-04-23'), prompt='hi'
+    )
+    await ai.generate(model=dataclasses.replace(OpenAI.gpt('gpt-5.5'), version='gpt-5.5-pro-2026-04-23'), prompt='hi')
+    await ai.generate(model=dataclasses.replace(OpenAI.gpt('o3-pro'), version='o3-2025-04-16'), prompt='hi')
+
+    assert server.paths == ['/v1/responses', '/v1/responses', '/v1/chat/completions']
+    assert [body['model'] for _, body in server.requests] == [
+        'gpt-5.5-2026-04-23',
+        'gpt-5.5-pro-2026-04-23',
+        'o3-2025-04-16',
+    ]
+
+
 def test_responses_model_rejects_chat_transport() -> None:
     """A chat transport in the accessor's own config conflicts."""
     with pytest.raises(GenkitError) as raised:

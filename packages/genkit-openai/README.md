@@ -95,6 +95,11 @@ res = await ai.generate(
 )
 ```
 
+- Config `tools` takes only tools OpenAI runs. A tool your app would have to
+  run (`function`, `custom`, `computer`, `shell`, `apply_patch`, ...) raises
+  `INVALID_ARGUMENT`: pass it to `generate(tools=[...])` as a Genkit tool. An
+  `mcp` tool raises too unless its `require_approval` is `'never'`, because
+  the plugin can't answer an approval request.
 - `store` decides whether OpenAI keeps the new response. Unset, it is false,
   so requests are stateless and replay the history from the messages, unless
   `previous_response_id` is set, which makes it true. With `store: false`, the

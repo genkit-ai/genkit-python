@@ -19,8 +19,8 @@
 from typing import cast
 
 import pytest
-from genkit_openai._models._model_info import SUPPORTED_OPENAI_MODELS, KnownGpt
-from genkit_openai._models._transport import is_non_streaming, is_responses_only
+from genkit_openai._models._model_info import REASONING_MODELS, SUPPORTED_OPENAI_MODELS, KnownGpt
+from genkit_openai._models._transport import is_non_streaming, is_reasoning_model, is_responses_only
 from genkit_openai._models._transport_data import (
     CHAT_COMPLETIONS_NO_TOOLS_MODELS,
     NON_STREAMING_RESPONSES_MODELS,
@@ -89,3 +89,52 @@ def test_non_streaming_matches_suffixed_ids() -> None:
     """o3-pro snapshots don't stream; gpt-5-pro does."""
     assert is_non_streaming('o3-pro-2025-06-10')
     assert not is_non_streaming('gpt-5-pro')
+
+
+def test_reasoning_models_are_catalogued() -> None:
+    """Every reasoning id is a catalog id, and every catalog id but the listed ones is a reasoning id."""
+    assert set(SUPPORTED_OPENAI_MODELS) >= REASONING_MODELS
+    assert set(SUPPORTED_OPENAI_MODELS) - REASONING_MODELS == {
+        'chat-latest',
+        'gpt-4o',
+        'gpt-4o-mini',
+        'gpt-4.1',
+        'gpt-4.1-mini',
+        'gpt-5-search-api',
+    }
+
+
+@pytest.mark.parametrize(
+    'model',
+    [
+        'gpt-5.5',
+        'o3',
+        'gpt-6-astra',
+        'gpt-6.1-sol',
+        'gpt-5.4-nano-2026-03-17',
+        'o3-pro',
+        'o3-pro-2025-06-10',
+        'ft:gpt-5.4-mini-2026-03-17:org::abc',
+    ],
+)
+def test_reasoning_ids_and_their_snapshots_are_reasoning_models(model: str) -> None:
+    """A reasoning id, its dated snapshot, a fine-tune of one, and any Responses-only id are reasoning models."""
+    assert is_reasoning_model(model)
+
+
+@pytest.mark.parametrize(
+    'model',
+    [
+        'gpt-4o',
+        'gpt-4.1-mini-2025-04-14',
+        'ft:gpt-4.1-mini-2025-04-14:org::abc',
+        'chat-latest',
+        'gpt-5-search-api',
+        'gpt-5.5-preview',
+        'my-model-1',
+        '',
+    ],
+)
+def test_other_ids_are_not_reasoning_models(model: str) -> None:
+    """Other catalog ids, other suffixes, and ids the catalog does not know are not reasoning models."""
+    assert not is_reasoning_model(model)

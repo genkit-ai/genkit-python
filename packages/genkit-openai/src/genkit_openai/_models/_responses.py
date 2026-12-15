@@ -43,7 +43,7 @@ from genkit_openai._models._responses_items import (
     input_from_messages,
     parts_from_output,
 )
-from genkit_openai._models._transport import is_non_streaming
+from genkit_openai._models._transport import is_non_streaming, is_reasoning_model
 from genkit_openai._models._utils import (
     OPENAI_CALL_ERRORS,
     check_extra_body,
@@ -164,7 +164,7 @@ def _usage(usage: dict[str, Any] | None) -> GenerationUsage:
 
 
 _LOGPROBS_INCLUDE = 'message.output_text.logprobs'
-# An unstored reasoning item can only be replayed with its encrypted content.
+# An unstored reasoning item can only be replayed with its encrypted content. Only reasoning models take it.
 _ENCRYPTED_REASONING_INCLUDE = 'reasoning.encrypted_content'
 
 # text.format names take letters, digits, '_' and '-', up to 64 characters.
@@ -318,7 +318,7 @@ class OpenAIResponsesModel:
             body['text'] = text
 
         include = [_LOGPROBS_INCLUDE] if config.top_logprobs is not None else []
-        if not store:
+        if not store and is_reasoning_model(body['model']):
             include.append(_ENCRYPTED_REASONING_INCLUDE)
         for value in extra.pop('include', None) or []:
             if value not in include:

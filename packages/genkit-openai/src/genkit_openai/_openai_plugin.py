@@ -97,7 +97,7 @@ from genkit_openai._models._transport import (
     is_responses_only,
     resolve_transport,
 )
-from genkit_openai._models._utils import _base_id, reraise_openai_error
+from genkit_openai._models._utils import _base_id, _undated, reraise_openai_error
 from genkit_openai._secrets import context_api_key
 from genkit_openai._typing import OpenAIConfig
 
@@ -353,14 +353,6 @@ def _classify_model(name: str) -> _ModelType:
     if 'whisper' in name or 'transcribe' in name:
         return _ModelType.STT
     return _ModelType.CHAT
-
-
-_DATED_SUFFIX = re.compile(r'-\d{4}-\d{2}-\d{2}$')
-
-
-def _undated(name: str) -> str:
-    """The alias of a dated snapshot id such as ``gpt-5-2025-08-07``, or the id unchanged."""
-    return _DATED_SUFFIX.sub('', name)
 
 
 # Ids no host serves through Chat Completions or this plugin's other endpoints.

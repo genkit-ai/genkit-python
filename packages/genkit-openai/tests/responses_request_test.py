@@ -23,7 +23,7 @@ from genkit_openai import OpenAI, OpenAIConfig
 from genkit_openai._models._responses import CHAT_ONLY_FIELDS, REFUSED_CHAT_FIELDS
 from genkit_openai._models._transport import RESPONSES_ONLY_FIELDS
 from pydantic import BaseModel
-from responses_fakes import ResponsesServer, function_call, message, response
+from responses_fakes import ResponsesServer, function_call, message, reasoning, response
 
 from genkit import FinishReason, Genkit, GenkitError, Media, Message, ModelResponse, Part, Role
 
@@ -699,6 +699,83 @@ async def test_include_asks_for_logprobs_and_unstored_reasoning() -> None:
         None,
         ['message.output_text.logprobs'],
         extra_include,
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('model', 'include'),
+    [
+        ('gpt-4.1-mini', None),
+        ('gpt-4o-mini', None),
+        ('my-model-1', None),
+        ('gpt-5.4-nano', ['reasoning.encrypted_content']),
+        ('gpt-5.4-nano-2026-03-17', ['reasoning.encrypted_content']),
+        ('gpt-6-astra', ['reasoning.encrypted_content']),
+        ('o3', ['reasoning.encrypted_content']),
+        ('o3-pro', ['reasoning.encrypted_content']),
+    ],
+)
+async def test_only_reasoning_models_ask_for_encrypted_reasoning(model: str, include: list[str] | None) -> None:
+    """With store false, a model that is not a known reasoning model gets no encrypted reasoning include."""
+    server = ResponsesServer()
+
+    await server.genkit().generate(model=OpenAI.responses_model(model), prompt='hi')
+
+    assert server.bodies[0].get('include') == include
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('key', ['version', 'model'])
+async def test_encrypted_reasoning_follows_the_model_sent(key: str) -> None:
+    """The model sent in the body, not the action's, decides the include."""
+    server = ResponsesServer()
+    ai = server.genkit()
+
+    await ai.generate(model=OpenAI.responses_model('gpt-4.1-mini'), prompt='hi', config={key: 'gpt-5.4-nano'})
+    await ai.generate(model=OpenAI.responses_model('gpt-5.4-nano'), prompt='hi', config={key: 'gpt-4.1-mini'})
+
+    assert [(b['model'], b.get('include')) for b in server.bodies] == [
+        ('gpt-5.4-nano', ['reasoning.encrypted_content']),
+        ('gpt-4.1-mini', None),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_non_reasoning_model_keeps_the_callers_include() -> None:
+    """A caller include still goes out on a model that gets no encrypted reasoning."""
+    server = ResponsesServer()
+
+    await server.genkit().generate(
+        model=OpenAI.responses_model('gpt-4.1-mini'),
+        prompt='hi',
+        config={'extra': {'include': ['message.output_text.logprobs']}},
+    )
+
+    assert server.bodies[0]['include'] == ['message.output_text.logprobs']
+
+
+@pytest.mark.asyncio
+async def test_reasoning_without_encrypted_content_is_dropped_on_the_next_turn() -> None:
+    """Reasoning without encrypted content, from a model that gets no include, is dropped on the next turn."""
+    server = ResponsesServer(response([reasoning('Thinking.', encrypted=None), message('Pho.')]))
+    ai = server.genkit()
+    model = OpenAI.responses_model('gpt-4.1-mini')
+
+    first = await ai.generate(model=model, prompt='hi')
+    follow_up = Message(role=Role.USER, content=[Part.from_text('more')])
+    await ai.generate(model=model, messages=[*first.messages, follow_up])
+
+    assert 'include' not in server.bodies[0]
+    assert server.bodies[1]['input'] == [
+        {'role': 'user', 'content': [{'type': 'input_text', 'text': 'hi'}]},
+        {
+            'type': 'message',
+            'status': 'completed',
+            'role': 'assistant',
+            'content': [{'type': 'output_text', 'logprobs': [], 'text': 'Pho.', 'annotations': []}],
+        },
+        {'role': 'user', 'content': [{'type': 'input_text', 'text': 'more'}]},
     ]
 
 

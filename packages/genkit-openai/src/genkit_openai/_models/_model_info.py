@@ -17,7 +17,7 @@
 
 """OpenAI Compatible Models for Genkit."""
 
-from typing import Literal, TypeAlias
+from typing import Final, Literal, TypeAlias
 
 from genkit.model import ConstrainedSupport, ModelInfo, ModelStage, ModelSupports
 
@@ -169,6 +169,33 @@ SUPPORTED_OPENAI_MODELS: dict[KnownGpt, ModelInfo] = {
     'gpt-5.5-pro': _info('gpt-5.5-pro', RESPONSES_ONLY_MODEL_SUPPORTS),
     'gpt-5.3-codex': _info('gpt-5.3-codex', RESPONSES_ONLY_MODEL_SUPPORTS, deprecated=True),
 }
+
+# Catalog ids that emit reasoning items. Non-reasoning models reject the
+# reasoning.encrypted_content include.
+REASONING_MODELS: Final[frozenset[KnownGpt]] = frozenset({
+    'o3',
+    'gpt-5',
+    'gpt-5-mini',
+    'gpt-5-nano',
+    'gpt-5.1',
+    'gpt-5.2',
+    'gpt-5.4',
+    'gpt-5.4-mini',
+    'gpt-5.4-nano',
+    'gpt-5.5',
+    'gpt-5.6-sol',
+    'gpt-5.6-terra',
+    'gpt-5.6-luna',
+    'gpt-6-astra',
+    'gpt-6-sol',
+    'gpt-6-luna',
+    'gpt-6.1-sol',
+    'gpt-6.1-terra',
+    'gpt-5.2-pro',
+    'gpt-5.4-pro',
+    'gpt-5.5-pro',
+    'gpt-5.3-codex',
+})
 
 SUPPORTED_EMBEDDING_MODELS: dict[str, dict] = {
     'text-embedding-3-small': {

@@ -63,11 +63,6 @@ def map_part(part: object) -> dict[str, Any]:
     content is JSON, so nothing is silently dropped from captured
     content.
     """
-    if not isinstance(part, (BaseModel, Mapping)):
-        return {
-            'type': 'text',
-            'content': part if isinstance(part, str) else json.dumps(part, default=str),
-        }
     payload = part_json(part)
 
     text = payload.get('text')
@@ -91,22 +86,9 @@ def map_part(part: object) -> dict[str, Any]:
 
     tool_response = payload.get('toolResponse')
     if isinstance(tool_response, Mapping):
-        output = tool_response.get('output')
-        raw_content = tool_response.get('content')
-        mapped_content = (
-            [map_part(item) for item in raw_content]
-            if isinstance(raw_content, Sequence) and not isinstance(raw_content, (str, bytes)) and raw_content
-            else None
-        )
-        if mapped_content is not None and output is None:
-            response_value: Any = mapped_content
-        elif mapped_content is not None:
-            response_value = {'output': output, 'content': mapped_content}
-        else:
-            response_value = output
         mapped = {
             'type': 'tool_call_response',
-            'response': response_value,
+            'response': tool_response.get('output'),
         }
         if tool_response.get('ref') is not None:
             mapped['id'] = tool_response['ref']
@@ -127,7 +109,7 @@ def map_part(part: object) -> dict[str, Any]:
             mapped['content_type'] = media['contentType']
         return mapped
 
-    return {'type': 'text', 'content': json.dumps(payload, default=str)}
+    return {'type': 'text', 'content': json.dumps(payload)}
 
 
 def is_tool_request_part(part: object) -> bool:

@@ -22,7 +22,7 @@ from typing import Any
 import httpx
 import pytest
 from genkit_openai import OpenAI
-from genkit_openai._models._responses_items import CALLER_ACTION_ITEM_TYPES, input_from_messages, parts_from_output
+from genkit_openai._models._responses_items import input_from_messages, parts_from_output
 from responses_fakes import ResponsesServer, function_call, message, reasoning, response
 from structlog.testing import capture_logs
 
@@ -443,7 +443,17 @@ async def test_empty_completed_response_is_internal() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('item_type', sorted(CALLER_ACTION_ITEM_TYPES))
+@pytest.mark.parametrize(
+    'item_type',
+    [
+        'computer_call',
+        'local_shell_call',
+        'shell_call',
+        'apply_patch_call',
+        'mcp_approval_request',
+        'custom_tool_call',
+    ],
+)
 async def test_caller_action_items_are_unimplemented(item_type: str) -> None:
     """Items that ask the caller to act fail by name instead of being dropped."""
     server = ResponsesServer(response([{'id': 'x_1', 'type': item_type}]))

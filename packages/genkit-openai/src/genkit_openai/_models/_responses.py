@@ -275,11 +275,6 @@ class OpenAIResponsesModel:
 
         messages = request.messages
         previous_response_id: str | None = None
-        if config.previous_response_id is not None and config.store is False:
-            raise GenkitError(
-                status='INVALID_ARGUMENT',
-                message='previous_response_id needs a stored response to chain to; leave store unset or set it true.',
-            )
         chained_after = -1
         if config.previous_response_id is not None:
             point = chain_point(messages, config.previous_response_id)

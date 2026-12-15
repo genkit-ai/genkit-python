@@ -347,7 +347,6 @@ def test_every_config_field_has_a_responses_rule() -> None:
         {'extra': {'reasoning': ['ab']}},
         {'extra': {'text': 'low'}},
         {'extra': {'include': 'reasoning.encrypted_content'}},
-        {'previousResponseId': 'resp_1', 'store': False},
     ],
 )
 async def test_rejected_config(config: dict[str, Any]) -> None:
@@ -724,6 +723,53 @@ async def test_previous_response_id_threading() -> None:
     assert body['store'] is True
     assert body['instructions'] == 'Be brief.'
     assert body['input'] == [{'role': 'user', 'content': [{'type': 'input_text', 'text': 'three'}]}]
+
+
+@pytest.mark.asyncio
+async def test_previous_response_id_with_store_false_chains_without_storing() -> None:
+    """An explicit store false still chains; it only keeps the new response off the server."""
+    server = ResponsesServer()
+
+    await server.genkit().generate(model=MODEL, prompt='hi', config={'previousResponseId': 'resp_1', 'store': False})
+
+    body = server.bodies[0]
+    assert body['previous_response_id'] == 'resp_1'
+    assert body['store'] is False
+
+
+@pytest.mark.asyncio
+async def test_the_turn_after_a_store_false_turn_chains_on_the_stored_response() -> None:
+    """The unstored response is not a chain point, so the next turn chains on the stored one and replays it."""
+    server = ResponsesServer(
+        response([message('Pho is in stock.', item_id='msg_2')], response_id='resp_2', previous_response_id='resp_1'),
+        response([message('Bun too.', item_id='msg_3')], response_id='resp_3', previous_response_id='resp_1'),
+    )
+    ai = server.genkit()
+    history = [Message(role=Role.USER, content=[Part.from_text('one')]), _turn('1', 'resp_1')]
+
+    unstored = await ai.generate(
+        model=MODEL, messages=history, prompt='pho?', config={'previousResponseId': 'resp_1', 'store': False}
+    )
+    await ai.generate(model=MODEL, messages=unstored.messages, prompt='bun?', config={'previousResponseId': 'resp_1'})
+
+    assert unstored.message is not None
+    assert unstored.message.metadata == {
+        'openai': {'responseId': 'resp_2', 'stored': False, 'previousResponseId': 'resp_1'}
+    }
+    body = server.bodies[1]
+    assert body['previous_response_id'] == 'resp_1'
+    assert body['store'] is True
+    assert body['input'] == [
+        {'role': 'user', 'content': [{'type': 'input_text', 'text': 'pho?'}]},
+        {
+            'id': 'msg_2',
+            'type': 'message',
+            'status': 'completed',
+            'role': 'assistant',
+            'content': [{'type': 'output_text', 'text': 'Pho is in stock.', 'annotations': [], 'logprobs': []}],
+        },
+        {'role': 'user', 'content': [{'type': 'input_text', 'text': 'bun?'}]},
+    ]
 
 
 @pytest.mark.asyncio

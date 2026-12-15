@@ -52,7 +52,7 @@ def tool1(registry: Registry) -> Action:
 
     return registry.register_action(
         name='tool1',
-        kind=ActionKind.TOOL,
+        kind=ActionKind.TOOL_V2,
         fn=tool1_fn,
         metadata={'name': 'tool1'},
     )
@@ -65,7 +65,7 @@ def tool2(registry: Registry) -> Action:
 
     return registry.register_action(
         name='tool2',
-        kind=ActionKind.TOOL,
+        kind=ActionKind.TOOL_V2,
         fn=tool2_fn,
         metadata={'name': 'tool2'},
     )
@@ -78,7 +78,7 @@ def other_tool(registry: Registry) -> Action:
 
     return registry.register_action(
         name='other-tool',
-        kind=ActionKind.TOOL,
+        kind=ActionKind.TOOL_V2,
         fn=other_tool_fn,
         metadata={'name': 'other-tool'},
     )
@@ -531,7 +531,7 @@ async def test_list_action_metadata_by_key_raises_on_missing_name(registry: Regi
 
     nameless_action = registry.register_action(
         name='nameless',
-        kind=ActionKind.TOOL,
+        kind=ActionKind.TOOL_V2,
         fn=nameless_fn,
         metadata={},
     )

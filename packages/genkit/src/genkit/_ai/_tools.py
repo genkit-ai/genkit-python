@@ -42,7 +42,6 @@ from genkit._core._model import (
 )
 from genkit._core._registry import Registry
 from genkit._core._tool import (
-    ORIGINAL_OUTPUT_SCHEMA_KEY as ORIGINAL_OUTPUT_SCHEMA_KEY,
     DefaultedTool,
     Tool as _Tool,
     ToolContext as ToolContext,
@@ -265,7 +264,7 @@ def _define_tool(
     *,
     input_schema: type[BaseModel] | dict[str, object] | None = None,
 ) -> _Tool[Any, Any, Any]:
-    """Build a tool and register it (``/tool/<name>`` and its ``/tool.v2/<name>`` envelope).
+    """Build a tool and register it under ``/tool.v2/<name>``.
 
     The return annotation is what the model binds. ``input_schema=`` is for
     cases like define_interrupt where the handler signature cannot express
@@ -273,7 +272,7 @@ def _define_tool(
     """
     # A defaulted input builds a DefaultedTool, so isinstance agrees with
     # what define_tool's overloads promise.
-    cls = DefaultedTool if input_has_default(func, ActionKind.TOOL) else _Tool
+    cls = DefaultedTool if input_has_default(func, ActionKind.TOOL_V2) else _Tool
     built: _Tool[Any, Any, Any] = cls(func, name=name, description=description, input_schema=input_schema)
     registry.register_action_from_instance(built)
     return built
@@ -409,12 +408,13 @@ def define_tool(
     *,
     input_schema: type[BaseModel] | dict[str, object] | None = None,
 ) -> _Tool[Any, Any, Any]:
-    """Register a function as a tool.
+    """Register a function as a single ``/tool.v2/<name>`` action (``ActionKind.TOOL_V2``).
 
-    The model sees the handler's return annotation as ``outputSchema``.
-    ``await tool(x)`` returns what the function returned. The registry also
-    stores ``/tool.v2/<name>``, which returns the ``MultipartToolResponse``
-    envelope; that's the one the Dev UI runs.
+    The model and manifest see the handler's declared return annotation as
+    ``outputSchema``. Calling ``await tool(x)`` directly returns what the
+    handler returns (``T`` for plain ``-> T`` handlers, ``MultipartToolResponse[T]``
+    for multipart handlers). Calling ``await tool.run(x)`` always returns
+    ``ActionResponse[MultipartToolResponse]`` carrying the wire envelope.
 
     Args:
         registry: The registry to register the tool in.

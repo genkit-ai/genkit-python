@@ -60,6 +60,16 @@ GPT_SEARCH_MODEL_SUPPORTS = ModelSupports(
     constrained=ConstrainedSupport.ALL,
 )
 
+# Chat Completions has no function tools for gpt-6-astra and gpt-6.1-sol; they need Responses.
+GPT_6_NO_TOOLS_MODEL_SUPPORTS = ModelSupports(
+    multiturn=True,
+    media=True,
+    tools=False,
+    system_role=True,
+    output=['json', 'text'],
+    constrained=ConstrainedSupport.ALL,
+)
+
 # Quote autocomplete needs a Literal. The catalog below is what you edit when
 # a chat model ships; a test requires these members and the dict keys to be the
 # same set, and the dict is typed so a new key that is not in the Literal
@@ -138,11 +148,10 @@ SUPPORTED_OPENAI_MODELS: dict[KnownGpt, ModelInfo] = {
     'gpt-5-search-api': _info('gpt-5-search-api', GPT_SEARCH_MODEL_SUPPORTS),
     'chat-latest': _info('chat-latest', MULTIMODAL_MODEL_SUPPORTS),
     # --- GPT-6 ---
-    # gpt-6-astra and gpt-6.1-sol take function tools on Responses only; the chat path refuses them.
-    'gpt-6-astra': _info('gpt-6-astra', GPT_REASONING_MODEL_SUPPORTS),
+    'gpt-6-astra': _info('gpt-6-astra', GPT_6_NO_TOOLS_MODEL_SUPPORTS),
     'gpt-6-sol': _info('gpt-6-sol', GPT_REASONING_MODEL_SUPPORTS),
     'gpt-6-luna': _info('gpt-6-luna', GPT_REASONING_MODEL_SUPPORTS),
-    'gpt-6.1-sol': _info('gpt-6.1-sol', GPT_REASONING_MODEL_SUPPORTS),
+    'gpt-6.1-sol': _info('gpt-6.1-sol', GPT_6_NO_TOOLS_MODEL_SUPPORTS),
     'gpt-6.1-terra': _info('gpt-6.1-terra', GPT_REASONING_MODEL_SUPPORTS),
     # --- Responses API only (gpt-5.3-codex: shutdown 2027-04-01) ---
     'gpt-5.2-pro': _info('gpt-5.2-pro', GPT_REASONING_MODEL_SUPPORTS),

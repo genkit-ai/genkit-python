@@ -63,14 +63,14 @@ def test_curated_lists_are_consistent() -> None:
 
 
 def test_catalog_agrees_with_curated_lists() -> None:
-    """Catalog ids that route to Responses are curated, and no-tools catalog ids advertise the Responses tools."""
+    """Catalog ids that route to Responses are curated, and no-tools catalog ids advertise no tools."""
     for name in SUPPORTED_OPENAI_MODELS:
         if is_responses_only(name):
             assert name in RESPONSES_ONLY_MODELS
     for name in set(CHAT_COMPLETIONS_NO_TOOLS_MODELS) & set(SUPPORTED_OPENAI_MODELS):
         supports = SUPPORTED_OPENAI_MODELS[cast(KnownGpt, name)].supports
         assert supports is not None
-        assert supports.tools is True
+        assert supports.tools is False
 
 
 @pytest.mark.parametrize('model', [*RESPONSES_ONLY_MODELS, 'o3-pro-2025-06-10', 'gpt-5-pro-preview'])

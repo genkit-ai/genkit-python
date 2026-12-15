@@ -13,13 +13,12 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime
 
 import pytest
-from pydantic import BaseModel, ConfigDict, TypeAdapter
+from pydantic import BaseModel, ConfigDict
 from pydantic.alias_generators import to_camel
 
 from genkit import Genkit, Message, ModelResponse, Part
 from genkit._ai._generate import CallScope, generate_action, to_tool_definition
 from genkit._ai._tools import (
-    ORIGINAL_OUTPUT_SCHEMA_KEY,
     MultipartToolResponse,
     as_multipart_tool_response,
     envelope_output_type,
@@ -33,7 +32,6 @@ from genkit._core._tool import Tool
 from genkit._core._typing import (
     FinishReason,
     MiddlewareRef,
-    MultipartToolResponse as MultipartToolResponseData,
 )
 from genkit.middleware import Middleware, MiddlewareContext, ToolHookParams
 from genkit.plugin_api import ActionKind
@@ -45,13 +43,6 @@ def _png() -> Part:
 
 
 WIRE_PNG = {'media': {'contentType': 'image/png', 'url': 'data:image/png;base64,abc'}}
-
-
-def _wire(tool: Tool) -> Action:
-    """The ``tool.v2`` envelope action the Dev UI runs for this tool."""
-    wire = tool.wire_action
-    assert wire is not None
-    return wire
 
 
 def test_response_text_part_is_live() -> None:
@@ -137,26 +128,19 @@ def test_returning_unserializable_part_data_is_invalid_argument_naming_the_tool(
     assert 'content' in ei.value.message
 
 
-def test_define_tool_stamps_envelope_and_declared_schema() -> None:
-    """The tool advertises its return type; its tool.v2 action (Dev UI) advertises the envelope."""
+def test_define_tool_registers_single_tool_v2_with_declared_schema() -> None:
+    """The tool registers as a single tool.v2 action whose output_schema is its declared return type."""
     ai = Genkit()
 
     @ai.tool(name='weather')
     async def weather(city: str) -> str:
         return f'Sunny in {city}'
 
-    envelope = TypeAdapter(MultipartToolResponseData).json_schema()
-    assert weather.kind == ActionKind.TOOL
-    assert create_action_key(weather.kind, weather.name) == '/tool/weather'
+    assert weather.kind == ActionKind.TOOL_V2
+    assert create_action_key(weather.kind, weather.name) == '/tool.v2/weather'
     assert weather.output_schema == {'type': 'string'}
-    assert weather.metadata[ORIGINAL_OUTPUT_SCHEMA_KEY] == {'type': 'string'}
-
-    wire = _wire(weather)
-    assert wire.kind == ActionKind.TOOL_V2
-    assert create_action_key(wire.kind, wire.name) == '/tool.v2/weather'
-    assert wire.input_schema == weather.input_schema
-    assert wire.output_schema == envelope
-    assert wire.metadata[ORIGINAL_OUTPUT_SCHEMA_KEY] == {'type': 'string'}
+    assert weather.metadata['outputSchema'] == {'type': 'string'}
+    assert 'originalOutputSchema' not in weather.metadata
 
 
 def test_bare_envelope_annotation_has_no_inner_schema() -> None:
@@ -166,18 +150,14 @@ def test_bare_envelope_annotation_has_no_inner_schema() -> None:
     async def shot() -> MultipartToolResponse:
         return MultipartToolResponse(output={'ok': True})
 
-    envelope = TypeAdapter(MultipartToolResponseData).json_schema()
-    assert shot.output_schema == TypeAdapter(MultipartToolResponse).json_schema()
-    assert shot.metadata['outputSchema'] == shot.output_schema
-    assert shot.model_output_schema is None
-    assert _wire(shot).output_schema == envelope
-    assert _wire(shot).metadata[ORIGINAL_OUTPUT_SCHEMA_KEY] is None
-    assert shot.metadata[ORIGINAL_OUTPUT_SCHEMA_KEY] is None
+    assert shot.output_schema is None
+    assert shot.metadata.get('outputSchema') is None
+    assert 'originalOutputSchema' not in shot.metadata
     assert shot.definition().output_schema is None
 
 
-def test_model_output_schema_leaves_action_output_schema_intact() -> None:
-    """Setting ``model_output_schema`` updates model binding without altering ``output_schema``."""
+def test_output_schema_reflects_declared_schema_and_override() -> None:
+    """``output_schema`` holds the declared schema directly and can be overridden (e.g. MCP tools)."""
     ai = Genkit()
 
     @ai.tool(name='typed_shot')
@@ -186,52 +166,41 @@ def test_model_output_schema_leaves_action_output_schema_intact() -> None:
             output=CamelOut(content_type='image/png', taken_at=datetime(2026, 8, 25, 12, 0)),
         )
 
-    typed_envelope = TypeAdapter(MultipartToolResponse[CamelOut]).json_schema()
     camel_schema = to_json_schema(CamelOut)
-    assert typed_shot.output_schema == typed_envelope
-    assert typed_shot.model_output_schema == camel_schema
+    assert typed_shot.output_schema == camel_schema
+    assert typed_shot.metadata['outputSchema'] == camel_schema
     assert typed_shot.definition().output_schema == camel_schema
 
     @ai.tool(name='mcp_like')
     async def mcp_like() -> MultipartToolResponse:
         return MultipartToolResponse(output={'temperature_c': 21.5})
 
-    bare_envelope = TypeAdapter(MultipartToolResponse).json_schema()
     declared: dict[str, object] = {
         'type': 'object',
         'properties': {'temperature_c': {'type': 'number'}},
         'required': ['temperature_c'],
     }
-    mcp_like.model_output_schema = declared
-    assert mcp_like.output_schema == bare_envelope
-    assert mcp_like.metadata['outputSchema'] == bare_envelope
-    assert mcp_like.model_output_schema == declared
+    assert mcp_like.output_schema is None
+    mcp_like.output_schema = declared
+    assert mcp_like.output_schema == declared
+    assert mcp_like.metadata['outputSchema'] == declared
     assert mcp_like.definition().output_schema == declared
-    assert _wire(mcp_like).metadata[ORIGINAL_OUTPUT_SCHEMA_KEY] == declared
 
-    # Clearing model_output_schema to None keeps the /tool/ action's outputSchema metadata intact.
-    mcp_like.model_output_schema = None
-    assert mcp_like.output_schema == bare_envelope
-    assert mcp_like.metadata['outputSchema'] == bare_envelope
-    assert mcp_like.model_output_schema is None
+    mcp_like.output_schema = None
+    assert mcp_like.output_schema is None
+    assert mcp_like.metadata.get('outputSchema') is None
     assert mcp_like.definition().output_schema is None
-    assert _wire(mcp_like).metadata[ORIGINAL_OUTPUT_SCHEMA_KEY] is None
 
     async def echo_fn(x: str) -> str:
         return x
 
-    raw_handle = Tool.from_action(Action(name='echo', kind=ActionKind.TOOL, fn=echo_fn))
+    raw_handle = Tool.from_action(Action(name='echo', kind=ActionKind.TOOL_V2, fn=echo_fn))
     assert raw_handle.output_schema == {'type': 'string'}
-    assert raw_handle.model_output_schema == {'type': 'string'}
-    raw_handle.model_output_schema = None
-    assert raw_handle.output_schema == {'type': 'string'}
-    assert raw_handle.metadata['outputSchema'] == {'type': 'string'}
-    assert raw_handle.model_output_schema is None
-    assert raw_handle.definition().output_schema is None
+    assert raw_handle.definition().output_schema == {'type': 'string'}
 
 
-def test_to_tool_definition_sends_original_schema_not_envelope() -> None:
-    """The model sees originalOutputSchema. Dev UI / run still see the envelope."""
+def test_to_tool_definition_uses_declared_output_schema() -> None:
+    """The model and action manifest both see the declared output schema directly."""
     ai = Genkit()
 
     @ai.tool(name='weather')
@@ -240,7 +209,7 @@ def test_to_tool_definition_sends_original_schema_not_envelope() -> None:
 
     defined = to_tool_definition(weather)
     assert defined.output_schema == {'type': 'string'}
-    assert _wire(weather).output_schema == TypeAdapter(MultipartToolResponseData).json_schema()
+    assert weather.output_schema == {'type': 'string'}
 
     @ai.tool(name='shot')
     async def shot() -> MultipartToolResponse:
@@ -251,8 +220,7 @@ def test_to_tool_definition_sends_original_schema_not_envelope() -> None:
     async def echo_fn(x: str) -> str:
         return x
 
-    raw = Action(name='echo', kind=ActionKind.TOOL, fn=echo_fn, metadata={'name': 'echo'})
-    assert ORIGINAL_OUTPUT_SCHEMA_KEY not in (raw.metadata or {})
+    raw = Action(name='echo', kind=ActionKind.TOOL_V2, fn=echo_fn, metadata={'name': 'echo'})
     assert to_tool_definition(raw).output_schema == {'type': 'string'}
 
 
@@ -264,8 +232,15 @@ async def test_pydantic_return_dumps_json_aliases() -> None:
     async def shot() -> CamelOut:
         return CamelOut(content_type='image/png', taken_at=datetime(2026, 8, 25, 12, 0))
 
-    out = (await _wire(shot).run()).response
-    assert out.output == {'contentType': 'image/png', 'takenAt': '2026-08-25T12:00:00'}
+    out = (await shot.run()).response
+    assert isinstance(out.output, CamelOut)
+    assert out.model_dump(by_alias=True, exclude_none=True, mode='json') == {
+        'output': {'contentType': 'image/png', 'takenAt': '2026-08-25T12:00:00'},
+    }
+    assert as_multipart_tool_response(out, tool_name='shot').output == {
+        'contentType': 'image/png',
+        'takenAt': '2026-08-25T12:00:00',
+    }
 
 
 @pytest.mark.asyncio
@@ -276,8 +251,9 @@ async def test_response_metadata_datetime_is_json() -> None:
     async def shot() -> MultipartToolResponse:
         return MultipartToolResponse(output={'ok': True}, metadata={'when': datetime(2026, 8, 25, 12, 0)})
 
-    out = (await _wire(shot).run()).response
-    assert out.metadata == {'when': '2026-08-25T12:00:00'}
+    out = (await shot.run()).response
+    assert out.model_dump(by_alias=True, exclude_none=True, mode='json')['metadata'] == {'when': '2026-08-25T12:00:00'}
+    assert as_multipart_tool_response(out, tool_name='shot').metadata == {'when': '2026-08-25T12:00:00'}
 
 
 @pytest.mark.asyncio
@@ -291,9 +267,14 @@ async def test_response_pydantic_output_plus_media() -> None:
             content=[_png()],
         )
 
-    out = (await _wire(shot).run()).response
-    assert out.output == {'contentType': 'image/png', 'takenAt': '2026-08-25T12:00:00'}
-    assert parts_to_wire(out.content) == [WIRE_PNG]
+    out = (await shot.run()).response
+    assert out.model_dump(by_alias=True, exclude_none=True, mode='json') == {
+        'output': {'contentType': 'image/png', 'takenAt': '2026-08-25T12:00:00'},
+        'content': [WIRE_PNG],
+    }
+    wire = as_multipart_tool_response(out, tool_name='shot')
+    assert wire.output == {'contentType': 'image/png', 'takenAt': '2026-08-25T12:00:00'}
+    assert parts_to_wire(wire.content) == [WIRE_PNG]
 
 
 @pytest.mark.asyncio
@@ -412,20 +393,23 @@ async def test_unserializable_tool_output_is_invalid_argument() -> None:
 
 
 @pytest.mark.asyncio
-async def test_tool_registers_under_tool_and_tool_v2() -> None:
-    """``@ai.tool`` stores the tool at /tool/<name> and its envelope action at /tool.v2/<name>."""
+async def test_tool_registers_only_under_tool_v2() -> None:
+    """``@ai.tool`` stores a single action at /tool.v2/<name> and does not register /tool/<name>."""
     ai = Genkit()
 
     @ai.tool(name='weather')
     async def weather(city: str) -> str:
         return f'Sunny in {city}'
 
-    assert parse_action_key('/tool/weather') == (ActionKind.TOOL, 'weather')
     assert parse_action_key('/tool.v2/weather') == (ActionKind.TOOL_V2, 'weather')
+    with pytest.raises(ValueError, match='Invalid action kind: `tool`'):
+        parse_action_key('/tool/weather')
 
-    assert await ai._registry.resolve_action(ActionKind.TOOL, 'weather') is weather
-    assert await ai._registry.resolve_action_by_key('/tool/weather') is weather
-    assert await ai._registry.resolve_action_by_key('/tool.v2/weather') is _wire(weather)
+    assert await ai._registry.resolve_action(ActionKind.TOOL_V2, 'weather') is weather
+    assert await ai._registry.resolve_action_by_key('/tool.v2/weather') is weather
+    with pytest.raises(ValueError, match='Invalid action kind: `tool`'):
+        await ai._registry.resolve_action_by_key('/tool/weather')
+    assert await ai.lookup_tool('weather') is weather
 
 
 @pytest.mark.asyncio

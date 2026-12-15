@@ -258,7 +258,10 @@ class OpenAIConfig(ModelConfig):
 
         tools: Responses only. OpenAI built-in tools as raw tool objects, such
             as ``[{'type': 'web_search'}]``, sent after the Genkit tools.
-            Function tools are Genkit tools: pass them to ``generate(tools=...)``.
+            A tool the app runs (``function``, ``custom``, ``computer``,
+            ``shell``, ``apply_patch``, ...) raises: pass it to
+            ``generate(tools=...)`` as a Genkit tool. An ``mcp`` tool raises
+            unless its ``require_approval`` is ``'never'``.
             See: https://platform.openai.com/docs/guides/tools
 
         extra: Request body fields this class doesn't declare, such as a

@@ -727,7 +727,7 @@ async def test_previous_response_id_threading() -> None:
 
 @pytest.mark.asyncio
 async def test_previous_response_id_with_store_false_chains_without_storing() -> None:
-    """An explicit store false still chains; it only keeps the new response off the server."""
+    """An explicit store false still chains, and asks for encrypted reasoning so the turn can be replayed."""
     server = ResponsesServer()
 
     await server.genkit().generate(model=MODEL, prompt='hi', config={'previousResponseId': 'resp_1', 'store': False})
@@ -735,6 +735,7 @@ async def test_previous_response_id_with_store_false_chains_without_storing() ->
     body = server.bodies[0]
     assert body['previous_response_id'] == 'resp_1'
     assert body['store'] is False
+    assert body['include'] == ['reasoning.encrypted_content']
 
 
 @pytest.mark.asyncio

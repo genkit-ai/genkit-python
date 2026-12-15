@@ -250,11 +250,27 @@ class OpenAIConfig(ModelConfig):
 
         extra: Request body fields this class doesn't declare, such as a
             field a newer API version or an OpenAI-compatible server added.
-            Sent as the OpenAI SDK's ``extra_body``, which replaces a
-            top-level field of the same name, so ``extra={'temperature': 0.9}``
-            wins over ``temperature`` (and ``extra={'max_tokens': 256}`` or
-            ``extra={'max_completion_tokens': 256}`` overrides the reply-cap
-            field). Nothing inside it is checked except request-envelope keys.
+            A field Genkit builds from the request (``model``, ``stream``,
+            ``tools`` and the like) or a client setting such as ``timeout``
+            raises.
+
+            On Chat Completions it is sent as the OpenAI SDK's
+            ``extra_body``, which replaces a top-level field of the same
+            name, so ``extra={'temperature': 0.9}`` wins over
+            ``temperature`` (and ``extra={'max_tokens': 256}`` or
+            ``extra={'max_completion_tokens': 256}`` overrides the
+            reply-cap field). Nothing else inside it is checked.
+
+            On Responses, ``reasoning`` and ``text`` merge with what the
+            declared fields set, and a declared field wins on a shared key
+            (``reasoning_effort`` over ``reasoning.effort``);
+            ``text.format`` raises, since Genkit builds it from the output
+            format. ``instructions`` is appended to the system
+            instructions, and ``include`` adds to the list Genkit sends.
+            ``instructions`` must be a string, ``reasoning`` and ``text``
+            objects, and ``include`` a list, or the request raises
+            ``INVALID_ARGUMENT``; ``None`` counts as unset. Any other
+            top-level key replaces the field of the same name.
 
     Any undeclared top-level key (including ``max_tokens``,
     ``max_completion_tokens``, and ``stop``) raises, so a typo like

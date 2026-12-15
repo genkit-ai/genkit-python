@@ -401,7 +401,7 @@ async def test_tool_accepts_an_async_callable_instance() -> None:
     tool = Tool(AllergyCheck(), name='allergy_check')
     assert tool.name == 'allergy_check'
     assert tool.input_schema == {'type': 'string'}
-    assert (await tool.run('peanuts')).response == 'peanuts: nut-free'
+    assert (await tool.run('peanuts')).response.output == 'peanuts: nut-free'
 
     with pytest.raises(TypeError, match='must be async'):
         Tool(SyncCheck(), name='sync_check')  # pyright: ignore[reportCallIssue, reportArgumentType]  # pyrefly: ignore[no-matching-overload]

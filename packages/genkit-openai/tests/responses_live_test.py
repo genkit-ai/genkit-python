@@ -139,6 +139,7 @@ async def test_web_search_multi_turn(ai: Genkit, recorder: _Recorder) -> None:
         await ai.generate(
             model=OpenAI.responses_model(NANO_PHASE),
             prompt='Search the web: what is the capital of Peru?',
+            tool_choice='required',
             config=config,
         )
     )
@@ -271,6 +272,7 @@ async def test_previous_response_id_threading_with_tool_loop(ai: Genkit, recorde
                 Message(role=Role.USER, content=[Part.from_text('Weather in Paris, and my name?')]),
             ],
             tools=['get_weather'],
+            tool_choice='required',
             config={'previousResponseId': response_id, 'reasoningEffort': 'low'},
         )
     )
@@ -295,6 +297,7 @@ async def test_prompt_only_previous_response_id_tool_loop_chains_on_each_respons
             model=OpenAI.responses_model(MINI),
             prompt='Use the tool for the weather in Paris, then tell me my name.',
             tools=['get_weather'],
+            tool_choice='required',
             config={'previousResponseId': response_id, 'reasoningEffort': 'low'},
         )
     )

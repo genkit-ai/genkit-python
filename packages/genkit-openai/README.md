@@ -123,7 +123,8 @@ res = await ai.generate(
 - With `previous_response_id` and `store: False`, the request still chains,
   but OpenAI does not keep the new response, so no later request can chain on
   it. Keep `previous_response_id` on the stored response: the next turn chains
-  there and sends the unstored turn again.
+  there and sends the unstored turn again from the history in `messages`. A
+  prompt-only turn has no copy of it, so the model does not see that turn.
 - Set `store: True` for multi-turn image generation: an image from an
   unstored response is not sent back on the next turn.
 - Citations are in `part.metadata['openai']['annotations']`.

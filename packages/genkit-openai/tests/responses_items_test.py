@@ -74,7 +74,7 @@ def test_media_in_a_model_turn_is_rejected() -> None:
 
 @pytest.mark.asyncio
 async def test_response_mapping() -> None:
-    """The reply maps to parts, the responseId, usage with reasoning and cached tokens, and raw as sent."""
+    """The reply maps to parts, the responseId, token usage with reasoning and cached tokens, and raw as sent."""
     reply = response(
         [reasoning('Thinking about pho.', 'Checking stock.'), message('Pho', 'is in stock.')],
         usage={
@@ -95,7 +95,9 @@ async def test_response_mapping() -> None:
     assert [p.reasoning for p in result.message.content[:2]] == ['Thinking about pho.', 'Checking stock.']
     assert result.text == 'Phois in stock.'
     assert result.usage is not None
-    assert (result.usage.thoughts_tokens, result.usage.cached_content_tokens) == (8, 4)
+    usage = result.usage
+    assert (usage.input_tokens, usage.output_tokens, usage.total_tokens) == (10, 20, 30)
+    assert (usage.thoughts_tokens, usage.cached_content_tokens) == (8, 4)
     assert result.raw == reply
 
 

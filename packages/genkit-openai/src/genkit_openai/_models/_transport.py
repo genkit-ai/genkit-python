@@ -70,8 +70,12 @@ def resolve_transport(
     return 'responses' if on_openai and is_responses_only(model) else 'chat_completions'
 
 
-def check_chat_completions_config(config: OpenAIConfig) -> None:
-    """Raise INVALID_ARGUMENT when a Chat Completions request carries a Responses-only setting."""
+def check_chat_completions_config(config: OpenAIConfig, *, offers_responses: bool) -> None:
+    """Raise INVALID_ARGUMENT when a Chat Completions request carries a Responses-only setting.
+
+    ``offers_responses`` says whether the plugin can send the request over the
+    Responses API instead; only then does the error point at ``transport='responses'``.
+    """
     if config.transport == 'responses':
         raise GenkitError(
             status='INVALID_ARGUMENT',
@@ -80,9 +84,10 @@ def check_chat_completions_config(config: OpenAIConfig) -> None:
     set_fields = [name for name in RESPONSES_ONLY_FIELDS if getattr(config, name) is not None]
     if set_fields:
         names = ', '.join(cast(str, OpenAIConfig.model_fields[name].alias) for name in set_fields)
+        needs = "transport='responses'" if offers_responses else 'the Responses API, which only OpenAI() serves'
         raise GenkitError(
             status='INVALID_ARGUMENT',
-            message=f"{names} needs transport='responses'; this request uses Chat Completions",
+            message=f'{names} needs {needs}; this request uses Chat Completions',
         )
 
 

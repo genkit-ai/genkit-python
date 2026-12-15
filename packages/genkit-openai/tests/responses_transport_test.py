@@ -174,7 +174,7 @@ async def test_chat_rejects_responses_only_fields(config: dict[str, Any]) -> Non
 
     response = await ai.generate(model='openai/gpt-5.5', prompt='hi', config=config)
 
-    assert next(iter(config)) in _failed(response, 'INVALID_ARGUMENT')
+    assert f"{next(iter(config))} needs transport='responses'" in _failed(response, 'INVALID_ARGUMENT')
     assert server.requests == []
 
 
@@ -325,6 +325,27 @@ async def test_compatible_and_mistral_reject_responses_transport() -> None:
     for model in ('local/llama', 'mistral/mistral-small-latest'):
         response = await ai.generate(model=model, prompt='hi', config={'transport': 'responses'})
         assert 'only by OpenAI()' in _failed(response, 'INVALID_ARGUMENT')
+    assert requests == []
+
+
+@pytest.mark.asyncio
+async def test_compatible_and_mistral_refuse_responses_fields_without_a_transport_hint() -> None:
+    """Chat-only plugins name the field and don't suggest a transport they can't serve."""
+    requests: list[httpx.Request] = []
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(lambda r: requests.append(r) or httpx.Response(500)))
+    options = {'http_client': http_client, 'max_retries': 0}
+    ai = Genkit(
+        plugins=[
+            OpenAICompatible(name='local', base_url='http://localhost:1/v1', client_options=options),
+            Mistral(api_key='test-key', client_options=options),
+        ]
+    )
+
+    for model in ('local/llama', 'mistral/mistral-small-latest'):
+        response = await ai.generate(model=model, prompt='hi', config={'reasoningSummary': 'auto'})
+        message = _failed(response, 'INVALID_ARGUMENT')
+        assert 'reasoningSummary needs the Responses API, which only OpenAI() serves' in message
+        assert 'transport=' not in message
     assert requests == []
 
 

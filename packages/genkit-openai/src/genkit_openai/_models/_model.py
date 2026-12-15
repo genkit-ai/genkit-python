@@ -462,6 +462,7 @@ class OpenAIModel:
         supports: ModelSupports | None = None,
         mistral: bool | None = None,
         object_schema_root: bool = False,
+        offers_responses: bool = False,
     ) -> None:
         """Initializes the OpenAIModel instance with the specified model and OpenAI client parameters.
 
@@ -478,12 +479,16 @@ class OpenAIModel:
                 format only with an object root (OpenAI). Any other output
                 schema is sent as the ``value`` property of an object, and
                 the reply is unwrapped.
+            offers_responses: The plugin can send this model's requests over
+                the Responses API, so the error for a Responses-only setting
+                points at ``transport='responses'``.
         """
         self._model = model
         self._openai_client = client
         self._supports = supports
         self._mistral = is_mistral(client) if mistral is None else mistral
         self._object_schema_root = object_schema_root
+        self._offers_responses = offers_responses
 
     @property
     def name(self) -> str:
@@ -716,7 +721,7 @@ class OpenAIModel:
             config = (
                 request.config if isinstance(request.config, OpenAIConfig) else self._normalize_config(request.config)
             )
-            check_chat_completions_config(config)
+            check_chat_completions_config(config, offers_responses=self._offers_responses)
             top_k = config.top_k
             if config.reasoning_effort == ReasoningEffort.MAX and not self._mistral:
                 raise GenkitError(

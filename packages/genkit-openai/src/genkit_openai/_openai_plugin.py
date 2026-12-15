@@ -875,6 +875,7 @@ class OpenAI(Plugin):
                     mistral=self._uses_mistral_names(client),
                     # Only OpenAI requires an object root.
                     object_schema_root=not self._uses_mistral_names(client),
+                    offers_responses=not self._uses_mistral_names(client),
                 )
             )
             return await openai_model.generate(request, ctx)

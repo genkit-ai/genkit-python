@@ -439,6 +439,29 @@ async def test_required_tool_choice_relaxes_after_a_tool_response() -> None:
     assert second[2] == {'type': 'function_call_output', 'call_id': 'call_1', 'output': 'pho: in stock'}
 
 
+@pytest.mark.asyncio
+async def test_a_tool_that_returns_an_object_sends_json_output() -> None:
+    """A tool output that is not a string goes back as JSON text, with non-ASCII kept as is."""
+    server = ResponsesServer(
+        response([function_call('check_stock', {'input': 'phở'})]),
+        response([message('The phở is in stock.')]),
+    )
+    ai = server.genkit()
+
+    @ai.tool()
+    async def check_stock(dish: str) -> dict[str, Any]:
+        """Check the stock of a dish."""
+        return {'dish': dish, 'in_stock': True}
+
+    await ai.generate(model=MODEL, prompt='Is the phở in stock?', tools=['check_stock'])
+
+    assert server.bodies[1]['input'][2] == {
+        'type': 'function_call_output',
+        'call_id': 'call_1',
+        'output': '{"dish": "phở", "in_stock": true}',
+    }
+
+
 class Dish(BaseModel):
     """A menu dish."""
 

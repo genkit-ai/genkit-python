@@ -276,6 +276,48 @@ async def test_arguments_sent_only_when_the_call_is_done_still_stream(
 
 
 @pytest.mark.asyncio
+async def test_fragments_of_two_calls_go_to_the_call_at_their_output_index() -> None:
+    """Interleaved fragments stream under their own call; a held scalar-input call is sent after the terminal event."""
+    thinking = reasoning('Choosing the dishes.')
+    order = function_call('place_order', {'dish': 'pho'}, call_id='call_1', item_id='fc_1')
+    lookup = function_call('lookup_menu', {'input': 'laksa'}, call_id='call_2', item_id='fc_2')
+    events = [
+        {'type': 'response.output_item.added', 'output_index': 0, 'item': {**thinking, 'summary': []}},
+        {'type': 'response.output_item.done', 'output_index': 0, 'item': thinking},
+        {'type': 'response.output_item.added', 'output_index': 1, 'item': {**order, 'arguments': ''}},
+        {'type': 'response.output_item.added', 'output_index': 2, 'item': {**lookup, 'arguments': ''}},
+        _delta('response.function_call_arguments.delta', '{"dish": ', 1),
+        _delta('response.function_call_arguments.delta', '{"input": "laksa"}', 2),
+        _delta('response.function_call_arguments.delta', '"pho"}', 1),
+        {'type': 'response.output_item.done', 'output_index': 1, 'item': order},
+        {'type': 'response.output_item.done', 'output_index': 2, 'item': lookup},
+        _completed(response([thinking, order, lookup])),
+    ]
+    server = ResponsesServer(sse(events))
+    ai = _with_object_tool(server)
+
+    @ai.tool()
+    async def lookup_menu(dish: str) -> str:
+        """Look up a dish."""
+        return f'{dish}: in stock'
+
+    chunks, final = await _stream(ai, tools=['place_order', 'lookup_menu'], max_turns=1, return_tool_requests=True)
+
+    requests = [p.tool_request for c in chunks for p in c.content if p.tool_request is not None]
+    assert [(r.ref, r.name, r.input) for r in requests] == [
+        ('call_1', 'place_order', '{"dish": '),
+        ('call_1', 'place_order', '"pho"}'),
+        ('call_2', 'lookup_menu', '"laksa"'),
+    ]
+    assert final.message is not None
+    assert [
+        (p.tool_request.ref, p.tool_request.name, p.tool_request.input)
+        for p in final.message.content
+        if p.tool_request is not None
+    ] == [('call_1', 'place_order', {'dish': 'pho'}), ('call_2', 'lookup_menu', 'laksa')]
+
+
+@pytest.mark.asyncio
 async def test_a_generated_image_streams_when_its_item_is_done() -> None:
     """The image arrives as a media chunk once its item is done, not only in the final response."""
     image = {'id': 'ig_1', 'type': 'image_generation_call', 'status': 'completed', 'result': 'iVBORw0KGgo='}

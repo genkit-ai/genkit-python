@@ -107,6 +107,7 @@ async def test_stateless_tool_loop_replays_encrypted_reasoning(ai: Genkit, recor
             model=OpenAI.responses_model(MINI),
             prompt='What is the weather in Paris? Use the tool.',
             tools=['get_weather'],
+            tool_choice='required',
             config={'reasoningEffort': 'low'},
         )
     )

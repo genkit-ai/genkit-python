@@ -374,12 +374,13 @@ _OPENAI_UNSUPPORTED_MODEL_PATTERN = re.compile(
     r'|^gpt-oss-|(^|-)audio(-|$)|^computer-use|deep-research'
 )
 _LISTED_EXCEPTIONS = frozenset({'gpt-6-cyber'})
-_OPENAI_HOSTS = frozenset({'api.openai.com', 'eu.api.openai.com', 'us.api.openai.com'})
+_OPENAI_HOST = 'api.openai.com'
 
 
 def _is_openai_host(host: str) -> bool:
-    """Report whether a base URL host is OpenAI's API: ``api.openai.com`` or its ``eu`` or ``us`` regional host."""
-    return host.rstrip('.') in _OPENAI_HOSTS
+    """Report whether a base URL host is OpenAI's API, including regional hosts such as ``eu.api.openai.com``."""
+    host = host.rstrip('.')
+    return host == _OPENAI_HOST or host.endswith(f'.{_OPENAI_HOST}')
 
 
 def _is_known_unsupported(name: str, *, on_openai: bool) -> bool:

@@ -94,12 +94,13 @@ async def test_responses_only_model_behind_another_host_stays_on_chat() -> None:
         ('https://api.openai.com/v1', '/v1/responses'),
         ('https://eu.api.openai.com/v1', '/v1/responses'),
         ('https://us.api.openai.com/v1', '/v1/responses'),
-        ('https://gateway.api.openai.com/v1', '/v1/chat/completions'),
-        ('https://eu.us.api.openai.com/v1', '/v1/chat/completions'),
+        ('https://jp.api.openai.com/v1', '/v1/responses'),
+        ('https://api.openai.com.proxy.example/v1', '/v1/chat/completions'),
+        ('https://notapi.openai.com/v1', '/v1/chat/completions'),
     ],
 )
 async def test_curated_default_applies_only_on_openai_hosts(base_url: str, path: str) -> None:
-    """Only api.openai.com and its eu and us hosts count as OpenAI's own; no other subdomain does."""
+    """api.openai.com and every *.api.openai.com host count as OpenAI's own; lookalike hosts don't."""
     server = ResponsesServer()
     ai = server.genkit(base_url=base_url)
 
@@ -271,6 +272,22 @@ async def test_no_tools_model_refuses_tools_on_chat_only(model: str) -> None:
         return dish
 
     response = await ai.generate(model=f'openai/{model}', prompt='hi', tools=['lookup_menu'])
+    assert 'Responses API' in _failed(response, 'INVALID_ARGUMENT')
+    assert server.requests == []
+
+
+@pytest.mark.asyncio
+async def test_no_tools_model_refuses_tools_on_a_regional_openai_host() -> None:
+    """A regional *.api.openai.com host gets the same Chat Completions tools check as api.openai.com."""
+    server = ResponsesServer()
+    ai = server.genkit(base_url='https://jp.api.openai.com/v1')
+
+    @ai.tool()
+    async def lookup_menu(dish: str) -> str:
+        """Look up a dish."""
+        return dish
+
+    response = await ai.generate(model='openai/gpt-6-astra', prompt='hi', tools=['lookup_menu'])
     assert 'Responses API' in _failed(response, 'INVALID_ARGUMENT')
     assert server.requests == []
 

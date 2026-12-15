@@ -73,21 +73,28 @@ _FORWARDED_FIELDS = (
 
 # Chat Completions fields with no Responses counterpart. They are not sent.
 CHAT_ONLY_FIELDS: Final = (
-    'n',
     'frequency_penalty',
     'presence_penalty',
     'logit_bias',
     'logprobs',
-    'seed',
-    'response_format',
     'modalities',
     'audio',
     'prediction',
     'stream_options',
     'web_search_options',
-    'stop_sequences',
     'top_k',
 )
+
+# Chat Completions fields that set where the reply stops, its format, how many replies come back, or
+# whether sampling repeats. The Responses API takes none of them from config (its text.format comes
+# from the request's output format), so a value other than the one mapped here, which asks for nothing
+# beyond the Responses default, raises INVALID_ARGUMENT.
+REFUSED_CHAT_FIELDS: Final[dict[str, object]] = {
+    'stop_sequences': [],
+    'response_format': None,
+    'n': 1,
+    'seed': None,
+}
 
 _INCOMPLETE_REASONS: dict[str, FinishReason] = {
     'max_output_tokens': FinishReason.LENGTH,
@@ -219,6 +226,15 @@ class OpenAIResponsesModel:
                         'and cannot be set from config'
                     ),
                 )
+        refused = [name for name, same in REFUSED_CHAT_FIELDS.items() if getattr(config, name) not in (None, same)]
+        if refused:
+            names = ', '.join(cast(str, OpenAIConfig.model_fields[name].alias) for name in refused)
+            hint = (
+                "; call generate() with output_format='json' instead, plus an output_schema for a fixed shape"
+                if 'response_format' in refused
+                else ''
+            )
+            raise GenkitError(status='INVALID_ARGUMENT', message=f"{names} can't be sent to the Responses API{hint}")
         dropped = [name for name in CHAT_ONLY_FIELDS if getattr(config, name) is not None]
         if dropped:
             logger.debug('Chat Completions fields not sent to the Responses API', fields=dropped)

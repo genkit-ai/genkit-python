@@ -130,8 +130,10 @@ class OpenAIConfig(ModelConfig):
 
     This schema provides full control over OpenAI Chat Completions and
     Responses API parameters. ``transport`` picks the API; the fields marked
-    "Responses only" raise on Chat Completions, and Chat Completions fields
-    with no Responses counterpart are not sent there.
+    "Responses only" raise on Chat Completions. On Responses,
+    ``stop_sequences`` (unless empty), ``response_format``, ``n`` (unless 1)
+    and ``seed`` raise, and the other fields only Chat Completions reads are
+    not sent.
 
     Official Documentation:
         - API Reference: https://platform.openai.com/docs/api-reference/chat/create

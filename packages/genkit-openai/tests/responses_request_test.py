@@ -20,7 +20,7 @@ from typing import Any
 
 import pytest
 from genkit_openai import OpenAI, OpenAIConfig
-from genkit_openai._models._responses import CHAT_ONLY_FIELDS
+from genkit_openai._models._responses import CHAT_ONLY_FIELDS, REFUSED_CHAT_FIELDS
 from genkit_openai._models._transport import RESPONSES_ONLY_FIELDS
 from pydantic import BaseModel
 from responses_fakes import ResponsesServer, message, response
@@ -211,7 +211,7 @@ async def test_declared_fields_map_to_the_wire() -> None:
 
 @pytest.mark.asyncio
 async def test_chat_only_fields_are_not_sent() -> None:
-    """Chat Completions fields with no Responses counterpart are dropped."""
+    """Chat Completions fields with no Responses counterpart are dropped; n=1 and empty stopSequences pass."""
     server = ResponsesServer()
 
     await server.genkit().generate(
@@ -223,8 +223,7 @@ async def test_chat_only_fields_are_not_sent() -> None:
             'presencePenalty': 0.5,
             'logitBias': {'1': 1},
             'logprobs': True,
-            'seed': 7,
-            'stopSequences': ['END'],
+            'stopSequences': [],
             'topK': 3,
         },
     )
@@ -232,10 +231,36 @@ async def test_chat_only_fields_are_not_sent() -> None:
     assert set(server.bodies[0]) == {'model', 'input', 'store'}
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('config', 'message'),
+    [
+        ({'stopSequences': ['END']}, "stopSequences can't be sent to the Responses API"),
+        ({'n': 2}, "n can't be sent to the Responses API"),
+        ({'seed': 7}, "seed can't be sent to the Responses API"),
+        ({'seed': 7, 'stopSequences': ['END']}, "stopSequences, seed can't be sent to the Responses API"),
+        (
+            {'responseFormat': {'type': 'json_object'}},
+            "responseFormat can't be sent to the Responses API; call generate() with "
+            "output_format='json' instead, plus an output_schema for a fixed shape",
+        ),
+    ],
+)
+async def test_chat_fields_that_change_the_output_are_refused(config: dict[str, Any], message: str) -> None:
+    """stopSequences, responseFormat, n and seed fail by name instead of being dropped."""
+    server = ResponsesServer()
+
+    result = await server.genkit().generate(model=MODEL, prompt='hi', config=config)
+
+    assert message in _failed(result, 'INVALID_ARGUMENT')
+    assert server.requests == []
+
+
 def test_every_config_field_has_a_responses_rule() -> None:
     """A new OpenAIConfig field must be mapped, forwarded or dropped on purpose."""
     handled = {
         *CHAT_ONLY_FIELDS,
+        *REFUSED_CHAT_FIELDS,
         *RESPONSES_ONLY_FIELDS,
         'model',
         'version',

@@ -387,7 +387,7 @@ def _model_items(message: Message, *, stateless: bool) -> list[Item]:
                 'type': 'function_call',
                 'call_id': request.ref or base.get('call_id') or '',
                 'name': request.name,
-                'arguments': json.dumps(request.input, ensure_ascii=False),
+                'arguments': '{}' if request.input is None else json.dumps(request.input, ensure_ascii=False),
             })
             open_item = None
         elif part.media is not None:

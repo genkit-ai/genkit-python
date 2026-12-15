@@ -519,6 +519,13 @@ def test_a_call_without_arguments_has_empty_input(item: dict[str, Any]) -> None:
     assert parts[0].tool_request == ToolRequest(ref='call_1', name='lookup_menu', input={})
 
 
+def test_a_tool_request_without_input_replays_empty_arguments() -> None:
+    """A tool request with no input goes back with arguments '{}', not 'null'."""
+    msg = Message(role=Role.MODEL, content=[Part(tool_request=ToolRequest(ref='call_1', name='lookup_menu'))])
+
+    assert _replay(msg) == [{'type': 'function_call', 'call_id': 'call_1', 'name': 'lookup_menu', 'arguments': '{}'}]
+
+
 def test_a_completed_call_without_a_status_is_a_tool_request() -> None:
     """The API may leave out status on a call in a completed response."""
     item = {k: v for k, v in _CALL.items() if k != 'status'}

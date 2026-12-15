@@ -8,6 +8,7 @@
 import re
 from collections.abc import Awaitable, Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 from pydantic import BaseModel
@@ -18,6 +19,7 @@ from genkit import (
     GenkitError,
     Message,
     ModelResponse,
+    MultipartToolResponse,
     Operation,
     Part,
     Prompt,
@@ -25,6 +27,7 @@ from genkit import (
     Role,
     Tool,
 )
+from genkit._ai._generate import to_tool_definition
 from genkit._core._typing import MiddlewareRef
 from genkit.middleware import Middleware, MiddlewareContext, ModelHookParams
 from genkit.model import GenerateActionOptions, Model, ModelContext, ModelRequest
@@ -160,23 +163,63 @@ async def test_lookup_tool_finds_interrupts() -> None:
 
 @pytest.mark.asyncio
 async def test_lookup_tool_wraps_plain_tool_action_via_from_action() -> None:
-    """A hand-registered ``Action(kind=ActionKind.TOOL, ...)`` comes back from ``lookup_tool`` as a ``Tool``."""
+    """A hand-registered ``Action(kind=ActionKind.TOOL_V2, ...)`` comes back from ``lookup_tool`` as a ``Tool``."""
     ai = Genkit()
 
     async def table_status(table_id: str) -> str:
         return f'table {table_id}: seated'
 
-    raw_action = Action(kind=ActionKind.TOOL, name='table_status', fn=table_status, description='Check table status.')
+    raw_action = Action(
+        kind=ActionKind.TOOL_V2, name='table_status', fn=table_status, description='Check table status.'
+    )
     ai._registry.register_action_from_instance(raw_action)
 
     found = await ai.lookup_tool('table_status')
 
     assert isinstance(found, Tool)
-    assert found.wire_action is None
     assert found.metadata is raw_action.metadata
     assert found.definition().output_schema == {'type': 'string'}
     assert await found('T4') == 'table T4: seated'
     assert Tool.from_action(found) is found
+
+
+@pytest.mark.asyncio
+async def test_manual_tool_v2_multipart_action_peels_output_schema_in_lookup_and_generate() -> None:
+    """Hand-registered Action(TOOL_V2) returning MultipartToolResponse peels output_schema consistently."""
+    seen_tool_defs: list[object] = []
+
+    ai = Genkit()
+
+    async def capture_model(request: ModelRequest, ctx: ModelContext) -> ModelResponse:
+        seen_tool_defs.extend(request.tools or [])
+        return _answer('done')
+
+    ai.define_model(name='capture', fn=capture_model)
+
+    async def typed_tool(x: str) -> MultipartToolResponse[str]:
+        return MultipartToolResponse(output=x)
+
+    async def any_tool(x: str) -> MultipartToolResponse[Any]:
+        return MultipartToolResponse(output=x)
+
+    async def object_tool(x: str) -> MultipartToolResponse[object]:
+        return MultipartToolResponse(output=x)
+
+    for name, fn in (('typed_tool', typed_tool), ('any_tool', any_tool), ('object_tool', object_tool)):
+        raw = Action(kind=ActionKind.TOOL_V2, name=name, fn=fn)
+        ai._registry.register_action_from_instance(raw)
+
+    for name, expected in (('typed_tool', {'type': 'string'}), ('any_tool', None), ('object_tool', None)):
+        looked_up = await ai.lookup_tool(name)
+        assert looked_up is not None
+        assert looked_up.output_schema == expected
+        raw_action = await ai._registry.resolve_action(ActionKind.TOOL_V2, name)
+        assert raw_action is not None
+        assert to_tool_definition(raw_action).output_schema == expected
+
+    await ai.generate(model='capture', prompt='hi', tools=['typed_tool', 'any_tool', 'object_tool'])
+    by_name = {td.name: td.output_schema for td in seen_tool_defs}  # type: ignore[attr-defined]
+    assert by_name == {'typed_tool': {'type': 'string'}, 'any_tool': None, 'object_tool': None}
 
 
 class Guest(BaseModel):

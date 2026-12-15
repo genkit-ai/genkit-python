@@ -30,7 +30,7 @@ from opentelemetry.util.types import AttributeValue
 from pydantic import BaseModel
 from pydantic_core import to_jsonable_python
 
-from genkit import FinishReason, Interrupt, ModelResponse, get_logger as get_genkit_logger
+from genkit import FinishReason, Interrupt, ModelResponse, MultipartToolResponse, get_logger as get_genkit_logger
 from genkit.model import ModelRequest
 from genkit.telemetry import Instrumentation, SpanContext, SpanMetadata, SpanNext
 from genkit_otel._gen_ai_attributes import (
@@ -189,8 +189,7 @@ class GenAiInstrumentation(Instrumentation):
         kind = metadata.action_type
         if kind == 'model':
             return await self._run_model_span(metadata, next)
-        # generate runs 'tool'; the Dev UI runs the 'tool.v2' envelope.
-        if kind in ('tool', 'tool.v2') and self.emit_tool_spans:
+        if kind == 'tool.v2' and self.emit_tool_spans:
             return await self._run_tool_span(metadata, next)
         return await self._run_generic_span(metadata, next)
 
@@ -333,13 +332,14 @@ class GenAiInstrumentation(Instrumentation):
 
     def _record_tool_content(self, span: Span, input: object, output: object) -> None:
         # same opt-in as prompt text: tool args and results can be PII.
+        result = _unwrap_plain_tool_result(output)
         if self._capture_on_span:
             _set_json_attribute(span, GenAiAttr.TOOL_CALL_ARGUMENTS, input)
-            _set_json_attribute(span, GenAiAttr.TOOL_CALL_RESULT, output)
+            _set_json_attribute(span, GenAiAttr.TOOL_CALL_RESULT, result)
         if self._capture_on_event:
             event_attrs: dict[str, AttributeValue] = {
                 GenAiAttr.TOOL_CALL_ARGUMENTS: _safe_encode_json(input),
-                GenAiAttr.TOOL_CALL_RESULT: _safe_encode_json(output),
+                GenAiAttr.TOOL_CALL_RESULT: _safe_encode_json(result),
             }
             _emit_operation_details(self._otel_logger, event_attrs)
 
@@ -587,6 +587,13 @@ def _force_flush(provider: object) -> None:
         force_flush()
     except Exception:  # noqa: BLE001 - a failed flush must not raise into the app.
         logger.warning('OpenTelemetry %s.force_flush() failed', type(provider).__name__, exc_info=True)
+
+
+def _unwrap_plain_tool_result(output: object) -> object:
+    """Unwrap a plain-output ``MultipartToolResponse`` so ``gen_ai.tool.call.result`` records the raw value."""
+    if isinstance(output, MultipartToolResponse) and not output.content and not output.metadata:
+        return output.output
+    return output
 
 
 def _set_json_attribute(span: Span, key: str, value: object) -> None:

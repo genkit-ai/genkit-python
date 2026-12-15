@@ -95,8 +95,10 @@ res = await ai.generate(
 )
 ```
 
-- Requests are stateless (`store: false`) unless you set `store`. With
-  `store: false`, the request also sends
+- `store` decides whether OpenAI keeps the new response. Unset, it is false,
+  so requests are stateless and replay the history from the messages, unless
+  `previous_response_id` is set, which makes it true. With `store: false`, the
+  request also sends
   `include: ['reasoning.encrypted_content']`, merged with any `include` you
   pass, so reasoning can be sent back on the next turn. The reply
   keeps each output item in `part.metadata['openai']['item']`, without the
@@ -106,14 +108,17 @@ res = await ai.generate(
   `code_interpreter_call`, ...) come back as `custom` parts that
   `response.text` skips.
 - The model message carries `metadata['openai']['responseId']`, and
-  `previousResponseId` when the response chained on one. With
-  `previous_response_id` set, `store` defaults to true. When a model message in
-  the history has that `responseId`, or comes from a stored response whose
-  `previousResponseId` is that id, the request chains on the newest model
-  message from a stored response from there on, else on that message, and
-  sends only the leading system messages and the messages after the one it
-  chains on. Otherwise it chains on `previous_response_id` and sends every
-  message.
+  `previousResponseId` when the response chained on one. When a model message
+  in the history has the `previous_response_id` you set as its `responseId`,
+  or comes from a stored response whose `previousResponseId` is that id, the
+  request chains on the newest model message from a stored response from
+  there on, else on that message, and sends only the leading system messages
+  and the messages after the one it chains on. Otherwise it chains on
+  `previous_response_id` and sends every message.
+- With `previous_response_id` and `store: False`, the request still chains,
+  but OpenAI does not keep the new response, so no later request can chain on
+  it. Keep `previous_response_id` on the stored response: the next turn chains
+  there and sends the unstored turn again.
 - Set `store: True` for multi-turn image generation: an image from an
   unstored response is not sent back on the next turn.
 - Citations are in `part.metadata['openai']['annotations']`.

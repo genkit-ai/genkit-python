@@ -34,7 +34,7 @@ from opentelemetry._logs import LogRecord
 from opentelemetry.sdk.metrics.export import MetricsData
 from opentelemetry.trace import StatusCode
 
-from genkit import Failure, FinishReason, Interrupt, Message, ModelResponse, Part, Role
+from genkit import Failure, FinishReason, Interrupt, Message, ModelResponse, MultipartToolResponse, Part, Role
 from genkit.model import GenerationUsage, ModelRequest, OutputConfig
 from genkit.telemetry import SpanContext, SpanMetadata, SpanNext
 
@@ -421,15 +421,14 @@ async def test_tool_span_skipped_when_disabled(harness) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('kind', ['tool', 'tool.v2'])
-async def test_tool_span_emitted_for_tool_v2_when_enabled(harness, kind: str) -> None:
-    """A tool (generate) or tool.v2 (Dev UI) action with emit_tool_spans=True mints execute_tool <name>."""
+async def test_tool_span_emitted_for_tool_v2_when_enabled(harness) -> None:
+    """A tool.v2 action with emit_tool_spans=True mints execute_tool <name>."""
     on = harness.instrumentation(emit_tool_spans=True)
 
     async def sunny(span=None):
         return 'sunny'
 
-    await on.run_in_new_span(SpanMetadata(name='weather', action_type=kind), sunny)
+    await on.run_in_new_span(SpanMetadata(name='weather', action_type='tool.v2'), sunny)
     span = harness.span_named('execute_tool weather')
     assert span is not None
     assert harness.attr(span, GenAiAttr.OPERATION_NAME) == 'execute_tool'
@@ -570,7 +569,7 @@ async def test_tool_string_arguments_and_result_are_json_encoded(harness) -> Non
     instr = harness.instrumentation(content_capturing_mode='SPAN_AND_EVENT', emit_tool_spans=True)
 
     await instr.run_in_new_span(
-        SpanMetadata(name='confirm_order', action_type='tool', input='ORD-555'),
+        SpanMetadata(name='confirm_order', action_type='tool.v2', input='ORD-555'),
         lambda span=None: _awaitable('CONFIRMED:ORD-555'),
     )
     span = harness.span_named('execute_tool confirm_order')
@@ -584,6 +583,45 @@ async def test_tool_string_arguments_and_result_are_json_encoded(harness) -> Non
     attrs = dict(record.attributes or {})
     assert json.loads(str(attrs[GenAiAttr.TOOL_CALL_ARGUMENTS])) == 'ORD-555'
     assert json.loads(str(attrs[GenAiAttr.TOOL_CALL_RESULT])) == 'CONFIRMED:ORD-555'
+
+
+@pytest.mark.asyncio
+async def test_tool_plain_multipart_envelope_unwraps_in_tool_call_result(harness) -> None:
+    """A plain-output MultipartToolResponse unwraps to the raw value in gen_ai.tool.call.result."""
+    instr = harness.instrumentation(content_capturing_mode='SPAN_AND_EVENT', emit_tool_spans=True)
+
+    await instr.run_in_new_span(
+        SpanMetadata(name='confirm_order', action_type='tool.v2', input='ORD-555'),
+        lambda span=None: _awaitable(MultipartToolResponse(output='CONFIRMED:ORD-555')),
+    )
+    span = harness.span_named('execute_tool confirm_order')
+    assert span is not None
+    assert json.loads(harness.attr(span, GenAiAttr.TOOL_CALL_RESULT)) == 'CONFIRMED:ORD-555'
+
+    record = _operation_details_record(harness)
+    assert record is not None
+    attrs = dict(record.attributes or {})
+    assert json.loads(str(attrs[GenAiAttr.TOOL_CALL_RESULT])) == 'CONFIRMED:ORD-555'
+
+
+@pytest.mark.asyncio
+async def test_tool_multipart_envelope_with_content_or_metadata_is_preserved(harness) -> None:
+    """A MultipartToolResponse carrying content or metadata stays intact in gen_ai.tool.call.result."""
+    instr = harness.instrumentation(content_capturing_mode='SPAN_ONLY', emit_tool_spans=True)
+
+    await instr.run_in_new_span(
+        SpanMetadata(name='screenshot', action_type='tool.v2', input='home'),
+        lambda span=None: _awaitable(
+            MultipartToolResponse(output={'ok': True}, content=[Part.from_text('caption')], metadata={'src': 'browser'})
+        ),
+    )
+    span = harness.span_named('execute_tool screenshot')
+    assert span is not None
+    assert json.loads(harness.attr(span, GenAiAttr.TOOL_CALL_RESULT)) == {
+        'output': {'ok': True},
+        'content': [{'text': 'caption'}],
+        'metadata': {'src': 'browser'},
+    }
 
 
 @pytest.mark.asyncio
@@ -1199,5 +1237,73 @@ async def test_failed_generate_sets_otel_span_status_description(harness) -> Non
         assert gen_span is not None
         assert gen_span.status.status_code == StatusCode.ERROR
         assert gen_span.status.description == 'fridge offline'
+    finally:
+        reset_instrumentation()
+
+
+@pytest.mark.asyncio
+async def test_generate_tool_calls_record_expected_tool_call_result_end_to_end(harness) -> None:
+    """Real @ai.tool calls inside ai.generate record raw values for plain tools and envelopes for multipart tools."""
+    from genkit import Genkit
+    from genkit.model import ModelContext
+    from genkit.telemetry import configure_instrumentation, reset_instrumentation
+
+    reset_instrumentation()
+    try:
+        configure_instrumentation(
+            harness.instrumentation(content_capturing_mode='SPAN_AND_EVENT', emit_tool_spans=True)
+        )
+        ai = Genkit()
+
+        @ai.tool()
+        async def confirm_order(order_id: str) -> str:
+            return f'CONFIRMED:{order_id}'
+
+        @ai.tool()
+        async def screenshot(page: str) -> MultipartToolResponse[dict[str, bool]]:
+            return MultipartToolResponse(output={'ok': True}, content=[Part.from_text(f'captured:{page}')])
+
+        turn = 0
+
+        async def two_turn_model(_req: ModelRequest, _ctx: ModelContext) -> ModelResponse:
+            nonlocal turn
+            turn += 1
+            if turn == 1:
+                return ModelResponse(
+                    finish_reason=FinishReason.STOP,
+                    message=Message(
+                        role=Role.MODEL,
+                        content=[
+                            Part.from_tool_request('confirm_order', input='ORD-555', ref='r1'),
+                            Part.from_tool_request('screenshot', input='home', ref='r2'),
+                        ],
+                    ),
+                )
+            return ModelResponse(
+                finish_reason=FinishReason.STOP,
+                message=Message(role=Role.MODEL, content=[Part.from_text('all done')]),
+            )
+
+        ai.define_model(name='googleai/gemini-flash-latest', fn=two_turn_model)
+
+        resp = await ai.generate(
+            model='googleai/gemini-flash-latest',
+            prompt='Confirm and snap',
+            tools=['confirm_order', 'screenshot'],
+        )
+        assert resp.text == 'all done'
+
+        plain_span = harness.span_named('execute_tool confirm_order')
+        assert plain_span is not None
+        assert json.loads(harness.attr(plain_span, GenAiAttr.TOOL_CALL_ARGUMENTS)) == 'ORD-555'
+        assert json.loads(harness.attr(plain_span, GenAiAttr.TOOL_CALL_RESULT)) == 'CONFIRMED:ORD-555'
+
+        multipart_span = harness.span_named('execute_tool screenshot')
+        assert multipart_span is not None
+        assert json.loads(harness.attr(multipart_span, GenAiAttr.TOOL_CALL_ARGUMENTS)) == 'home'
+        assert json.loads(harness.attr(multipart_span, GenAiAttr.TOOL_CALL_RESULT)) == {
+            'output': {'ok': True},
+            'content': [{'text': 'captured:home'}],
+        }
     finally:
         reset_instrumentation()

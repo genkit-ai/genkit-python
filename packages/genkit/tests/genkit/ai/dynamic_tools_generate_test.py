@@ -21,7 +21,6 @@ from pydantic import BaseModel
 
 from genkit import Genkit, Message, ModelResponse, Part
 from genkit._ai._generate import expand_wildcard_tools, resolve_tool
-from genkit._ai._tools import define_tool
 from genkit._core._action import Action, ActionKind
 from genkit._core._dap import DapValue
 from genkit._core._error import ErrorReason, GenkitError
@@ -62,14 +61,14 @@ def _tool_call_response(tool_name: str, input: dict) -> ModelResponse:
 
 @pytest.mark.asyncio
 async def test_mcp_tool_star_includes_every_tool_from_that_provider() -> None:
-    """tools=['mcp:tool/*'] includes every tool from that provider as /tool/<name>."""
+    """tools=['mcp:tool/*'] includes every tool from that provider as /tool.v2/<name>."""
     registry = Registry()
 
     async def tool_fn(x: str) -> str:
         return x
 
-    t1 = registry.register_action(name='echo', kind=ActionKind.TOOL, fn=tool_fn, metadata={'name': 'echo'})
-    t2 = registry.register_action(name='ping', kind=ActionKind.TOOL, fn=tool_fn, metadata={'name': 'ping'})
+    t1 = registry.register_action(name='echo', kind=ActionKind.TOOL_V2, fn=tool_fn, metadata={'name': 'echo'})
+    t2 = registry.register_action(name='ping', kind=ActionKind.TOOL_V2, fn=tool_fn, metadata={'name': 'ping'})
 
     async def dap_fn() -> DapValue:
         return {'tool': [t1, t2]}
@@ -78,21 +77,21 @@ async def test_mcp_tool_star_includes_every_tool_from_that_provider() -> None:
 
     result = await expand_wildcard_tools(registry, ['mcp:tool/*'])
     assert sorted(result) == [
-        '/tool/echo',
-        '/tool/ping',
+        '/tool.v2/echo',
+        '/tool.v2/ping',
     ]
-    assert set(registry._entries.get(ActionKind.TOOL, {})) == {'echo', 'ping'}
+    assert set(registry._entries.get(ActionKind.TOOL_V2, {})) == {'echo', 'ping'}
 
 
 @pytest.mark.asyncio
 async def test_mcp_tool_echo_becomes_tool_echo() -> None:
-    """tools=['mcp:tool/echo'] becomes /tool/echo on the registry generate handed us."""
+    """tools=['mcp:tool/echo'] becomes /tool.v2/echo on the registry generate handed us."""
     registry = Registry()
 
     async def tool_fn(x: str) -> str:
         return x
 
-    echo = Action(name='echo', kind=ActionKind.TOOL, fn=tool_fn, metadata={'name': 'echo'})
+    echo = Action(name='echo', kind=ActionKind.TOOL_V2, fn=tool_fn, metadata={'name': 'echo'})
 
     async def dap_fn() -> DapValue:
         return {'tool': [echo]}
@@ -100,17 +99,17 @@ async def test_mcp_tool_echo_becomes_tool_echo() -> None:
     define_dynamic_action_provider(registry, 'mcp', dap_fn)
 
     # The provider and its tools are catalog rows, but only under the DAP-qualified
-    # key: generate binds ``/tool/echo`` on the child registry it passes in.
+    # key: generate binds ``/tool.v2/echo`` on the child registry it passes in.
     before = await registry.list_actions()
     assert '/dynamic-action-provider/mcp' in before
     assert '/dynamic-action-provider/mcp:tool/echo' in before
-    assert '/tool/echo' not in before
+    assert '/tool.v2/echo' not in before
 
     expanded = await expand_wildcard_tools(registry, ['mcp:tool/echo'])
-    assert expanded == ['/tool/echo']
-    assert registry._entries.get(ActionKind.TOOL, {}).get('echo') is echo
+    assert expanded == ['/tool.v2/echo']
+    assert registry._entries.get(ActionKind.TOOL_V2, {}).get('echo') is echo
     catalog = await registry.list_actions()
-    assert catalog['/tool/echo'].name == 'echo'
+    assert catalog['/tool.v2/echo'].name == 'echo'
     assert '/dynamic-action-provider/mcp:tool/echo' in catalog
     assert '/dynamic-action-provider/mcp' in catalog
 
@@ -123,8 +122,8 @@ async def test_dap_wildcard_registers_on_passed_registry() -> None:
     async def tool_fn(x: str) -> str:
         return x
 
-    echo = Action(name='echo', kind=ActionKind.TOOL, fn=tool_fn, metadata={'name': 'echo'})
-    ping = Action(name='ping', kind=ActionKind.TOOL, fn=tool_fn, metadata={'name': 'ping'})
+    echo = Action(name='echo', kind=ActionKind.TOOL_V2, fn=tool_fn, metadata={'name': 'echo'})
+    ping = Action(name='ping', kind=ActionKind.TOOL_V2, fn=tool_fn, metadata={'name': 'ping'})
 
     async def dap_fn() -> DapValue:
         return {'tool': [echo, ping]}
@@ -134,24 +133,24 @@ async def test_dap_wildcard_registers_on_passed_registry() -> None:
 
     result = await expand_wildcard_tools(child, ['mcp:tool/*'])
     assert sorted(result) == [
-        '/tool/echo',
-        '/tool/ping',
+        '/tool.v2/echo',
+        '/tool.v2/ping',
     ]
-    assert child._entries.get(ActionKind.TOOL, {}).get('echo') is echo
-    assert child._entries.get(ActionKind.TOOL, {}).get('ping') is ping
-    assert 'echo' not in registry._entries.get(ActionKind.TOOL, {})
-    assert 'ping' not in registry._entries.get(ActionKind.TOOL, {})
+    assert child._entries.get(ActionKind.TOOL_V2, {}).get('echo') is echo
+    assert child._entries.get(ActionKind.TOOL_V2, {}).get('ping') is ping
+    assert 'echo' not in registry._entries.get(ActionKind.TOOL_V2, {})
+    assert 'ping' not in registry._entries.get(ActionKind.TOOL_V2, {})
 
 
 @pytest.mark.asyncio
 async def test_mcp_tool_echo_is_not_a_tool_row_on_the_app_catalog() -> None:
-    """mcp:tool/echo is a DAP-qualified row. /tool/echo lives on the generate child."""
+    """mcp:tool/echo is a DAP-qualified row. /tool.v2/echo lives on the generate child."""
     parent = Registry()
 
     async def tool_fn(x: str) -> str:
         return x
 
-    echo = Action(name='echo', kind=ActionKind.TOOL, fn=tool_fn, metadata={'name': 'echo'})
+    echo = Action(name='echo', kind=ActionKind.TOOL_V2, fn=tool_fn, metadata={'name': 'echo'})
 
     async def dap_fn() -> DapValue:
         return {'tool': [echo]}
@@ -160,17 +159,17 @@ async def test_mcp_tool_echo_is_not_a_tool_row_on_the_app_catalog() -> None:
     child = parent.new_child()
 
     expanded = await expand_wildcard_tools(child, ['mcp:tool/echo'])
-    assert expanded == ['/tool/echo']
-    assert child._entries.get(ActionKind.TOOL, {}).get('echo') is echo
-    assert 'echo' not in parent._entries.get(ActionKind.TOOL, {})
+    assert expanded == ['/tool.v2/echo']
+    assert child._entries.get(ActionKind.TOOL_V2, {}).get('echo') is echo
+    assert 'echo' not in parent._entries.get(ActionKind.TOOL_V2, {})
 
     parent_catalog = await parent.list_actions()
     assert '/dynamic-action-provider/mcp' in parent_catalog
     assert '/dynamic-action-provider/mcp:tool/echo' in parent_catalog
-    assert '/tool/echo' not in parent_catalog
+    assert '/tool.v2/echo' not in parent_catalog
 
     child_catalog = await child.list_actions()
-    assert child_catalog['/tool/echo'].name == 'echo'
+    assert child_catalog['/tool.v2/echo'].name == 'echo'
 
 
 @pytest.mark.asyncio
@@ -181,7 +180,7 @@ async def test_mcp_tool_v2_echo_is_not_a_tools_argument() -> None:
     async def tool_fn(x: str) -> str:
         return x
 
-    echo = Action(name='echo', kind=ActionKind.TOOL, fn=tool_fn, metadata={'name': 'echo'})
+    echo = Action(name='echo', kind=ActionKind.TOOL_V2, fn=tool_fn, metadata={'name': 'echo'})
 
     async def dap_fn() -> DapValue:
         return {'tool': [echo]}
@@ -191,7 +190,7 @@ async def test_mcp_tool_v2_echo_is_not_a_tools_argument() -> None:
     for selector in ('mcp:tool.v2/echo', 'mcp:tool.v2/*'):
         expanded = await expand_wildcard_tools(registry, [selector])
         assert expanded == [selector]
-        assert 'echo' not in registry._entries.get(ActionKind.TOOL, {})
+        assert 'echo' not in registry._entries.get(ActionKind.TOOL_V2, {})
 
 
 @pytest.mark.asyncio
@@ -203,10 +202,10 @@ async def test_mcp_tool_prefix_star_includes_only_matching_names() -> None:
         return x
 
     t1 = registry.register_action(
-        name='get_weather', kind=ActionKind.TOOL, fn=tool_fn, metadata={'name': 'get_weather'}
+        name='get_weather', kind=ActionKind.TOOL_V2, fn=tool_fn, metadata={'name': 'get_weather'}
     )
-    t2 = registry.register_action(name='get_time', kind=ActionKind.TOOL, fn=tool_fn, metadata={'name': 'get_time'})
-    t3 = registry.register_action(name='set_alarm', kind=ActionKind.TOOL, fn=tool_fn, metadata={'name': 'set_alarm'})
+    t2 = registry.register_action(name='get_time', kind=ActionKind.TOOL_V2, fn=tool_fn, metadata={'name': 'get_time'})
+    t3 = registry.register_action(name='set_alarm', kind=ActionKind.TOOL_V2, fn=tool_fn, metadata={'name': 'set_alarm'})
 
     async def dap_fn() -> DapValue:
         return {'tool': [t1, t2, t3]}
@@ -215,41 +214,25 @@ async def test_mcp_tool_prefix_star_includes_only_matching_names() -> None:
 
     result = await expand_wildcard_tools(registry, ['mcp:tool/get_*'])
     assert sorted(result) == [
-        '/tool/get_time',
-        '/tool/get_weather',
+        '/tool.v2/get_time',
+        '/tool.v2/get_weather',
     ]
 
 
 @pytest.mark.asyncio
 async def test_resolve_tool_catalog_key_and_bare_name() -> None:
-    """After a local register, both /tool/name and the short name resolve."""
+    """After a local register, both /tool.v2/name and the short name resolve."""
     registry = Registry()
 
     async def tool_fn(x: str) -> str:
         return x
 
-    echo = registry.register_action(name='echo', kind=ActionKind.TOOL, fn=tool_fn, metadata={'name': 'echo'})
+    echo = registry.register_action(name='echo', kind=ActionKind.TOOL_V2, fn=tool_fn, metadata={'name': 'echo'})
 
-    by_key = await resolve_tool(registry, '/tool/echo')
+    by_key = await resolve_tool(registry, '/tool.v2/echo')
     by_name = await resolve_tool(registry, 'echo')
     assert by_key is echo
     assert by_name is echo
-
-
-@pytest.mark.asyncio
-async def test_resolve_tool_prefers_tool_and_falls_back_to_tool_v2() -> None:
-    """A bare name resolves ``tool`` first, then ``tool.v2`` (JS order); a ``/tool.v2/`` key picks the envelope."""
-    registry = Registry()
-
-    async def tool_fn(x: str) -> str:
-        return x
-
-    echo = define_tool(registry, tool_fn, name='echo')
-    wire_only = registry.register_action(name='shot', kind=ActionKind.TOOL_V2, fn=tool_fn)
-
-    assert await resolve_tool(registry, 'echo') is echo
-    assert await resolve_tool(registry, '/tool.v2/echo') is echo.wire_action
-    assert await resolve_tool(registry, 'shot') is wire_only
 
 
 @pytest.mark.asyncio
@@ -260,7 +243,7 @@ async def test_resolve_tool_rejects_mcp_tool_echo() -> None:
     async def tool_fn(x: str) -> str:
         return x
 
-    echo = Action(name='echo', kind=ActionKind.TOOL, fn=tool_fn, metadata={'name': 'echo'})
+    echo = Action(name='echo', kind=ActionKind.TOOL_V2, fn=tool_fn, metadata={'name': 'echo'})
 
     async def dap_fn() -> DapValue:
         return {'tool': [echo]}
@@ -272,22 +255,23 @@ async def test_resolve_tool_rejects_mcp_tool_echo() -> None:
         'mcp:tool.v2/echo',
         '/dynamic-action-provider/mcp:tool/echo',
         '/tool/echo',
+        '/tool.v2/echo',
     ):
         with pytest.raises(GenkitError, match=f'Unable to resolve tool {ref}'):
             await resolve_tool(registry, ref)
 
-    assert 'echo' not in registry._entries.get(ActionKind.TOOL, {})
+    assert 'echo' not in registry._entries.get(ActionKind.TOOL_V2, {})
 
 
 @pytest.mark.asyncio
 async def test_after_generate_echo_resolves_as_tool_echo_not_mcp_tool_echo() -> None:
-    """After expand, echo resolves as /tool/echo or echo, not as mcp:tool/echo."""
+    """After expand, echo resolves as /tool.v2/echo or echo, not as mcp:tool/echo."""
     parent = Registry()
 
     async def tool_fn(x: str) -> str:
         return x
 
-    echo = Action(name='echo', kind=ActionKind.TOOL, fn=tool_fn, metadata={'name': 'echo'})
+    echo = Action(name='echo', kind=ActionKind.TOOL_V2, fn=tool_fn, metadata={'name': 'echo'})
 
     async def dap_fn() -> DapValue:
         return {'tool': [echo]}
@@ -296,15 +280,15 @@ async def test_after_generate_echo_resolves_as_tool_echo_not_mcp_tool_echo() -> 
     child = parent.new_child()
 
     expanded = await expand_wildcard_tools(child, ['mcp:tool/echo'])
-    assert expanded == ['/tool/echo']
+    assert expanded == ['/tool.v2/echo']
 
-    assert (await resolve_tool(child, '/tool/echo')) is echo
+    assert (await resolve_tool(child, '/tool.v2/echo')) is echo
     assert (await resolve_tool(child, 'echo')) is echo
 
     with pytest.raises(GenkitError, match='Unable to resolve tool mcp:tool/echo'):
         await resolve_tool(child, 'mcp:tool/echo')
-    with pytest.raises(GenkitError, match='Unable to resolve tool /tool/echo'):
-        await resolve_tool(parent, '/tool/echo')
+    with pytest.raises(GenkitError, match='Unable to resolve tool /tool.v2/echo'):
+        await resolve_tool(parent, '/tool.v2/echo')
 
 
 @pytest.mark.asyncio
@@ -338,7 +322,7 @@ async def test_generate_mcp_tool_echo_runs_the_dap_tool() -> None:
     # Detached Action — only returned from the DAP; not registered on the root registry.
     echo_action = Action(
         name='echo',
-        kind=ActionKind.TOOL,
+        kind=ActionKind.TOOL_V2,
         fn=echo_fn,
         metadata={'name': 'echo'},
     )
@@ -348,8 +332,8 @@ async def test_generate_mcp_tool_echo_runs_the_dap_tool() -> None:
 
     ai.define_dynamic_action_provider('mcp', dap_fn)
 
-    # Precondition: `echo` is not a normal root TOOL registration (only in the DAP).
-    assert 'echo' not in ai._registry._entries.get(ActionKind.TOOL, {})
+    # Precondition: `echo` is not a normal root TOOL_V2 registration (only in the DAP).
+    assert 'echo' not in ai._registry._entries.get(ActionKind.TOOL_V2, {})
 
     pm.responses = [
         _tool_call_response('echo', {'text': 'hello'}),
@@ -366,20 +350,20 @@ async def test_generate_mcp_tool_echo_runs_the_dap_tool() -> None:
     assert call_log == ['hello']
     assert pm.last_request is not None
     assert pm.last_request.tools
-    # Raw DAP Action — no originalOutputSchema key — still advertises the handler return.
+    # Raw DAP Action still advertises the handler return schema directly.
     assert pm.last_request.tools[0].output_schema == {'type': 'string'}
     # Postcondition: resolving/running the tool via DAP still does not
     # persist `echo` under the root registry as a static tool (same check as above).
-    assert 'echo' not in ai._registry._entries.get(ActionKind.TOOL, {})
+    assert 'echo' not in ai._registry._entries.get(ActionKind.TOOL_V2, {})
     root_catalog = await ai._registry.list_actions()
     assert '/dynamic-action-provider/mcp' in root_catalog
     assert '/dynamic-action-provider/mcp:tool/echo' in root_catalog
-    assert '/tool/echo' not in root_catalog
+    assert '/tool.v2/echo' not in root_catalog
 
 
 @pytest.mark.asyncio
 async def test_generate_mcp_tool_does_not_leave_tool_v2_on_the_app() -> None:
-    """After generate(tools=['mcp:tool/echo']), the app catalog still has no /tool/echo."""
+    """After generate(tools=['mcp:tool/echo']), the app catalog still has no /tool.v2/echo."""
     ai = Genkit()
     pm, _ = define_scripted_model(ai)
 
@@ -390,7 +374,9 @@ async def test_generate_mcp_tool_does_not_leave_tool_v2_on_the_app() -> None:
         return inp.x
 
     # Create an Action directly — NOT registered in root via register_action
-    dap_only_action = Action(name='dap_only_tool', kind=ActionKind.TOOL, fn=tool_fn, metadata={'name': 'dap_only_tool'})
+    dap_only_action = Action(
+        name='dap_only_tool', kind=ActionKind.TOOL_V2, fn=tool_fn, metadata={'name': 'dap_only_tool'}
+    )
 
     async def dap_fn() -> DapValue:
         return {'tool': [dap_only_action]}
@@ -406,12 +392,12 @@ async def test_generate_mcp_tool_does_not_leave_tool_v2_on_the_app() -> None:
     )
 
     # Root registry should NOT have dap_only_tool cached — it was never registered there
-    root_tools = ai._registry._entries.get(ActionKind.TOOL, {})
+    root_tools = ai._registry._entries.get(ActionKind.TOOL_V2, {})
     assert 'dap_only_tool' not in root_tools
     root_catalog = await ai._registry.list_actions()
     assert '/dynamic-action-provider/mcp' in root_catalog
     assert '/dynamic-action-provider/mcp:tool/dap_only_tool' in root_catalog
-    assert '/tool/dap_only_tool' not in root_catalog
+    assert '/tool.v2/dap_only_tool' not in root_catalog
 
 
 @pytest.mark.asyncio
@@ -437,10 +423,10 @@ async def test_generate_mcp_tool_star_can_run_a_tool_from_that_provider() -> Non
         return f'b:{inp.x}'
 
     tool_a = ai._registry.register_action(
-        name='tool_a', kind=ActionKind.TOOL, fn=tool_a_fn, metadata={'name': 'tool_a'}
+        name='tool_a', kind=ActionKind.TOOL_V2, fn=tool_a_fn, metadata={'name': 'tool_a'}
     )
     tool_b = ai._registry.register_action(
-        name='tool_b', kind=ActionKind.TOOL, fn=tool_b_fn, metadata={'name': 'tool_b'}
+        name='tool_b', kind=ActionKind.TOOL_V2, fn=tool_b_fn, metadata={'name': 'tool_b'}
     )
 
     async def dap_fn() -> DapValue:
@@ -483,8 +469,8 @@ async def test_generate_mcp2_tool_star_runs_mcp2_when_both_have_echo() -> None:
         return 'echo 2'
 
     # Detached Actions (not registered in root registry directly)
-    echo1_action = Action(name='echo', kind=ActionKind.TOOL, fn=echo1_fn, metadata={'name': 'echo'})
-    echo2_action = Action(name='echo', kind=ActionKind.TOOL, fn=echo2_fn, metadata={'name': 'echo'})
+    echo1_action = Action(name='echo', kind=ActionKind.TOOL_V2, fn=echo1_fn, metadata={'name': 'echo'})
+    echo2_action = Action(name='echo', kind=ActionKind.TOOL_V2, fn=echo2_fn, metadata={'name': 'echo'})
 
     async def dap1_fn() -> DapValue:
         return {'tool': [echo1_action]}
@@ -536,7 +522,7 @@ async def test_generate_mcp_tool_echo_runs_mcp_echo_not_the_local_echo() -> None
         call_log.append('mcp')
         return 'mcp'
 
-    mcp_echo = Action(name='echo', kind=ActionKind.TOOL, fn=mcp_echo_fn, metadata={'name': 'echo'})
+    mcp_echo = Action(name='echo', kind=ActionKind.TOOL_V2, fn=mcp_echo_fn, metadata={'name': 'echo'})
 
     async def dap_fn() -> DapValue:
         return {'tool': [mcp_echo]}
@@ -590,7 +576,7 @@ async def test_unknown_mcp_tool_fails_before_the_model() -> None:
     async def echo_fn(x: str) -> str:
         return x
 
-    echo = Action(name='echo', kind=ActionKind.TOOL, fn=echo_fn, metadata={'name': 'echo'})
+    echo = Action(name='echo', kind=ActionKind.TOOL_V2, fn=echo_fn, metadata={'name': 'echo'})
 
     async def dap_fn() -> DapValue:
         return {'tool': [echo]}
@@ -624,7 +610,7 @@ async def test_generate_mcp_star_and_local_tool_a_same_name_raises() -> None:
     async def dap_tool_a_fn() -> str:
         return 'mcp'
 
-    dap_tool_a = Action(name='toolA', kind=ActionKind.TOOL, fn=dap_tool_a_fn, metadata={'name': 'toolA'})
+    dap_tool_a = Action(name='toolA', kind=ActionKind.TOOL_V2, fn=dap_tool_a_fn, metadata={'name': 'toolA'})
 
     async def dap_fn() -> DapValue:
         return {'tool': [dap_tool_a]}
@@ -660,7 +646,7 @@ async def test_generate_local_tool_a_then_mcp_star_same_name_raises() -> None:
     async def dap_tool_a_fn() -> str:
         return 'mcp'
 
-    dap_tool_a = Action(name='toolA', kind=ActionKind.TOOL, fn=dap_tool_a_fn, metadata={'name': 'toolA'})
+    dap_tool_a = Action(name='toolA', kind=ActionKind.TOOL_V2, fn=dap_tool_a_fn, metadata={'name': 'toolA'})
 
     async def dap_fn() -> DapValue:
         return {'tool': [dap_tool_a]}

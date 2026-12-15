@@ -273,7 +273,7 @@ def _decode_media_payload(url: str) -> bytes:
         raise GenkitError(message=f'bedrock: decode base64 media: {e}', status='INVALID_ARGUMENT') from e
 
 
-def media_to_block(part: Part) -> dict[str, Any]:
+def media_to_block(part: Part, doc_counter: list[int] | None = None) -> dict[str, Any]:
     """Converts a media part to an image or document content block."""
     media = part.media
     if media is None:
@@ -287,7 +287,7 @@ def media_to_block(part: Part) -> dict[str, Any]:
         return {
             'document': {
                 'format': document_format,
-                'name': 'document',
+                'name': _next_document_name(doc_counter) if doc_counter is not None else 'document',
                 'source': {'bytes': payload},
             }
         }
@@ -534,7 +534,7 @@ def _part_to_blocks(part: Part, doc_counter: list[int] | None = None) -> list[di
     request; the response side fails loud instead.
     """
     if part.media is not None:
-        return [media_to_block(part)]
+        return [media_to_block(part, doc_counter)]
     tool_request = part.tool_request
     if tool_request is not None:
         return [
@@ -587,6 +587,7 @@ def convert_messages(
     """
     converse_messages: list[dict[str, Any]] = []
     system: list[dict[str, Any]] = []
+    doc_counter = [0]
     for message in messages or []:
         if message is None:
             continue
@@ -597,7 +598,6 @@ def convert_messages(
         # errors even when its message converts to nothing.
         role = to_bedrock_role(message.role)
         blocks: list[dict[str, Any]] = []
-        doc_counter = [0]
         for part in message.content or []:
             if part is None:
                 continue

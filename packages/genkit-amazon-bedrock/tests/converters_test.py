@@ -1119,3 +1119,26 @@ def test_tool_response_error_status_from_metadata(metadata: dict | None, expecte
     part = Part.from_tool_response('run', output='failed', ref='call-err', metadata=metadata)
     result = _tool_result_from_part(part)
     assert result['status'] == expected_status
+
+
+def test_document_names_unique_across_media_and_multi_turn_tool_results() -> None:
+    pdf_b64 = base64.b64encode(b'%PDF-1.4 fake').decode()
+    pdf_part = Part.from_media(f'data:application/pdf;base64,{pdf_b64}', content_type='application/pdf')
+    request = ModelRequest(
+        messages=[
+            Message(role=Role.USER, content=[pdf_part]),
+            Message(
+                role=Role.TOOL,
+                content=[Part.from_tool_response('read1', output='ok', ref='c1', content=[pdf_part])],
+            ),
+            Message(
+                role=Role.TOOL,
+                content=[Part.from_tool_response('read2', output='ok', ref='c2', content=[pdf_part])],
+            ),
+        ]
+    )
+    kwargs = build_converse_request('amazon.nova-lite-v1:0', request)
+    first_doc = kwargs['messages'][0]['content'][0]['document']['name']
+    second_doc = kwargs['messages'][1]['content'][0]['toolResult']['content'][1]['document']['name']
+    third_doc = kwargs['messages'][2]['content'][0]['toolResult']['content'][1]['document']['name']
+    assert [first_doc, second_doc, third_doc] == ['document', 'document-2', 'document-3']

@@ -16,7 +16,7 @@
 
 """The /v1/responses request body ai.generate sends."""
 
-from typing import Any
+from typing import Any, Generic, TypeVar
 
 import pytest
 from genkit_openai import OpenAI, OpenAIConfig
@@ -29,6 +29,8 @@ from genkit import FinishReason, Genkit, GenkitError, Media, Message, ModelRespo
 from genkit.model import ToolResponse
 
 MODEL = OpenAI.responses_model('gpt-5-nano')
+
+T = TypeVar('T')
 
 
 def _failed(result: ModelResponse, status: str) -> str:
@@ -333,6 +335,46 @@ async def test_object_output_schema_is_strict_json_schema() -> None:
     assert text_format['strict'] is True
     assert text_format['schema']['additionalProperties'] is False
     assert result.output == Dish(name='pho', price=12.5)
+
+
+class Page(BaseModel, Generic[T]):
+    """One page of results."""
+
+    items: list[T]
+
+
+@pytest.mark.asyncio
+async def test_generic_model_title_becomes_a_valid_format_name() -> None:
+    """Page[Dish] goes out as Page_Dish, since format names take only letters, digits, '_' and '-'."""
+    server = ResponsesServer(response([message('{"items": []}')]))
+
+    await server.genkit().generate(model=MODEL, prompt='Dishes', output_schema=Page[Dish])
+
+    assert server.bodies[0]['text']['format']['name'] == 'Page_Dish'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('title', 'name'),
+    [
+        ('Menu item', 'Menu_item'),
+        ('Dict[str, list[int]]', 'Dict_str_list_int'),
+        ('order-v2_final', 'order-v2_final'),
+        ('d' * 70, 'd' * 64),
+        ('\u83dc\u5355', 'Response'),
+        (None, 'Response'),
+    ],
+)
+async def test_format_name_from_schema_title(title: str | None, name: str) -> None:
+    """Other characters become '_', the name stops at 64 characters, and an empty result falls back."""
+    server = ResponsesServer(response([message('{"dish": "pho"}')]))
+    schema: dict[str, Any] = {'type': 'object', 'properties': {'dish': {'type': 'string'}}, 'required': ['dish']}
+    if title is not None:
+        schema['title'] = title
+
+    await server.genkit().generate(model=MODEL, prompt='A dish', output_schema=schema)
+
+    assert server.bodies[0]['text']['format']['name'] == name
 
 
 @pytest.mark.asyncio

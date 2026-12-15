@@ -18,6 +18,7 @@
 
 import copy
 import enum
+import re
 from typing import Any, Final, cast
 
 from genkit_openai._models._model import OpenAIModel, _strict_view, _token_count, _unwrap_output
@@ -130,6 +131,19 @@ def _usage(usage: dict[str, Any] | None) -> GenerationUsage:
 
 _LOGPROBS_INCLUDE = 'message.output_text.logprobs'
 
+# text.format names take letters, digits, '_' and '-', up to 64 characters.
+_FORMAT_NAME_DISALLOWED = re.compile(r'[^A-Za-z0-9_-]+')
+_FORMAT_NAME_MAX_LENGTH = 64
+_DEFAULT_FORMAT_NAME = 'Response'
+
+
+def _format_name(title: object) -> str:
+    """The ``text.format`` name for a schema title, such as ``Page_Dish`` for ``Page[Dish]``."""
+    if not isinstance(title, str):
+        return _DEFAULT_FORMAT_NAME
+    name = _FORMAT_NAME_DISALLOWED.sub('_', title).strip('_')[:_FORMAT_NAME_MAX_LENGTH]
+    return name or _DEFAULT_FORMAT_NAME
+
 
 def _failure_status(code: object) -> StatusName:
     if code == 'vector_store_timeout':
@@ -178,7 +192,7 @@ class OpenAIResponsesModel:
         sent = copy.deepcopy(wrap_schema_root(schema) if wrapped else schema)
         if strict:
             sent = _ensure_strict_json_schema(sent, path=(), root=sent)
-        name = schema.get('title', 'Response')
+        name = _format_name(schema.get('title'))
         return {'type': 'json_schema', 'name': name, 'schema': sent, 'strict': strict}, wrapped
 
     def _body(self, request: ModelRequest, config: OpenAIConfig) -> tuple[dict[str, Any], bool]:

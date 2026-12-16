@@ -24,6 +24,7 @@ import re
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, Literal, TypeAlias, cast
 
+import httpx
 from openai import APIError, AsyncOpenAI
 from openai.types import Model as OpenAIModelEntry
 from pydantic import BaseModel
@@ -377,9 +378,14 @@ _LISTED_EXCEPTIONS = frozenset({'gpt-6-cyber'})
 _OPENAI_HOST = 'api.openai.com'
 
 
-def _is_openai_host(host: str) -> bool:
-    """Report whether a base URL host is OpenAI's API, including regional hosts such as ``eu.api.openai.com``."""
-    host = host.rstrip('.')
+def _is_openai_host(url: httpx.URL) -> bool:
+    """Report whether a base URL is OpenAI's API over ``https`` on the default port.
+
+    The host is ``api.openai.com`` or a regional ``*.api.openai.com`` host such as ``eu.api.openai.com``.
+    """
+    if url.scheme != 'https' or url.port is not None:
+        return False
+    host = url.host.rstrip('.')
     return host == _OPENAI_HOST or host.endswith(f'.{_OPENAI_HOST}')
 
 
@@ -857,7 +863,7 @@ class OpenAI(Plugin):
             if not self._uses_mistral_names(client):
                 config = OpenAIModel._normalize_config(request.config or {})
                 wire_model = config.model or config.version or name
-                on_openai = _is_openai_host(client.base_url.host)
+                on_openai = _is_openai_host(client.base_url)
                 transport = resolve_transport(
                     requested=config.transport,
                     plugin_default=self._transport,
@@ -986,7 +992,7 @@ class OpenAI(Plugin):
 
         actions: list[Action] = []
         client = self._runtime_client()
-        on_openai = _is_openai_host(client.base_url.host)
+        on_openai = _is_openai_host(client.base_url)
         try:
             models_ = await client.models.list()
         except APIError as e:

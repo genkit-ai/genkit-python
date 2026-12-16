@@ -95,12 +95,15 @@ async def test_responses_only_model_behind_another_host_stays_on_chat() -> None:
         ('https://eu.api.openai.com/v1', '/v1/responses'),
         ('https://us.api.openai.com/v1', '/v1/responses'),
         ('https://jp.api.openai.com/v1', '/v1/responses'),
+        ('https://api.openai.com:443/v1', '/v1/responses'),
+        ('http://api.openai.com/v1', '/v1/chat/completions'),
+        ('https://api.openai.com:8443/v1', '/v1/chat/completions'),
         ('https://api.openai.com.proxy.example/v1', '/v1/chat/completions'),
         ('https://notapi.openai.com/v1', '/v1/chat/completions'),
     ],
 )
 async def test_curated_default_applies_only_on_openai_hosts(base_url: str, path: str) -> None:
-    """api.openai.com and every *.api.openai.com host count as OpenAI's own; lookalike hosts don't."""
+    """api.openai.com and every *.api.openai.com host count as OpenAI's own over https on the default port."""
     server = ResponsesServer()
     ai = server.genkit(base_url=base_url)
 

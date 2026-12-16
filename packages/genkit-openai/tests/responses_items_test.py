@@ -486,6 +486,7 @@ def test_a_replayed_message_is_always_assistant_output() -> None:
         'mcp_approval_response',
         'item_reference',
         'compaction_trigger',
+        'configuration_update',
     ],
 )
 def test_an_input_only_item_is_not_replayed(item_type: str) -> None:

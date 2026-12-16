@@ -63,6 +63,7 @@ _INPUT_ONLY_ITEM_TYPES: Final = frozenset({
     'mcp_approval_response',
     'item_reference',
     'compaction_trigger',
+    'configuration_update',
 })
 
 

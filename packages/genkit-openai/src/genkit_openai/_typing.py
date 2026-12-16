@@ -392,9 +392,9 @@ class OpenAIConfig(ModelConfig):
 
     tools: list[dict[str, Any]] | None = None
 
-    @field_validator('previous_response_id', mode='before')
+    @field_validator('previous_response_id', 'reasoning_summary', mode='before')
     @classmethod
-    def _empty_response_id_is_unset(cls, value: object) -> object:
+    def _empty_string_is_unset(cls, value: object) -> object:
         return None if value == '' else value
 
     @field_validator('tools', mode='before')

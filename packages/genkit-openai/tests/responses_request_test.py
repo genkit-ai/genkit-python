@@ -119,6 +119,24 @@ async def test_empty_previous_response_id_and_tools_are_unset(config: dict[str, 
     assert [item['role'] for item in body['input']] == ['user', 'assistant', 'user']
 
 
+@pytest.mark.parametrize(
+    ('config', 'reasoning'),
+    [
+        ({'reasoningSummary': ''}, None),
+        ({'reasoningSummary': None}, None),
+        ({'reasoningSummary': '', 'reasoningEffort': 'low'}, {'effort': 'low'}),
+    ],
+)
+@pytest.mark.asyncio
+async def test_empty_reasoning_summary_is_unset(config: dict[str, Any], reasoning: dict[str, str] | None) -> None:
+    """An empty reasoning_summary sends no reasoning.summary."""
+    server = ResponsesServer()
+
+    await server.genkit().generate(model=MODEL, prompt='hi', config=config)
+
+    assert server.bodies[0].get('reasoning') == reasoning
+
+
 @pytest.mark.parametrize('config', [{'previousResponseId': []}, {'tools': ''}])
 @pytest.mark.asyncio
 async def test_wrong_typed_empty_previous_response_id_and_tools_are_rejected(config: dict[str, Any]) -> None:

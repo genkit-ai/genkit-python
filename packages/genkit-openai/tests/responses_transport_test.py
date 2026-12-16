@@ -183,11 +183,18 @@ async def test_chat_rejects_responses_only_fields(config: dict[str, Any]) -> Non
 
 @pytest.mark.parametrize(
     'config',
-    [{'previousResponseId': ''}, {'previousResponseId': None}, {'tools': []}, {'tools': None}],
+    [
+        {'previousResponseId': ''},
+        {'previousResponseId': None},
+        {'reasoningSummary': ''},
+        {'reasoningSummary': None},
+        {'tools': []},
+        {'tools': None},
+    ],
 )
 @pytest.mark.asyncio
 async def test_chat_treats_empty_responses_only_fields_as_unset(config: dict[str, Any]) -> None:
-    """An empty or null previous_response_id or tools is not refused on Chat Completions and is not sent."""
+    """An empty or null previous_response_id, reasoning_summary or tools is not refused on chat and is not sent."""
     server = ResponsesServer()
     ai = server.genkit()
 

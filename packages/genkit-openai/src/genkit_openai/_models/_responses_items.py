@@ -233,16 +233,24 @@ def _is_stored(message: Message) -> bool:
     return _openai_metadata(message).get('stored') is True
 
 
-def chain_point(messages: list[Message], previous_response_id: str) -> tuple[int, str] | None:
-    """Where a request chained on ``previous_response_id`` continues, as a message index and a ``responseId``.
+def chain_point(messages: list[Message], previous_response_id: str | None) -> tuple[int, str] | None:
+    """Where a chained request continues, as a message index and a ``responseId``.
 
-    The chain starts at the newest model message whose ``responseId`` is
-    ``previous_response_id``, or that comes from a stored response whose
-    ``previousResponseId`` is ``previous_response_id``. It continues at the
-    newest model message from a stored response from that message on, else at
-    that message with ``previous_response_id``. None when no model message
-    matches.
+    Without ``previous_response_id``, the request chains on the newest model
+    message from a stored response. With it, the chain starts at the newest
+    model message whose ``responseId`` is ``previous_response_id``, or that
+    comes from a stored response whose ``previousResponseId`` is
+    ``previous_response_id``. It continues at the newest model message from a
+    stored response from that message on, else at that message with
+    ``previous_response_id``. None when no model message matches.
     """
+
+    def newest_stored(start: int) -> tuple[int, str] | None:
+        for index in range(len(messages) - 1, start - 1, -1):
+            response_id = _response_id(messages[index])
+            if response_id is not None and _is_stored(messages[index]):
+                return index, response_id
+        return None
 
     def matches(message: Message) -> bool:
         response_id = _response_id(message)
@@ -251,14 +259,12 @@ def chain_point(messages: list[Message], previous_response_id: str) -> tuple[int
             or (_is_stored(message) and _openai_metadata(message).get('previousResponseId') == previous_response_id)
         )
 
+    if previous_response_id is None:
+        return newest_stored(0)
     start = next((i for i in range(len(messages) - 1, -1, -1) if matches(messages[i])), None)
     if start is None:
         return None
-    for index in range(len(messages) - 1, start - 1, -1):
-        response_id = _response_id(messages[index])
-        if response_id is not None and _is_stored(messages[index]):
-            return index, response_id
-    return start, previous_response_id
+    return newest_stored(start) or (start, previous_response_id)
 
 
 def _text_of(message: Message, role: str) -> str:

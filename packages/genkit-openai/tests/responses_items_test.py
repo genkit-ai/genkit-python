@@ -409,16 +409,14 @@ def test_a_repeated_stored_image_is_dropped(stateless: bool) -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize(('store', 'replayed'), [(None, []), (True, ['ig_1'])])
 async def test_second_turn_replays_a_generated_image_only_when_stored(store: bool | None, replayed: list[str]) -> None:
-    """A two-turn image chat sends the image back only when the first turn was stored."""
+    """A second turn that does not chain sends the image back only when the first turn was stored."""
     server = ResponsesServer(response([_IMAGE]), response([message('Done.')]))
     ai = server.genkit()
     config = {'store': store} if store is not None else {}
 
     first = await ai.generate(model=MODEL, prompt='draw a cat', config=config)
     await ai.generate(
-        model=MODEL,
-        messages=[*first.messages, Message(role=Role.USER, content=[Part.from_text('make it blue')])],
-        config=config,
+        model=MODEL, messages=[*first.messages, Message(role=Role.USER, content=[Part.from_text('make it blue')])]
     )
 
     second = server.bodies[1]['input']

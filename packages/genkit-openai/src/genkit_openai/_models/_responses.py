@@ -277,7 +277,7 @@ class OpenAIResponsesModel:
         messages = request.messages
         previous_response_id: str | None = None
         chained_after = -1
-        if config.previous_response_id is not None:
+        if config.previous_response_id is not None or config.store is True:
             point = chain_point(messages, config.previous_response_id)
             chained_after, previous_response_id = point or (-1, config.previous_response_id)
         store = config.store if config.store is not None else previous_response_id is not None

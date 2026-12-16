@@ -210,7 +210,10 @@ class OpenAIConfig(ModelConfig):
 
         store: Store completion for distillation/evals. On Responses, unset
             sends ``false`` (history is replayed from the messages), or
-            ``true`` with ``previous_response_id``.
+            ``true`` with ``previous_response_id``. ``true`` also chains on
+            the newest model message from a stored response in the history
+            and sends only the leading system messages and the messages
+            after it.
             See: https://platform.openai.com/docs/api-reference/chat/create#chat-create-store
 
         metadata: Key-value pairs for the object (up to 16).

@@ -774,6 +774,60 @@ async def test_the_turn_after_a_store_false_turn_chains_on_the_stored_response()
 
 
 @pytest.mark.asyncio
+async def test_store_true_chains_on_the_newest_stored_response() -> None:
+    """With store true and no previousResponseId, the newest stored model message is chained on."""
+    server = ResponsesServer()
+    messages = _history()
+    messages[4] = _turn('2', 'resp_new', stored=False)
+
+    await server.genkit().generate(model=MODEL, messages=messages, config={'store': True})
+
+    body = server.bodies[0]
+    assert body['previous_response_id'] == 'resp_old'
+    assert body['store'] is True
+    assert body['instructions'] == 'Be brief.'
+    assert body['input'] == [
+        {'role': 'user', 'content': [{'type': 'input_text', 'text': 'two'}]},
+        {'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': '2', 'annotations': []}]},
+        {'role': 'user', 'content': [{'type': 'input_text', 'text': 'three'}]},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_store_true_without_a_stored_response_sends_every_message() -> None:
+    """With store true and no stored model message in the history, nothing is chained on and every message is sent."""
+    server = ResponsesServer()
+    messages = _history()
+    messages[2] = _turn('1', 'resp_old', stored=False)
+    messages[4] = _turn('2', None)
+
+    await server.genkit().generate(model=MODEL, messages=messages, config={'store': True})
+
+    body = server.bodies[0]
+    assert 'previous_response_id' not in body
+    assert body['store'] is True
+    assert len(body['input']) == 5
+
+
+@pytest.mark.asyncio
+async def test_a_store_true_tool_loop_chains_on_each_response() -> None:
+    """In a stored tool loop, turn 2 chains on turn 1's response and sends only the tool output."""
+    server = ResponsesServer(
+        response([function_call('lookup_menu', {'input': 'pho'})], response_id='resp_a'),
+        response([message('In stock.')], response_id='resp_b', previous_response_id='resp_a'),
+    )
+    ai = _with_tools(server)
+
+    result = await ai.generate(model=MODEL, prompt='pho?', tools=['lookup_menu'], config={'store': True})
+
+    assert result.text == 'In stock.'
+    assert [b.get('previous_response_id') for b in server.bodies] == [None, 'resp_a']
+    assert server.bodies[1]['input'] == [
+        {'type': 'function_call_output', 'call_id': 'call_1', 'output': 'pho: in stock'}
+    ]
+
+
+@pytest.mark.asyncio
 async def test_a_configured_id_not_in_the_history_is_chained_on_with_every_message() -> None:
     """Stored model messages in the history do not replace a configured id that none of them has."""
     server = ResponsesServer()

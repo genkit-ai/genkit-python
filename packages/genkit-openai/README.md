@@ -120,6 +120,12 @@ res = await ai.generate(
   there on, else on that message, and sends only the leading system messages
   and the messages after the one it chains on. Otherwise it chains on
   `previous_response_id` and sends every message.
+- With `store: True` and no `previous_response_id`, the request chains on the
+  newest model message from a stored response in the history, and sends only
+  the leading system messages and the messages after it, so a stored tool loop
+  sends only the tool output. With no such message it sends every message. A
+  chained request never sends the messages up to the one it chains on, so
+  edits to them have no effect.
 - With `previous_response_id` and `store: False`, the request still chains,
   but OpenAI does not keep the new response, so no later request can chain on
   it. Keep `previous_response_id` on the stored response: the next turn chains

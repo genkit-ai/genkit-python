@@ -27,7 +27,7 @@ from genkit_openai._models._utils import _base_id
 from genkit_openai._typing import OpenAIConfig
 
 from genkit import GenkitError
-from genkit.model import ModelRequest
+from genkit.model import ModelRequest, ModelSupports
 from genkit.plugin_api import Action
 
 Transport: TypeAlias = Literal['chat_completions', 'responses']
@@ -91,12 +91,18 @@ def check_chat_completions_config(config: OpenAIConfig, *, offers_responses: boo
         )
 
 
-def check_chat_completions_tools(*, model: str, request: ModelRequest, on_openai: bool) -> None:
-    """Raise INVALID_ARGUMENT for function tools on a model that takes them only on OpenAI's Responses API.
+def check_chat_completions_tools(
+    *, model: str, request: ModelRequest, on_openai: bool, supports: ModelSupports | None
+) -> None:
+    """Raise INVALID_ARGUMENT for function tools that OpenAI's Chat Completions refuses for ``model``.
 
-    Behind another host the request goes out unchanged, since a gateway may serve tools for the same id.
+    That is a model that takes them only on the Responses API, or one whose catalog
+    ``supports`` has ``tools=False``. Behind another host the request goes out unchanged,
+    since a gateway may serve tools for the same id.
     """
-    if on_openai and request.tools and _matches(model, CHAT_COMPLETIONS_NO_TOOLS_MODELS):
+    if not (on_openai and request.tools):
+        return
+    if _matches(model, CHAT_COMPLETIONS_NO_TOOLS_MODELS):
         raise GenkitError(
             status='INVALID_ARGUMENT',
             message=(
@@ -104,6 +110,8 @@ def check_chat_completions_tools(*, model: str, request: ModelRequest, on_openai
                 f"Set config transport='responses' or use OpenAI.responses_model({model!r})."
             ),
         )
+    if supports is not None and supports.tools is False:
+        raise GenkitError(status='INVALID_ARGUMENT', message=f'{model} does not support tools')
 
 
 def drop_responses_options(action: Action) -> None:

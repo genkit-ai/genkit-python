@@ -296,8 +296,33 @@ async def test_no_tools_model_refuses_tools_on_a_regional_openai_host() -> None:
 
 
 @pytest.mark.asyncio
-async def test_no_tools_model_sends_tools_to_a_gateway_on_chat() -> None:
-    """Behind a custom base URL the no-tools list does not apply; the chat request goes out with its tools."""
+@pytest.mark.parametrize(
+    ('model', 'config'),
+    [
+        ('gpt-5-search-api', {}),
+        ('gpt-5-search-api-2025-10-14', {}),
+        ('gpt-5.5', {'version': 'gpt-5-search-api'}),
+    ],
+)
+async def test_tools_off_catalog_model_refuses_tools_on_chat(model: str, config: dict[str, Any]) -> None:
+    """On OpenAI's host, tools for a wire model whose catalog entry has tools=False fail; nothing is sent."""
+    server = ResponsesServer()
+    ai = server.genkit()
+
+    @ai.tool()
+    async def lookup_menu(dish: str) -> str:
+        """Look up a dish."""
+        return dish
+
+    response = await ai.generate(model=f'openai/{model}', prompt='hi', tools=['lookup_menu'], config=config)
+    assert 'does not support tools' in _failed(response, 'INVALID_ARGUMENT')
+    assert server.requests == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('model', ['gpt-6-astra', 'gpt-5-search-api'])
+async def test_no_tools_model_sends_tools_to_a_gateway_on_chat(model: str) -> None:
+    """Behind a custom base URL no Chat Completions tools check applies; the request goes out with its tools."""
     server = ResponsesServer()
     ai = server.genkit(base_url='https://gateway.example.com/v1')
 
@@ -306,7 +331,7 @@ async def test_no_tools_model_sends_tools_to_a_gateway_on_chat() -> None:
         """Look up a dish."""
         return dish
 
-    await ai.generate(model='openai/gpt-6-astra', prompt='hi', tools=['lookup_menu'])
+    await ai.generate(model=f'openai/{model}', prompt='hi', tools=['lookup_menu'])
 
     assert server.paths == ['/v1/chat/completions']
     assert server.requests[0][1]['tools'][0]['function']['name'] == 'lookup_menu'

@@ -872,7 +872,12 @@ class OpenAI(Plugin):
                 )
                 if transport == 'responses':
                     return await OpenAIResponsesModel(name, client, supports=info.supports).generate(request, ctx)
-                check_chat_completions_tools(model=wire_model, request=request, on_openai=on_openai)
+                check_chat_completions_tools(
+                    model=wire_model,
+                    request=request,
+                    on_openai=on_openai,
+                    supports=_chat_model_info(wire_model).supports,
+                )
             openai_model = OpenAIModelHandler(
                 OpenAIModel(
                     name,

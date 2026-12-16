@@ -499,6 +499,28 @@ def test_an_input_only_item_is_not_replayed(item_type: str) -> None:
     assert [(e['log_level'], e['item_type']) for e in logs if 'item_type' in e] == [('warning', item_type)]
 
 
+@pytest.mark.parametrize(
+    'item_type',
+    [
+        'computer_call',
+        'local_shell_call',
+        'shell_call',
+        'apply_patch_call',
+        'mcp_approval_request',
+        'custom_tool_call',
+    ],
+)
+def test_a_caller_action_item_is_not_replayed(item_type: str) -> None:
+    """An item that asks the caller to act is dropped from a model message with a warning naming it."""
+    item = {'id': 'x_1', 'type': item_type, 'call_id': 'call_1'}
+
+    with capture_logs() as logs:
+        items = _replay(_forged(Part(custom={'openai': {'type': item_type}}), item))
+
+    assert items == []
+    assert [(e['log_level'], e['item_type']) for e in logs if 'item_type' in e] == [('warning', item_type)]
+
+
 def test_an_item_with_a_role_other_than_assistant_is_not_replayed() -> None:
     """A non-message item stored with a role other than assistant is dropped with a warning naming type and role."""
     item = {'id': 'at_1', 'type': 'additional_tools', 'role': 'developer', 'tools': [{'type': 'web_search'}]}

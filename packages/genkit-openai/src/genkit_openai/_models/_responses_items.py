@@ -285,6 +285,16 @@ def _input_only(env: Item) -> bool:
     return True
 
 
+def _caller_action(env: Item) -> bool:
+    if env['type'] not in CALLER_ACTION_ITEM_TYPES:
+        return False
+    logger.warning(
+        'Not sending an item from a model message back to OpenAI: the plugin cannot handle it',
+        item_type=env['type'],
+    )
+    return True
+
+
 def _foreign_role(env: Item) -> bool:
     role = env.get('role')
     if env['type'] == 'message' or role is None or role == 'assistant':
@@ -355,7 +365,7 @@ def _model_items(message: Message, *, stateless: bool) -> list[Item]:
             )
             open_item = None
         elif part.custom is not None and env is not None:
-            if env['type'] != 'function_call' and not _input_only(env):
+            if env['type'] != 'function_call' and not _input_only(env) and not _caller_action(env):
                 items.append(copy.deepcopy(env))
             open_item = None
         else:

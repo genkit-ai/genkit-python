@@ -177,7 +177,7 @@ def parts_from_output(output: list[Item], *, response_completed: bool) -> tuple[
             parts.append(_function_call_part(item, response_completed=response_completed))
         else:
             parts.append(_custom_part(item))
-    return parts, ''.join(refusals) if refusals else None
+    return parts, '\n'.join(refusals) if refusals else None
 
 
 def _text_of(message: Message, role: str) -> str:

@@ -288,6 +288,19 @@ async def test_refusal_is_blocked_with_finish_message() -> None:
 
 
 @pytest.mark.asyncio
+async def test_refusals_are_joined_by_newlines() -> None:
+    """Refusals across entries and messages make one finish message, one refusal per line."""
+    first = message(content=[{'type': 'refusal', 'refusal': 'No.'}, {'type': 'refusal', 'refusal': 'Not that.'}])
+    second = message(item_id='msg_2', content=[{'type': 'refusal', 'refusal': 'Still no.'}])
+    server = ResponsesServer(response([first, second]))
+
+    result = await server.genkit().generate(model=MODEL, prompt='hi')
+
+    assert result.finish_reason == FinishReason.BLOCKED
+    assert result.finish_message == 'No.\nNot that.\nStill no.'
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ('reason', 'finish_reason'),
     [

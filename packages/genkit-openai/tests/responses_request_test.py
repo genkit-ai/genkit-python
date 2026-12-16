@@ -421,6 +421,29 @@ async def test_strict_false_reaches_text_format_only() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('output', [{}, {'output_format': 'json'}, {'output_format': 'text'}])
+async def test_strict_true_without_an_output_schema_is_refused(output: dict[str, Any]) -> None:
+    """strict=True with no JSON output schema fails before anything is sent."""
+    server = ResponsesServer()
+
+    result = await server.genkit().generate(model=MODEL, prompt='hi', config={'strict': True}, **output)
+
+    assert "strict=True needs output_format='json' and an output_schema" in _failed(result, 'INVALID_ARGUMENT')
+    assert server.requests == []
+
+
+@pytest.mark.asyncio
+async def test_strict_false_without_an_output_schema_is_not_sent() -> None:
+    """strict=False with no output schema sends no text.format."""
+    server = ResponsesServer()
+
+    await server.genkit().generate(model=MODEL, prompt='hi', config={'strict': False})
+
+    assert 'text' not in server.bodies[0]
+    assert 'strict' not in server.bodies[0]
+
+
+@pytest.mark.asyncio
 async def test_schema_less_json_uses_json_object() -> None:
     """output_format='json' with no schema sends json_object."""
     server = ResponsesServer(response([message('{}')]))

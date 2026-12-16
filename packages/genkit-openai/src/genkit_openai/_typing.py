@@ -243,7 +243,8 @@ class OpenAIConfig(ModelConfig):
             See: https://platform.openai.com/docs/api-reference/responses/create#responses-create-reasoning
 
         strict: Responses only. Whether the output schema is enforced
-            strictly (``text.format.strict``). Defaults to true.
+            strictly (``text.format.strict``). Defaults to true. ``True``
+            without a JSON output schema raises.
 
         tools: Responses only. Not supported yet on the Responses transport:
             setting it raises ``UNIMPLEMENTED``.

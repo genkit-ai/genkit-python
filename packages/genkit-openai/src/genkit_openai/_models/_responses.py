@@ -220,6 +220,11 @@ class OpenAIResponsesModel:
             raise _unimplemented('config tools')
         if config.previous_response_id is not None:
             raise _unimplemented('previous_response_id')
+        if config.strict is True and not (request.output_format == 'json' and request.output_schema):
+            raise GenkitError(
+                status='INVALID_ARGUMENT',
+                message="strict=True needs output_format='json' and an output_schema",
+            )
         extra = dict(config.extra or {})
         if extra:
             check_extra_body(extra, managed=_MANAGED_BODY_FIELDS, label='openai', hints=_MANAGED_FIELD_HINTS)

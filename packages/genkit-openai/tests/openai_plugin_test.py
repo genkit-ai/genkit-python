@@ -108,7 +108,7 @@ GPT_6_ASTRA_SUPPORTS = {
 
 
 def test_gpt_6_astra_catalog_entry() -> None:
-    """gpt-6-astra advertises tools: the Responses API takes them, and the chat path refuses them itself."""
+    """gpt-6-astra advertises tools: Responses takes them, and Chat Completions on OpenAI's host refuses them."""
     info = SUPPORTED_OPENAI_MODELS['gpt-6-astra']
 
     assert info.label == 'OpenAI - gpt-6-astra'
@@ -212,12 +212,12 @@ async def test_shut_down_chat_id_resolves_by_name_with_generic_info(model: str) 
         ('gpt-6-sol', True),
         ('gpt-6-luna', True),
         ('gpt-6.1-terra', True),
-        # Tools on Responses only; the chat path refuses them before the request.
+        # Responses takes their tools; Chat Completions on OpenAI's host refuses them before the request.
         ('gpt-6-astra', True),
         ('gpt-6.1-sol', True),
     ],
 )
-def test_new_chat_models_declare_chat_completions_tool_support(model: KnownGpt, tools: bool) -> None:
+def test_new_chat_models_declare_tool_support(model: KnownGpt, tools: bool) -> None:
     """New GPT-5.x and GPT-6 entries say whether OpenAI takes function tools for them."""
     supports = SUPPORTED_OPENAI_MODELS[model].supports
     assert supports is not None

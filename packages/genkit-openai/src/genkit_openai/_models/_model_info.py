@@ -148,7 +148,7 @@ SUPPORTED_OPENAI_MODELS: dict[KnownGpt, ModelInfo] = {
     'gpt-5-search-api': _info('gpt-5-search-api', GPT_SEARCH_MODEL_SUPPORTS),
     'chat-latest': _info('chat-latest', MULTIMODAL_MODEL_SUPPORTS),
     # --- GPT-6 ---
-    # gpt-6-astra and gpt-6.1-sol take function tools on Responses only; the chat path refuses them.
+    # gpt-6-astra and gpt-6.1-sol take function tools on Responses; Chat Completions on OpenAI's host refuses them.
     'gpt-6-astra': _info('gpt-6-astra', GPT_REASONING_MODEL_SUPPORTS),
     'gpt-6-sol': _info('gpt-6-sol', GPT_REASONING_MODEL_SUPPORTS),
     'gpt-6-luna': _info('gpt-6-luna', GPT_REASONING_MODEL_SUPPORTS),

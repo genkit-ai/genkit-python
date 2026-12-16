@@ -102,8 +102,8 @@ res = await ai.generate(
   the plugin can't answer an approval request.
 - `store` decides whether OpenAI keeps the new response. Unset, it is false,
   so requests are stateless and replay the history from the messages, unless
-  `previous_response_id` is set, which makes it true. With `store: false`, the
-  request also sends
+  `previous_response_id` is set, which makes it true. With `store: false`, a
+  request to a reasoning model also sends
   `include: ['reasoning.encrypted_content']`, merged with any `include` you
   pass, so reasoning can be sent back on the next turn. The reply
   keeps each output item in `part.metadata['openai']['item']`, without the
@@ -129,9 +129,10 @@ res = await ai.generate(
   unstored response is not sent back on the next turn.
 - Citations are in `part.metadata['openai']['annotations']`.
 - `previous_response_id`, `reasoning_summary`, `strict` and `tools` work only
-  on Responses and raise on Chat Completions. Chat Completions fields with no
-  Responses counterpart (`seed`, `stop_sequences`, `frequency_penalty`, ...)
-  are not sent to Responses.
+  on Responses and raise on Chat Completions. On Responses,
+  `stop_sequences` (unless empty), `response_format`, `n` (unless 1) and
+  `seed` raise `INVALID_ARGUMENT`, and the other Chat Completions-only fields
+  (`frequency_penalty`, `logit_bias`, ...) are not sent.
 - `gpt-6-astra` and `gpt-6.1-sol` take function tools only on Responses. A
   tool request to them on Chat Completions raises `INVALID_ARGUMENT`.
 - Behind another `base_url` the default stays Chat Completions; set

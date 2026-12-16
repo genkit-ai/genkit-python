@@ -877,7 +877,7 @@ async def execute_wait_until_completed(*, agent: Agent, step: WaitUntilCompleted
 
 
 # Gated spec capabilities this runtime implements; see SpecTest.requires.
-SUPPORTED_REQUIRES: frozenset[str] = frozenset()
+SUPPORTED_REQUIRES: frozenset[str] = frozenset({'tool-request-streaming'})
 
 
 @pytest.mark.asyncio

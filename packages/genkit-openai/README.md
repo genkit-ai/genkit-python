@@ -140,7 +140,8 @@ res = await ai.generate(
   `seed` raise `INVALID_ARGUMENT`, and the other Chat Completions-only fields
   (`frequency_penalty`, `logit_bias`, ...) are not sent.
 - `gpt-6-astra` and `gpt-6.1-sol` take function tools only on Responses. A
-  tool request to them on Chat Completions raises `INVALID_ARGUMENT`.
+  tool request to them on Chat Completions raises `INVALID_ARGUMENT` on
+  OpenAI's own host; behind another `base_url` it goes out unchanged.
 - Behind another `base_url` the default stays Chat Completions; set
   `transport='responses'` for a gateway that serves it.
 

@@ -334,6 +334,23 @@ async def test_a_generated_image_streams_when_its_item_is_done() -> None:
 
 
 @pytest.mark.asyncio
+async def test_an_image_call_with_an_empty_result_streams_no_media() -> None:
+    """An image call whose result is empty has no image, so no media chunk or part comes back."""
+    image = {'id': 'ig_1', 'type': 'image_generation_call', 'status': 'completed', 'result': ''}
+    events = [
+        {'type': 'response.output_item.done', 'output_index': 0, 'item': image},
+        _completed(response([image, message('No image.')])),
+    ]
+    server = ResponsesServer(sse(events))
+
+    chunks, result = await _stream(server.genkit())
+
+    assert not [p for c in chunks for p in c.content if p.media is not None]
+    assert result.message is not None
+    assert all(p.media is None for p in result.message.content)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('store', [True, False])
 async def test_streamed_model_message_records_the_store_value_sent(store: bool) -> None:
     """metadata.openai.stored is set on the streaming path too."""

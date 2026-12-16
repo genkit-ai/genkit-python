@@ -40,6 +40,7 @@ from genkit_openai._models._responses_items import (
     OPENAI_METADATA_KEY,
     Item,
     chain_point,
+    has_image,
     image_part,
     input_from_messages,
     parts_from_output,
@@ -444,7 +445,7 @@ class OpenAIResponsesModel:
                 elif event_type == 'response.output_item.done':
                     item = cast(dict[str, Any], event.get('item') or {})
                     call = calls.get(event.get('output_index', -1))
-                    if item.get('type') == 'image_generation_call' and isinstance(item.get('result'), str):
+                    if has_image(item):
                         parts.append(image_part(item))
                     elif item.get('type') == 'function_call' and call is not None and not call['arguments']:
                         call['arguments'] = item.get('arguments') or ''

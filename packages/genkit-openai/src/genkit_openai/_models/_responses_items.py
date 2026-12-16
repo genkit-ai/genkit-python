@@ -30,6 +30,7 @@ import binascii
 import copy
 import json
 import mimetypes
+import re
 from typing import Any, Final, TypeAlias, cast
 from urllib.parse import urlsplit
 
@@ -171,6 +172,12 @@ def _image_type(result: str, output_format: object) -> str:
     return f'image/{output_format}' if isinstance(output_format, str) and output_format else 'image/png'
 
 
+def has_image(item: Item) -> bool:
+    """Whether ``item`` is an ``image_generation_call`` with a non-empty base64 ``result``."""
+    result = item.get('result')
+    return item.get('type') == 'image_generation_call' and isinstance(result, str) and bool(result)
+
+
 def image_part(item: Item) -> Part:
     """A media part for a finished ``image_generation_call`` item, with its envelope."""
     content_type = _image_type(item['result'], item.get('output_format'))
@@ -208,7 +215,7 @@ def parts_from_output(output: list[Item], *, response_completed: bool) -> tuple[
             parts.extend(_reasoning_parts(item))
         elif item_type == 'function_call':
             parts.append(_function_call_part(item, response_completed=response_completed))
-        elif item_type == 'image_generation_call' and isinstance(item.get('result'), str):
+        elif has_image(item):
             parts.append(image_part(item))
         else:
             parts.append(_custom_part(item))
@@ -404,10 +411,13 @@ def _same_item(item: Item, env: Item) -> bool:
     return bool(item_id) and item_id == env.get('id') and item.get('type') == env.get('type')
 
 
+_BASE64_DATA_URL: Final = re.compile(r'data:[^;]+;base64,(.+)')
+
+
 def _base64_of(url: str) -> str | None:
-    if not url.startswith('data:') or ',' not in url:
-        return None
-    return url.split(',', 1)[1]
+    """The base64 data of a data URL, or None when ``url`` is not one."""
+    match = _BASE64_DATA_URL.fullmatch(url)
+    return match.group(1) if match else None
 
 
 def _input_only(env: Item) -> bool:
@@ -498,7 +508,8 @@ def _model_items(message: Message, *, stateless: bool) -> list[Item]:
             })
             open_item = None
         elif part.media is not None:
-            if env is None or env['type'] != 'image_generation_call':
+            image_id = env.get('id') if env is not None and env['type'] == 'image_generation_call' else None
+            if env is None or not isinstance(image_id, str) or not image_id:
                 logger.warning(
                     'Not sending media from a model message back to OpenAI: '
                     'the Responses API takes only text in assistant input.'
@@ -508,7 +519,7 @@ def _model_items(message: Message, *, stateless: bool) -> list[Item]:
             else:
                 logger.warning(
                     'Not replaying a generated image from an unstored response; the API cannot find it',
-                    item_id=env.get('id'),
+                    item_id=image_id,
                 )
             open_item = None
         elif part.custom is not None and env is not None:

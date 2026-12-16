@@ -290,11 +290,12 @@ def test_tool_output_without_content_is_unchanged() -> None:
     ]
 
 
+@pytest.mark.parametrize('url', ['https://example.com/a.png', 'data:image/png,AAAA', 'data:image/png;base64,'])
 @pytest.mark.parametrize('stateless', [True, False])
-def test_a_stored_image_without_a_data_url_is_sent_by_id(stateless: bool) -> None:
-    """A stored image whose media is not a data URL is sent by its id with no result."""
+def test_a_stored_image_without_base64_data_is_sent_by_id(url: str, stateless: bool) -> None:
+    """A stored image whose media is not a base64 data URL is sent by its id with no result."""
     generated = _model_message([_IMAGE])
-    generated.content[0] = Part(media=Media(url='https://example.com/a.png'), metadata=generated.content[0].metadata)
+    generated.content[0] = Part(media=Media(url=url), metadata=generated.content[0].metadata)
 
     items = _replay(generated, stateless=stateless)
 
@@ -344,18 +345,37 @@ def test_an_image_from_an_unstored_response_is_not_replayed(stored: bool | None,
     assert [entry['log_level'] for entry in logs if 'ig_1' in str(entry)] == ['warning']
 
 
+@pytest.mark.parametrize('result', [None, ''])
 @pytest.mark.parametrize('stored', [True, False, None])
 @pytest.mark.parametrize('stateless', [True, False])
-def test_an_image_call_without_an_image_is_not_replayed(stored: bool | None, stateless: bool) -> None:
-    """A failed image call has no image to send back, stored or not, so it is dropped with a warning."""
-    failed = {'id': 'ig_1', 'type': 'image_generation_call', 'status': 'failed', 'result': None}
+def test_an_image_call_without_an_image_is_not_replayed(
+    result: str | None, stored: bool | None, stateless: bool
+) -> None:
+    """An image call with no image becomes no media part and, stored or not, is dropped with a warning."""
+    failed = {'id': 'ig_1', 'type': 'image_generation_call', 'status': 'failed', 'result': result}
     msg = _model_message([failed, message('No image.')], stored=stored)
 
     with capture_logs() as logs:
         items = _replay(msg, stateless=stateless)
 
+    assert all(p.media is None for p in msg.content)
     assert [i['type'] for i in items] == ['message']
     assert [entry['log_level'] for entry in logs if 'ig_1' in str(entry)] == ['warning']
+
+
+@pytest.mark.parametrize('image_id', [None, ''])
+def test_a_stored_image_without_an_id_is_not_replayed(image_id: str | None) -> None:
+    """The API finds a replayed image only by its id, so an image whose item has none is dropped as plain media."""
+    item = {k: v for k, v in _IMAGE.items() if k != 'id'}
+    if image_id is not None:
+        item['id'] = image_id
+    msg = _model_message([item, message('Here it is.')])
+
+    with capture_logs() as logs:
+        items = _replay(msg, stateless=False)
+
+    assert [i['type'] for i in items] == ['message']
+    assert [entry['log_level'] for entry in logs if 'media' in entry['event']] == ['warning']
 
 
 def test_an_image_from_a_stored_response_keeps_its_id_in_mixed_regime() -> None:

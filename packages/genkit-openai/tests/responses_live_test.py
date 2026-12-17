@@ -310,6 +310,40 @@ async def test_prompt_only_previous_response_id_tool_loop_chains_on_each_respons
     assert 'ana' in second.text.lower()
 
 
+async def test_a_store_false_turn_is_replayed_when_store_true_chains_on_the_stored_response(
+    ai: Genkit, recorder: _Recorder
+) -> None:
+    """A store:false turn chains on a stored response; a later store:true turn chains there and resends it."""
+    model = OpenAI.responses_model(NANO_PHASE)
+    first = _ok(await ai.generate(model=model, prompt='My name is Ana.', config={'store': True}))
+    assert first.message is not None
+    response_id = first.message.metadata['openai']['responseId']  # type: ignore[index]
+
+    second = _ok(
+        await ai.generate(
+            model=model,
+            messages=[*first.messages, Message(role=Role.USER, content=[Part.from_text('I live in Lima.')])],
+            config={'previousResponseId': response_id, 'store': False},
+        )
+    )
+    third = _ok(
+        await ai.generate(
+            model=model,
+            messages=[*second.messages, Message(role=Role.USER, content=[Part.from_text('Where do I live?')])],
+            config={'store': True},
+        )
+    )
+
+    bodies = recorder.responses()
+    assert [(b.get('previous_response_id'), b['store']) for b in bodies] == [
+        (None, True),
+        (response_id, False),
+        (response_id, True),
+    ]
+    assert [i.get('role') for i in bodies[2]['input'] if 'role' in i] == ['user', 'assistant', 'user']
+    assert 'lima' in third.text.lower()
+
+
 async def test_dual_transport_model_on_chat_is_unchanged(ai: Genkit, recorder: _Recorder) -> None:
     """gpt-5.4-nano without a transport stays on Chat Completions, tools and streaming included."""
     _ok(await ai.generate(model=OpenAI.gpt(NANO_PHASE), prompt='Weather in Paris?', tools=['get_weather']))

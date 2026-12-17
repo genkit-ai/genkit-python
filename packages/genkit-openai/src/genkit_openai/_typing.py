@@ -54,8 +54,9 @@ class ReasoningEffort(StrEnum):
     MEDIUM = 'medium'
     HIGH = 'high'
     XHIGH = 'xhigh'
-    # Mistral only (its ReasoningEffort has it; OpenAI's doesn't). Refused
-    # before the request for any other target.
+    # Mistral's Chat Completions and some OpenAI models on the Responses API
+    # take it. A Chat Completions request to any other target refuses it
+    # before the request.
     MAX = 'max'
 
 

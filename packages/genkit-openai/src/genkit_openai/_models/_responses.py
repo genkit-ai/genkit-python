@@ -30,7 +30,7 @@ from genkit_openai._models._utils import (
     error_status,
     reraise_openai_error,
 )
-from genkit_openai._typing import OpenAIConfig, ReasoningEffort
+from genkit_openai._typing import OpenAIConfig
 from openai import AsyncOpenAI
 from openai.lib._pydantic import _ensure_strict_json_schema
 
@@ -201,14 +201,6 @@ class OpenAIResponsesModel:
             raise GenkitError(
                 status='INVALID_ARGUMENT',
                 message='stream is not a Responses API setting; call generate_stream() to stream.',
-            )
-        if config.reasoning_effort == ReasoningEffort.MAX:
-            raise GenkitError(
-                status='INVALID_ARGUMENT',
-                message=(
-                    "reasoning_effort='max' is Mistral's; OpenAI's API stops at 'xhigh'. For another host "
-                    "that takes it, pass extra={'reasoning': {'effort': 'max'}}."
-                ),
             )
         if request.tools or any(
             part.tool_request is not None or part.tool_response is not None

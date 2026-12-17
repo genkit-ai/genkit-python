@@ -181,6 +181,16 @@ async def test_system_messages() -> None:
 
 
 @pytest.mark.asyncio
+async def test_max_reasoning_effort_is_sent() -> None:
+    """reasoning_effort='max' goes out as reasoning.effort, for the model to take or refuse."""
+    server = ResponsesServer()
+
+    await server.genkit().generate(model=MODEL, prompt='hi', config={'reasoningEffort': 'max'})
+
+    assert server.bodies[0]['reasoning'] == {'effort': 'max'}
+
+
+@pytest.mark.asyncio
 async def test_declared_fields_map_to_the_wire() -> None:
     """Forwarded fields keep their names; zero sampling values are sent; reasoning and text compose over extra."""
     server = ResponsesServer()
@@ -320,7 +330,6 @@ def test_every_config_field_has_a_responses_rule() -> None:
         {'extra': {'reasoning': ['ab']}},
         {'extra': {'text': 'low'}},
         {'extra': {'include': 'reasoning.encrypted_content'}},
-        {'reasoningEffort': 'max'},
     ],
 )
 async def test_rejected_config(config: dict[str, Any]) -> None:

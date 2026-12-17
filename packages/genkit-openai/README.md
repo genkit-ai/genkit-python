@@ -262,8 +262,9 @@ that differ:
   `top_k` sampling. So are `logprobs=True` and any `top_logprobs`: Mistral's
   models answer "Logprobs are not enabled for this model". `logprobs=False`
   is left out of the request.
-- `reasoning_effort` also takes `'max'`, which Mistral's API declares and
-  OpenAI's doesn't; other targets refuse it before the request goes out.
+- `reasoning_effort` also takes `'max'`, which Mistral's API declares. Other
+  targets refuse it on Chat Completions before the request goes out; `OpenAI()`
+  sends it over the Responses API, where only some models accept it.
   Which values a model accepts varies: Mistral Small takes `none` and `high`,
   Mistral Large `low`, `medium` and `high`.
 - Streaming sends no `stream_options`; Mistral reports usage on the last chunk

@@ -39,6 +39,7 @@ from genkit_openai._models._output_root import OutputStreamUnwrapper, has_object
 from genkit_openai._models._responses_items import (
     OPENAI_METADATA_KEY,
     Item,
+    image_part,
     input_from_messages,
     parts_from_output,
 )
@@ -443,7 +444,9 @@ class OpenAIResponsesModel:
                 elif event_type == 'response.output_item.done':
                     item = cast(dict[str, Any], event.get('item') or {})
                     call = calls.get(event.get('output_index', -1))
-                    if item.get('type') == 'function_call' and call is not None and not call['arguments']:
+                    if item.get('type') == 'image_generation_call' and isinstance(item.get('result'), str):
+                        parts.append(image_part(item))
+                    elif item.get('type') == 'function_call' and call is not None and not call['arguments']:
                         call['arguments'] = item.get('arguments') or ''
                         if call['arguments'] and call['name'] not in wrapped:
                             parts.append(

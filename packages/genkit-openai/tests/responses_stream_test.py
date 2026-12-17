@@ -318,6 +318,22 @@ async def test_fragments_of_two_calls_go_to_the_call_at_their_output_index() -> 
 
 
 @pytest.mark.asyncio
+async def test_a_generated_image_streams_when_its_item_is_done() -> None:
+    """The image arrives as a media chunk once its item is done, not only in the final response."""
+    image = {'id': 'ig_1', 'type': 'image_generation_call', 'status': 'completed', 'result': 'iVBORw0KGgo='}
+    events = [
+        {'type': 'response.output_item.done', 'output_index': 0, 'item': image},
+        _completed(response([image])),
+    ]
+    server = ResponsesServer(sse(events))
+
+    chunks, _ = await _stream(server.genkit())
+
+    media = [p.media for c in chunks for p in c.content if p.media is not None]
+    assert [(m.url, m.content_type) for m in media] == [('data:image/png;base64,iVBORw0KGgo=', 'image/png')]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('store', [True, False])
 async def test_streamed_model_message_records_the_store_value_sent(store: bool) -> None:
     """metadata.openai.stored is set on the streaming path too."""

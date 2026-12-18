@@ -20,9 +20,10 @@ from typing import cast
 
 import pytest
 from genkit_openai._models._model_info import SUPPORTED_OPENAI_MODELS, KnownGpt
-from genkit_openai._models._transport import is_responses_only
+from genkit_openai._models._transport import is_non_streaming, is_responses_only
 from genkit_openai._models._transport_data import (
     CHAT_COMPLETIONS_NO_TOOLS_MODELS,
+    NON_STREAMING_RESPONSES_MODELS,
     RESPONSES_ONLY_MODELS,
 )
 
@@ -45,6 +46,7 @@ def test_curated_lists_are_the_shared_cross_sdk_data() -> None:
         'o3-pro',
         'gpt-5.6-cyber',
     )
+    assert NON_STREAMING_RESPONSES_MODELS == ('o1-pro', 'o3-pro')
     assert CHAT_COMPLETIONS_NO_TOOLS_MODELS == (
         'gpt-6-astra',
         'gpt-6.1-sol',
@@ -54,8 +56,9 @@ def test_curated_lists_are_the_shared_cross_sdk_data() -> None:
 
 
 def test_curated_lists_are_consistent() -> None:
-    """No duplicates, and no-tools ids serve both APIs."""
+    """No duplicates, non-streaming ids are Responses-only, and no-tools ids serve both APIs."""
     assert len(set(RESPONSES_ONLY_MODELS)) == len(RESPONSES_ONLY_MODELS)
+    assert set(NON_STREAMING_RESPONSES_MODELS) <= set(RESPONSES_ONLY_MODELS)
     assert not set(CHAT_COMPLETIONS_NO_TOOLS_MODELS) & set(RESPONSES_ONLY_MODELS)
 
 
@@ -80,3 +83,9 @@ def test_curated_ids_and_suffixed_forms_are_responses_only(model: str) -> None:
 def test_other_ids_are_not_responses_only(model: str) -> None:
     """A shared prefix without the dash boundary does not match."""
     assert not is_responses_only(model)
+
+
+def test_non_streaming_matches_suffixed_ids() -> None:
+    """o3-pro snapshots don't stream; gpt-5-pro does."""
+    assert is_non_streaming('o3-pro-2025-06-10')
+    assert not is_non_streaming('gpt-5-pro')

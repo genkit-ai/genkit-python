@@ -17,7 +17,7 @@
 
 """OpenAI Compatible Models for Genkit."""
 
-from typing import Literal, TypeAlias
+from typing import Final, Literal, TypeAlias
 
 from genkit.model import ConstrainedSupport, ModelInfo, ModelStage, ModelSupports
 
@@ -54,26 +54,6 @@ GPT_REASONING_MODEL_SUPPORTS = ModelSupports(
 GPT_SEARCH_MODEL_SUPPORTS = ModelSupports(
     multiturn=True,
     media=False,
-    tools=False,
-    system_role=True,
-    output=['json', 'text'],
-    constrained=ConstrainedSupport.ALL,
-)
-
-# Chat Completions has no function tools for gpt-6-astra and gpt-6.1-sol; they need Responses.
-GPT_6_NO_TOOLS_MODEL_SUPPORTS = ModelSupports(
-    multiturn=True,
-    media=True,
-    tools=False,
-    system_role=True,
-    output=['json', 'text'],
-    constrained=ConstrainedSupport.ALL,
-)
-
-# OpenAI serves these models only on the Responses API, where the plugin sends no function tools yet.
-RESPONSES_ONLY_MODEL_SUPPORTS = ModelSupports(
-    multiturn=True,
-    media=True,
     tools=False,
     system_role=True,
     output=['json', 'text'],
@@ -158,17 +138,45 @@ SUPPORTED_OPENAI_MODELS: dict[KnownGpt, ModelInfo] = {
     'gpt-5-search-api': _info('gpt-5-search-api', GPT_SEARCH_MODEL_SUPPORTS),
     'chat-latest': _info('chat-latest', MULTIMODAL_MODEL_SUPPORTS),
     # --- GPT-6 ---
-    'gpt-6-astra': _info('gpt-6-astra', GPT_6_NO_TOOLS_MODEL_SUPPORTS),
+    # gpt-6-astra and gpt-6.1-sol take function tools on Responses; Chat Completions on OpenAI's host refuses them.
+    'gpt-6-astra': _info('gpt-6-astra', GPT_REASONING_MODEL_SUPPORTS),
     'gpt-6-sol': _info('gpt-6-sol', GPT_REASONING_MODEL_SUPPORTS),
     'gpt-6-luna': _info('gpt-6-luna', GPT_REASONING_MODEL_SUPPORTS),
-    'gpt-6.1-sol': _info('gpt-6.1-sol', GPT_6_NO_TOOLS_MODEL_SUPPORTS),
+    'gpt-6.1-sol': _info('gpt-6.1-sol', GPT_REASONING_MODEL_SUPPORTS),
     'gpt-6.1-terra': _info('gpt-6.1-terra', GPT_REASONING_MODEL_SUPPORTS),
     # --- Responses API only (gpt-5.3-codex: shutdown 2027-04-01) ---
-    'gpt-5.2-pro': _info('gpt-5.2-pro', RESPONSES_ONLY_MODEL_SUPPORTS),
-    'gpt-5.4-pro': _info('gpt-5.4-pro', RESPONSES_ONLY_MODEL_SUPPORTS),
-    'gpt-5.5-pro': _info('gpt-5.5-pro', RESPONSES_ONLY_MODEL_SUPPORTS),
-    'gpt-5.3-codex': _info('gpt-5.3-codex', RESPONSES_ONLY_MODEL_SUPPORTS, deprecated=True),
+    'gpt-5.2-pro': _info('gpt-5.2-pro', GPT_REASONING_MODEL_SUPPORTS),
+    'gpt-5.4-pro': _info('gpt-5.4-pro', GPT_REASONING_MODEL_SUPPORTS),
+    'gpt-5.5-pro': _info('gpt-5.5-pro', GPT_REASONING_MODEL_SUPPORTS),
+    'gpt-5.3-codex': _info('gpt-5.3-codex', GPT_REASONING_MODEL_SUPPORTS, deprecated=True),
 }
+
+# Catalog ids that emit reasoning items. Non-reasoning models reject the
+# reasoning.encrypted_content include.
+REASONING_MODELS: Final[frozenset[KnownGpt]] = frozenset({
+    'o3',
+    'gpt-5',
+    'gpt-5-mini',
+    'gpt-5-nano',
+    'gpt-5.1',
+    'gpt-5.2',
+    'gpt-5.4',
+    'gpt-5.4-mini',
+    'gpt-5.4-nano',
+    'gpt-5.5',
+    'gpt-5.6-sol',
+    'gpt-5.6-terra',
+    'gpt-5.6-luna',
+    'gpt-6-astra',
+    'gpt-6-sol',
+    'gpt-6-luna',
+    'gpt-6.1-sol',
+    'gpt-6.1-terra',
+    'gpt-5.2-pro',
+    'gpt-5.4-pro',
+    'gpt-5.5-pro',
+    'gpt-5.3-codex',
+})
 
 SUPPORTED_EMBEDDING_MODELS: dict[str, dict] = {
     'text-embedding-3-small': {

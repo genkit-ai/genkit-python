@@ -272,7 +272,7 @@ async def test_chat_body_unchanged_by_transport_and_new_fields() -> None:
     ['gpt-6-astra', 'gpt-6.1-sol', 'gpt-6-astra-healthcare', 'gpt-6.1-sol-healthcare', 'gpt-6-astra-2026-09-15'],
 )
 async def test_no_tools_model_refuses_tools_on_chat_only(model: str) -> None:
-    """Tools on Chat Completions fail naming the transport; nothing is sent."""
+    """Tools on Chat Completions fail naming the transport; the same request on Responses is sent."""
     server = ResponsesServer()
     ai = server.genkit()
 
@@ -284,6 +284,10 @@ async def test_no_tools_model_refuses_tools_on_chat_only(model: str) -> None:
     response = await ai.generate(model=f'openai/{model}', prompt='hi', tools=['lookup_menu'])
     assert 'Responses API' in _failed(response, 'INVALID_ARGUMENT')
     assert server.requests == []
+
+    await ai.generate(model=OpenAI.responses_model(model), prompt='hi', tools=['lookup_menu'])
+    assert server.paths == ['/v1/responses']
+    assert server.bodies[0]['tools'][0]['name'] == 'lookup_menu'
 
 
 @pytest.mark.asyncio
@@ -464,12 +468,11 @@ async def test_published_schema_shows_responses_options_only_where_served() -> N
 
 
 @pytest.mark.asyncio
-async def test_retired_responses_only_id_resolves_with_responses_only_supports() -> None:
-    """A curated id outside the catalog resolves with media, without tools or constrained output."""
+async def test_retired_responses_only_id_resolves_with_reasoning_supports() -> None:
+    """A curated id outside the catalog resolves with tools and media, without constrained output."""
     action = await OpenAI(api_key='k').resolve(ActionKind.MODEL, 'gpt-5.1-codex')
 
     assert action is not None
     supports = cast(dict[str, Any], action.metadata['model'])['supports']
-    assert supports['media'] is True
-    assert supports['tools'] is False
+    assert supports['tools'] is True
     assert 'constrained' not in supports

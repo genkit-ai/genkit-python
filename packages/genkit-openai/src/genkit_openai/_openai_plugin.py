@@ -82,7 +82,7 @@ from genkit_openai._models._mistral import (
 )
 from genkit_openai._models._model import OpenAIModel
 from genkit_openai._models._model_info import (
-    RESPONSES_ONLY_MODEL_SUPPORTS,
+    GPT_REASONING_MODEL_SUPPORTS,
     SUPPORTED_EMBEDDING_MODELS,
     SUPPORTED_OPENAI_MODELS,
     KnownGpt,
@@ -97,7 +97,7 @@ from genkit_openai._models._transport import (
     is_responses_only,
     resolve_transport,
 )
-from genkit_openai._models._utils import _base_id, reraise_openai_error
+from genkit_openai._models._utils import _base_id, _undated, reraise_openai_error
 from genkit_openai._secrets import context_api_key
 from genkit_openai._typing import OpenAIConfig
 
@@ -355,14 +355,6 @@ def _classify_model(name: str) -> _ModelType:
     return _ModelType.CHAT
 
 
-_DATED_SUFFIX = re.compile(r'-\d{4}-\d{2}-\d{2}$')
-
-
-def _undated(name: str) -> str:
-    """The alias of a dated snapshot id such as ``gpt-5-2025-08-07``, or the id unchanged."""
-    return _DATED_SUFFIX.sub('', name)
-
-
 # Ids no host serves through Chat Completions or this plugin's other endpoints.
 _NON_CHAT_COMPLETIONS_PATTERN = re.compile(
     r'^gpt-[\w.-]*realtime|^(omni|text)-moderation|^gpt-live-|^sora'
@@ -505,12 +497,12 @@ def _chat_model_info(name: str) -> ModelInfo:
     """The ModelInfo for a chat model id, or generic info for an id the plugin does not know.
 
     A dated snapshot takes its catalog alias's info and stage, without constrained output, unless it is shut down.
-    A Responses-only id outside the catalog gets the Responses-only supports, also without constrained output.
+    A Responses-only id outside the catalog gets the reasoning-model supports, also without constrained output.
     """
     if info := _known_chat_model_info(name):
         return info
     if is_responses_only(name):
-        supports = RESPONSES_ONLY_MODEL_SUPPORTS.model_copy(update={'constrained': None})
+        supports = GPT_REASONING_MODEL_SUPPORTS.model_copy(update={'constrained': None})
         return ModelInfo(label=f'OpenAI - {name}', supports=supports)
     return get_default_openai_model_info(name)
 

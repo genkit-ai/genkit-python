@@ -18,11 +18,13 @@
 
 from typing import Any, Literal, TypeAlias, cast
 
+from genkit_openai._models._model_info import REASONING_MODELS
 from genkit_openai._models._transport_data import (
     CHAT_COMPLETIONS_NO_TOOLS_MODELS,
+    NON_STREAMING_RESPONSES_MODELS,
     RESPONSES_ONLY_MODELS,
 )
-from genkit_openai._models._utils import _base_id
+from genkit_openai._models._utils import _base_id, _undated
 from genkit_openai._typing import OpenAIConfig
 
 from genkit import GenkitError
@@ -46,6 +48,19 @@ def _matches(model: str, bases: tuple[str, ...]) -> bool:
 def is_responses_only(model: str) -> bool:
     """Whether OpenAI serves ``model`` only on the Responses API (``gpt-5.5-pro``, ``gpt-5.5-pro-2026-04-23``)."""
     return _matches(model, RESPONSES_ONLY_MODELS)
+
+
+def is_non_streaming(model: str) -> bool:
+    """Whether the Responses API rejects ``stream=True`` for ``model``."""
+    return _matches(model, NON_STREAMING_RESPONSES_MODELS)
+
+
+def is_reasoning_model(model: str) -> bool:
+    """Whether ``model`` is Responses-only, or a catalogued reasoning model or a dated snapshot of one.
+
+    Any other id is not, even a reasoning model the catalog does not list yet.
+    """
+    return is_responses_only(model) or _undated(_base_id(model)) in REASONING_MODELS
 
 
 def resolve_transport(

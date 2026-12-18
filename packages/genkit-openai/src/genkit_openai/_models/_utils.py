@@ -120,6 +120,14 @@ def _base_id(name: str) -> str:
     return name.split(':')[1] if name.startswith('ft:') else name
 
 
+_DATED_SUFFIX = re.compile(r'-\d{4}-\d{2}-\d{2}$')
+
+
+def _undated(name: str) -> str:
+    """The alias of a dated snapshot id such as ``gpt-5-2025-08-07``, or the id unchanged."""
+    return _DATED_SUFFIX.sub('', name)
+
+
 def strip_markdown_fences(text: str) -> str:
     r"""Strip markdown code fences from a JSON response.
 

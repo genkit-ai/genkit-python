@@ -117,6 +117,26 @@ def _base_id(name: str) -> str:
     return name.split(':')[1] if name.startswith('ft:') else name
 
 
+_FORMAT_NAME_SEPARATORS = re.compile(r'[^A-Za-z0-9_-]+')
+_FORMAT_NAME_MAX_LENGTH = 64
+
+
+def schema_format_name(schema: Mapping[str, Any]) -> str:
+    """The schema's ``title`` as a ``json_schema`` response format name.
+
+    OpenAI only accepts names of letters, digits, ``_`` and ``-``, at most 64
+    characters long. A run of any other character between allowed ones becomes
+    a single ``_`` and one at either end is dropped, so ``Page[Dish]`` goes out
+    as ``Page_Dish``. A title that has none of the allowed characters, or no
+    title at all, gives ``Response``.
+    """
+    title = schema.get('title')
+    if not isinstance(title, str):
+        return 'Response'
+    words = (word for word in _FORMAT_NAME_SEPARATORS.split(title) if word)
+    return '_'.join(words)[:_FORMAT_NAME_MAX_LENGTH] or 'Response'
+
+
 def strip_markdown_fences(text: str) -> str:
     r"""Strip markdown code fences from a JSON response.
 

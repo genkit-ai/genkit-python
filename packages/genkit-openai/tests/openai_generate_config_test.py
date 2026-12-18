@@ -19,11 +19,12 @@
 import asyncio
 import base64
 import json
-from typing import Any, cast
+from typing import Any, Generic, TypeVar, cast
 
 import httpx
 import pytest
 from genkit_openai import OpenAI
+from pydantic import BaseModel
 
 from genkit import FinishReason, Genkit, GenkitError, Part
 from genkit.plugin_api import ActionKind
@@ -812,3 +813,24 @@ async def test_catalog_alias_relies_on_response_format_only(ai: Genkit, server: 
     body = server.bodies()[-1]
     assert body['response_format']['type'] == 'json_schema'
     assert 'Output should be in JSON format' not in json.dumps(body['messages'])
+
+
+T = TypeVar('T')
+
+
+class Dish(BaseModel):
+    name: str
+
+
+class Page(BaseModel, Generic[T]):
+    items: list[T]
+
+
+@pytest.mark.asyncio
+async def test_generic_model_title_goes_out_as_a_valid_format_name(ai: Genkit, server: _OpenAIServer) -> None:
+    """A generic model titled `Page[Dish]` is named `Page_Dish`; the schema keeps its title."""
+    await ai.generate(model='openai/gpt-4o-mini', prompt='List one dish.', output_schema=Page[Dish])
+
+    json_schema = server.bodies()[-1]['response_format']['json_schema']
+    assert json_schema['name'] == 'Page_Dish'
+    assert json_schema['schema']['title'] == 'Page[Dish]'

@@ -35,6 +35,7 @@ from genkit_openai._models._utils import (
     extract_response_metadata,
     parse_data_uri_content_type,
     reraise_openai_error,
+    schema_format_name,
 )
 from openai import APIConnectionError, APIError, APIResponseValidationError, APIStatusError, APITimeoutError
 from openai.types.chat import ChatCompletion, ChatCompletionChunk
@@ -1000,3 +1001,28 @@ class TestExtractResponseMetadata:
         """An empty id, model or fingerprint is treated as absent."""
         completion = make_completion(id='', model='', system_fingerprint='')
         assert extract_response_metadata(completion) == {}
+
+
+@pytest.mark.parametrize(
+    ('schema', 'expected'),
+    [
+        ({'title': 'Person'}, 'Person'),
+        ({'title': 'snake_case-and-dash_9'}, 'snake_case-and-dash_9'),
+        ({'title': '_Private'}, '_Private'),
+        ({'title': 'Page[Dish]'}, 'Page_Dish'),
+        ({'title': 'Page[Dict[str, int]]'}, 'Page_Dict_str_int'),
+        ({'title': 'Menu Item'}, 'Menu_Item'),
+        ({'title': '  Menu  item  '}, 'Menu_item'),
+        ({'title': 'Caf\u00e9 order'}, 'Caf_order'),
+        ({'title': 'A' * 65}, 'A' * 64),
+        ({'title': ' '.join(['word'] * 20)}, '_'.join(['word'] * 20)[:64]),
+        ({'title': '   '}, 'Response'),
+        ({'title': '[]'}, 'Response'),
+        ({'title': ''}, 'Response'),
+        ({'title': 7}, 'Response'),
+        ({}, 'Response'),
+    ],
+)
+def test_schema_format_name(schema: dict[str, object], expected: str) -> None:
+    """The schema title becomes a name of [A-Za-z0-9_-], at most 64 characters, or `Response`."""
+    assert schema_format_name(schema) == expected

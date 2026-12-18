@@ -78,23 +78,23 @@ CHAT_ONLY_FIELDS: Final = (
     'presence_penalty',
     'logit_bias',
     'logprobs',
-    'modalities',
-    'audio',
     'prediction',
     'stream_options',
-    'web_search_options',
     'top_k',
 )
 
-# Chat Completions fields that set where the reply stops, its format, how many replies come back, or
-# whether sampling repeats. The Responses API takes none of them from config (its text.format comes
-# from the request's output format), so a value other than the one mapped here, which asks for nothing
-# beyond the Responses default, raises INVALID_ARGUMENT.
+# Chat Completions fields that set where the reply stops, its format or modalities, how many replies
+# come back, whether sampling repeats, or whether the model searches the web. The Responses API takes
+# none of them from config (its text.format comes from the request's output format), so a value other
+# than the one mapped here, which asks for nothing beyond the Responses default, raises INVALID_ARGUMENT.
 REFUSED_CHAT_FIELDS: Final[dict[str, object]] = {
     'stop_sequences': [],
     'response_format': None,
     'n': 1,
     'seed': None,
+    'modalities': ['text'],
+    'audio': None,
+    'web_search_options': None,
 }
 
 _INCOMPLETE_REASONS: dict[str, FinishReason] = {

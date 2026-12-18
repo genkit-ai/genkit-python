@@ -241,7 +241,7 @@ async def test_declared_fields_map_to_the_wire() -> None:
 
 @pytest.mark.asyncio
 async def test_chat_only_fields_are_not_sent() -> None:
-    """Chat Completions fields with no Responses counterpart are dropped; n=1 and empty stopSequences pass."""
+    """Chat-only fields are dropped, and n=1, empty stopSequences and text-only modalities pass."""
     server = ResponsesServer()
 
     await server.genkit().generate(
@@ -254,6 +254,7 @@ async def test_chat_only_fields_are_not_sent() -> None:
             'logitBias': {'1': 1},
             'logprobs': True,
             'stopSequences': [],
+            'modalities': ['text'],
             'topK': 3,
         },
     )
@@ -269,6 +270,12 @@ async def test_chat_only_fields_are_not_sent() -> None:
         ({'n': 2}, "n can't be sent to the Responses API"),
         ({'seed': 7}, "seed can't be sent to the Responses API"),
         ({'seed': 7, 'stopSequences': ['END']}, "stopSequences, seed can't be sent to the Responses API"),
+        ({'modalities': ['text', 'audio']}, "modalities can't be sent to the Responses API"),
+        (
+            {'modalities': ['text', 'audio'], 'audio': {'voice': 'alloy', 'format': 'wav'}},
+            "modalities, audio can't be sent to the Responses API",
+        ),
+        ({'webSearchOptions': {}}, "webSearchOptions can't be sent to the Responses API"),
         (
             {'responseFormat': {'type': 'json_object'}},
             "responseFormat can't be sent to the Responses API; call generate() with "
@@ -277,7 +284,7 @@ async def test_chat_only_fields_are_not_sent() -> None:
     ],
 )
 async def test_chat_fields_that_change_the_output_are_refused(config: dict[str, Any], message: str) -> None:
-    """stopSequences, responseFormat, n and seed fail by name instead of being dropped."""
+    """Fields that change the reply, such as stopSequences or modalities, fail by name instead of being dropped."""
     server = ResponsesServer()
 
     result = await server.genkit().generate(model=MODEL, prompt='hi', config=config)

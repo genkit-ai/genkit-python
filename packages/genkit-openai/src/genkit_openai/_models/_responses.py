@@ -39,6 +39,9 @@ from genkit_openai._models._output_root import OutputStreamUnwrapper, has_object
 from genkit_openai._models._responses_items import (
     OPENAI_METADATA_KEY,
     Item,
+    chain_point,
+    has_image,
+    image_part,
     input_from_messages,
     parts_from_output,
 )
@@ -141,12 +144,6 @@ def _function_tool(tool: ToolDefinition) -> dict[str, Any]:
     }
 
 
-def _unimplemented(feature: str) -> GenkitError:
-    return GenkitError(
-        status='UNIMPLEMENTED', message=f'The Genkit OpenAI plugin does not support {feature} on the Responses API yet.'
-    )
-
-
 def _usage(usage: dict[str, Any] | None) -> GenerationUsage:
     if not usage:
         return GenerationUsage()
@@ -239,10 +236,6 @@ class OpenAIResponsesModel:
             )
         if request.tool_choice not in (None, 'auto', 'required', 'none'):
             raise GenkitError(status='INVALID_ARGUMENT', message=f'Unknown tool_choice {request.tool_choice!r}.')
-        if config.tools is not None:
-            raise _unimplemented('config tools')
-        if config.previous_response_id is not None:
-            raise _unimplemented('previous_response_id')
         if config.strict is True and not (request.output_format == 'json' and request.output_schema):
             raise GenkitError(
                 status='INVALID_ARGUMENT',
@@ -282,18 +275,25 @@ class OpenAIResponsesModel:
             logger.debug('Chat Completions fields not sent to the Responses API', fields=dropped)
 
         messages = request.messages
-        store = config.store if config.store is not None else False
+        previous_response_id: str | None = None
+        chained_after = -1
+        if config.previous_response_id is not None or config.store is True:
+            point = chain_point(messages, config.previous_response_id)
+            chained_after, previous_response_id = point or (-1, config.previous_response_id)
+        store = config.store if config.store is not None else previous_response_id is not None
 
         wrapped_tools = _wrapped_tool_names(request.tools)
         if wrapped_tools:
             messages = _wrap_tool_inputs(messages, wrapped_tools)
-        instructions, items = input_from_messages(messages, stateless=not store)
+        instructions, items = input_from_messages(messages, stateless=not store, chained_after=chained_after)
 
         body: dict[str, Any] = {'model': self._wire_model(config), 'input': items, 'store': store}
         extra_instructions = extra.pop('instructions', None)
         joined = [text for text in (instructions, extra_instructions) if text]
         if joined:
             body['instructions'] = '\n\n'.join(joined)
+        if previous_response_id is not None:
+            body['previous_response_id'] = previous_response_id
         for name in _FORWARDED_FIELDS:
             value = getattr(config, name)
             if value is not None:
@@ -325,7 +325,7 @@ class OpenAIResponsesModel:
         if include:
             body['include'] = include
 
-        tools = [_function_tool(t) for t in request.tools or []]
+        tools = [_function_tool(t) for t in request.tools or []] + list(config.tools or [])
         if tools:
             body['tools'] = tools
             tool_choice = _effective_tool_choice(request)
@@ -369,11 +369,13 @@ class OpenAIResponsesModel:
         if not message.content and finish_reason is FinishReason.STOP:
             raise ValueError('Unable to determine content part')
 
+        recorded: dict[str, Any] = {'responseId': response.get('id'), 'stored': stored}
+        previous_response_id = response.get('previous_response_id')
+        if isinstance(previous_response_id, str) and previous_response_id:
+            recorded['previousResponseId'] = previous_response_id
         return ModelResponse(
             request=request,
-            message=message.model_copy(
-                update={'metadata': {OPENAI_METADATA_KEY: {'responseId': response.get('id'), 'stored': stored}}}
-            ),
+            message=message.model_copy(update={'metadata': {OPENAI_METADATA_KEY: recorded}}),
             finish_reason=finish_reason,
             finish_message=finish_message,
             usage=_usage(cast(dict[str, Any] | None, response.get('usage'))),
@@ -443,7 +445,9 @@ class OpenAIResponsesModel:
                 elif event_type == 'response.output_item.done':
                     item = cast(dict[str, Any], event.get('item') or {})
                     call = calls.get(event.get('output_index', -1))
-                    if item.get('type') == 'function_call' and call is not None and not call['arguments']:
+                    if has_image(item):
+                        parts.append(image_part(item))
+                    elif item.get('type') == 'function_call' and call is not None and not call['arguments']:
                         call['arguments'] = item.get('arguments') or ''
                         if call['arguments'] and call['name'] not in wrapped:
                             parts.append(

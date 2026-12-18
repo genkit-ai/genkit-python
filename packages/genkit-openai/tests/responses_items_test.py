@@ -45,6 +45,13 @@ def _output() -> list[dict[str, Any]]:
         {'id': 'ci_1', 'type': 'code_interpreter_call', 'status': 'completed', 'code': 'print(1)', 'container_id': 'c'},
         {'id': 'mcp_1', 'type': 'mcp_call', 'name': 'menu', 'arguments': '{}', 'server_label': 's', 'output': 'x'},
         {'id': 'new_1', 'type': 'future_item', 'payload': {'a': 1}},
+        {
+            'id': 'ig_1',
+            'type': 'image_generation_call',
+            'status': 'completed',
+            'output_format': 'webp',
+            'result': 'UklG',
+        },
         cited,
     ]
 
@@ -95,7 +102,11 @@ def test_parts_and_envelopes() -> None:
         {'openai': {'type': 'mcp_call'}},
         {'openai': {'type': 'future_item'}},
     ]
-    cited, rest = parts[8], parts[9]
+    image = parts[8]
+    assert image.media is not None
+    assert image.media.url == 'data:image/webp;base64,UklG'
+    assert 'result' not in image.metadata['openai']['item']  # type: ignore[index]
+    cited, rest = parts[9], parts[10]
     assert cited.text == 'Pho'
     assert cited.metadata == {
         'openai': {
@@ -180,8 +191,8 @@ def test_an_item_id_is_never_sent_twice() -> None:
     assert [[e['text'] for e in i['content']] for i in items] == [['a'], ['b'], ['c'], ['d']]
 
 
-def test_media_in_a_model_turn_is_dropped() -> None:
-    """Assistant input takes only text, so model media is dropped with a warning."""
+def test_media_in_a_model_turn_without_a_generated_image_is_dropped() -> None:
+    """Assistant input takes only text, so model media with no image envelope is dropped with a warning."""
     plain = Message(
         role=Role.MODEL, content=[Part(media=Media(url='https://example.com/a.png')), Part.from_text('Here it is.')]
     )
@@ -279,6 +290,18 @@ def test_tool_output_without_content_is_unchanged() -> None:
     ]
 
 
+@pytest.mark.parametrize('url', ['https://example.com/a.png', 'data:image/png,AAAA', 'data:image/png;base64,'])
+@pytest.mark.parametrize('stateless', [True, False])
+def test_a_stored_image_without_base64_data_is_sent_by_id(url: str, stateless: bool) -> None:
+    """A stored image whose media is not a base64 data URL is sent by its id with no result."""
+    generated = _model_message([_IMAGE])
+    generated.content[0] = Part(media=Media(url=url), metadata=generated.content[0].metadata)
+
+    items = _replay(generated, stateless=stateless)
+
+    assert items == [{'id': 'ig_1', 'type': 'image_generation_call', 'status': 'completed', 'result': None}]
+
+
 def test_message_metadata_that_is_not_a_mapping_is_ignored() -> None:
     """A model message whose openai metadata is not a dict replays as unstored."""
     msg = Message(role=Role.MODEL, content=[Part.from_text('hi')], metadata={'openai': 'oops'})
@@ -303,6 +326,103 @@ def test_mixed_regime_drops_reasoning_without_encrypted_content() -> None:
     assert items[1]['id'] == 'rs_2'
     assert items[2]['id'] == 'msg_2'
     assert _replay(stored, stateless=False)[0]['id'] == 'rs_1'
+
+
+_IMAGE = {'id': 'ig_1', 'type': 'image_generation_call', 'status': 'completed', 'result': 'AAAA'}
+
+
+@pytest.mark.parametrize('stored', [False, None])
+@pytest.mark.parametrize('stateless', [True, False])
+def test_an_image_from_an_unstored_response_is_not_replayed(stored: bool | None, stateless: bool) -> None:
+    """The API finds a replayed image only by the id of a stored response; an unstored one is dropped with a warning."""
+    msg = _model_message([_IMAGE, message('Here it is.')], stored=stored)
+
+    with capture_logs() as logs:
+        items = _replay(msg, stateless=stateless)
+
+    assert [i['type'] for i in items] == ['message']
+    assert msg.content[0].media is not None
+    assert [entry['log_level'] for entry in logs if 'ig_1' in str(entry)] == ['warning']
+
+
+@pytest.mark.parametrize('result', [None, ''])
+@pytest.mark.parametrize('stored', [True, False, None])
+@pytest.mark.parametrize('stateless', [True, False])
+def test_an_image_call_without_an_image_is_not_replayed(
+    result: str | None, stored: bool | None, stateless: bool
+) -> None:
+    """An image call with no image becomes no media part and, stored or not, is dropped with a warning."""
+    failed = {'id': 'ig_1', 'type': 'image_generation_call', 'status': 'failed', 'result': result}
+    msg = _model_message([failed, message('No image.')], stored=stored)
+
+    with capture_logs() as logs:
+        items = _replay(msg, stateless=stateless)
+
+    assert all(p.media is None for p in msg.content)
+    assert [i['type'] for i in items] == ['message']
+    assert [entry['log_level'] for entry in logs if 'ig_1' in str(entry)] == ['warning']
+
+
+@pytest.mark.parametrize('image_id', [None, ''])
+def test_a_stored_image_without_an_id_is_not_replayed(image_id: str | None) -> None:
+    """The API finds a replayed image only by its id, so an image whose item has none is dropped as plain media."""
+    item = {k: v for k, v in _IMAGE.items() if k != 'id'}
+    if image_id is not None:
+        item['id'] = image_id
+    msg = _model_message([item, message('Here it is.')])
+
+    with capture_logs() as logs:
+        items = _replay(msg, stateless=False)
+
+    assert [i['type'] for i in items] == ['message']
+    assert [entry['log_level'] for entry in logs if 'media' in entry['event']] == ['warning']
+
+
+def test_an_image_from_a_stored_response_keeps_its_id_in_mixed_regime() -> None:
+    """Replayed with store false, a stored image keeps its id while the rest of its turn loses theirs."""
+    msg = _model_message([reasoning('r', encrypted=None), _IMAGE, message('Here it is.')])
+
+    items = _replay(msg)
+
+    assert [(i['type'], i.get('id')) for i in items] == [('image_generation_call', 'ig_1'), ('message', None)]
+    assert items[0]['result'] == 'AAAA'
+
+
+@pytest.mark.parametrize('stateless', [True, False])
+def test_a_repeated_stored_image_is_dropped(stateless: bool) -> None:
+    """The API needs a stored image's id and rejects a repeated one, so a repeat is dropped with a warning."""
+    first = _model_message([_IMAGE, message('Here it is.')])
+    again = _model_message([_IMAGE, message('Here it is again.', item_id='msg_2')])
+
+    with capture_logs() as logs:
+        items = _replay(first, again, stateless=stateless)
+
+    assert [(i['type'], i.get('id')) for i in items] == [
+        ('image_generation_call', 'ig_1'),
+        ('message', 'msg_1'),
+        ('message', 'msg_2'),
+    ]
+    assert again.content[0].media is not None
+    assert [entry['log_level'] for entry in logs if 'ig_1' in str(entry)] == ['warning']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('store', 'replayed'), [(None, []), (True, ['ig_1'])])
+async def test_second_turn_replays_a_generated_image_only_when_stored(store: bool | None, replayed: list[str]) -> None:
+    """A second turn that does not chain sends the image back only when the first turn was stored."""
+    server = ResponsesServer(response([_IMAGE]), response([message('Done.')]))
+    ai = server.genkit()
+    config = {'store': store} if store is not None else {}
+
+    first = await ai.generate(model=MODEL, prompt='draw a cat', config=config)
+    await ai.generate(
+        model=MODEL, messages=[*first.messages, Message(role=Role.USER, content=[Part.from_text('make it blue')])]
+    )
+
+    second = server.bodies[1]['input']
+    assert [i['id'] for i in second if i.get('type') == 'image_generation_call'] == replayed
+    assert first.message is not None
+    assert first.message.content[0].media is not None
 
 
 @pytest.mark.asyncio
@@ -331,7 +451,7 @@ async def test_response_mapping() -> None:
     assert (usage.input_tokens, usage.output_tokens, usage.total_tokens) == (10, 20, 30)
     assert (usage.thoughts_tokens, usage.cached_content_tokens) == (8, 4)
     assert result.raw == reply
-    assert _replay(result.message) == _output()
+    assert _replay(result.message) == [i for i in _output() if i['type'] != 'image_generation_call']
 
 
 @pytest.mark.asyncio
@@ -676,12 +796,38 @@ def test_a_compaction_item_round_trips() -> None:
 def test_explicit_null_data_does_not_turn_a_part_into_text() -> None:
     """A part that carries ``data: None`` beside its real kind replays as that kind."""
     call = Part.model_validate({'toolRequest': {'name': 'lookup_menu', 'ref': 'call_1', 'input': {}}, 'data': None})
-    search = _model_message([{'id': 'ws_1', 'type': 'web_search_call', 'status': 'completed'}]).content[0]
-    search = Part.model_validate({**search.model_dump(by_alias=True, exclude_none=True), 'data': None})
+    image = _model_message([
+        {'id': 'ig_1', 'type': 'image_generation_call', 'status': 'completed', 'result': 'AAAA'}
+    ]).content[0]
+    image = Part.model_validate({**image.model_dump(by_alias=True, exclude_none=True), 'data': None})
 
-    items = _replay(Message(role=Role.MODEL, content=[call, search]))
+    items = _replay(Message(role=Role.MODEL, content=[call, image], metadata={'openai': {'stored': True}}))
 
-    assert [i['type'] for i in items] == ['function_call', 'web_search_call']
+    assert [i['type'] for i in items] == ['function_call', 'image_generation_call']
+
+
+@pytest.mark.parametrize(
+    ('result', 'output_format', 'content_type'),
+    [
+        ('/9j/4AAQSkZJRg==', None, 'image/jpeg'),
+        ('iVBORw0KGgoAAAANSUhEUg==', 'webp', 'image/png'),
+        ('UklGRiQAAABXRUJQVlA4', None, 'image/webp'),
+        ('R0lGODlhAQABAA==', None, 'image/gif'),
+        ('AAAA', 'webp', 'image/webp'),
+        ('AAAA', None, 'image/png'),
+    ],
+)
+def test_generated_image_type_comes_from_its_bytes(result: str, output_format: str | None, content_type: str) -> None:
+    """The image's own bytes name its type; output_format, then png, are the fallbacks."""
+    item: dict[str, Any] = {'id': 'ig_1', 'type': 'image_generation_call', 'status': 'completed', 'result': result}
+    if output_format is not None:
+        item['output_format'] = output_format
+
+    media = _model_message([item]).content[0].media
+
+    assert media is not None
+    assert media.content_type == content_type
+    assert media.url == f'data:{content_type};base64,{result}'
 
 
 @pytest.mark.asyncio

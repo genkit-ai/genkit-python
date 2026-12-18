@@ -30,6 +30,7 @@ import binascii
 import copy
 import json
 import mimetypes
+import re
 from typing import Any, Final, TypeAlias, cast
 from urllib.parse import urlsplit
 
@@ -149,6 +150,43 @@ def _function_call_part(item: Item, *, response_completed: bool) -> Part:
     )
 
 
+_IMAGE_SIGNATURES: Final = (
+    (b'\x89PNG\r\n\x1a\n', 'image/png'),
+    (b'\xff\xd8\xff', 'image/jpeg'),
+    (b'GIF8', 'image/gif'),
+)
+
+
+def _image_type(result: str, output_format: object) -> str:
+    """The generated image's type from its leading bytes, else ``output_format``, else png."""
+    head_b64 = result[:24]
+    try:
+        head = base64.b64decode(head_b64 + '=' * (-len(head_b64) % 4))
+    except (binascii.Error, ValueError):
+        head = b''
+    for signature, content_type in _IMAGE_SIGNATURES:
+        if head.startswith(signature):
+            return content_type
+    if head[:4] == b'RIFF' and head[8:12] == b'WEBP':
+        return 'image/webp'
+    return f'image/{output_format}' if isinstance(output_format, str) and output_format else 'image/png'
+
+
+def has_image(item: Item) -> bool:
+    """Whether ``item`` is an ``image_generation_call`` with a non-empty base64 ``result``."""
+    result = item.get('result')
+    return item.get('type') == 'image_generation_call' and isinstance(result, str) and bool(result)
+
+
+def image_part(item: Item) -> Part:
+    """A media part for a finished ``image_generation_call`` item, with its envelope."""
+    content_type = _image_type(item['result'], item.get('output_format'))
+    return Part(
+        media=Media(url=f'data:{content_type};base64,{item["result"]}', content_type=content_type),
+        metadata=_metadata(_without(item, 'result')),
+    )
+
+
 def parts_from_output(output: list[Item], *, response_completed: bool) -> tuple[list[Part], str | None]:
     """Genkit parts for a response's ``output`` items, in order, and the refusal text if the model refused.
 
@@ -177,9 +215,56 @@ def parts_from_output(output: list[Item], *, response_completed: bool) -> tuple[
             parts.extend(_reasoning_parts(item))
         elif item_type == 'function_call':
             parts.append(_function_call_part(item, response_completed=response_completed))
+        elif has_image(item):
+            parts.append(image_part(item))
         else:
             parts.append(_custom_part(item))
     return parts, '\n'.join(refusals) if refusals else None
+
+
+def _response_id(message: Message) -> str | None:
+    if message.role != Role.MODEL:
+        return None
+    response_id = _openai_metadata(message).get('responseId')
+    return response_id if isinstance(response_id, str) and response_id else None
+
+
+def _is_stored(message: Message) -> bool:
+    return _openai_metadata(message).get('stored') is True
+
+
+def chain_point(messages: list[Message], previous_response_id: str | None) -> tuple[int, str] | None:
+    """Where a chained request continues, as a message index and a ``responseId``.
+
+    Without ``previous_response_id``, the request chains on the newest model
+    message from a stored response. With it, the chain starts at the newest
+    model message whose ``responseId`` is ``previous_response_id``, or that
+    comes from a stored response whose ``previousResponseId`` is
+    ``previous_response_id``. It continues at the newest model message from a
+    stored response from that message on, else at that message with
+    ``previous_response_id``. None when no model message matches.
+    """
+
+    def newest_stored(start: int) -> tuple[int, str] | None:
+        for index in range(len(messages) - 1, start - 1, -1):
+            response_id = _response_id(messages[index])
+            if response_id is not None and _is_stored(messages[index]):
+                return index, response_id
+        return None
+
+    def matches(message: Message) -> bool:
+        response_id = _response_id(message)
+        return response_id is not None and (
+            response_id == previous_response_id
+            or (_is_stored(message) and _openai_metadata(message).get('previousResponseId') == previous_response_id)
+        )
+
+    if previous_response_id is None:
+        return newest_stored(0)
+    start = next((i for i in range(len(messages) - 1, -1, -1) if matches(messages[i])), None)
+    if start is None:
+        return None
+    return newest_stored(start) or (start, previous_response_id)
 
 
 def _text_of(message: Message, role: str) -> str:
@@ -332,6 +417,15 @@ def _same_item(item: Item, env: Item) -> bool:
     return bool(item_id) and item_id == env.get('id') and item.get('type') == env.get('type')
 
 
+_BASE64_DATA_URL: Final = re.compile(r'data:[^;]+;base64,(.+)')
+
+
+def _base64_of(url: str) -> str | None:
+    """The base64 data of a data URL, or None when ``url`` is not one."""
+    match = _BASE64_DATA_URL.fullmatch(url)
+    return match.group(1) if match else None
+
+
 def _input_only(env: Item) -> bool:
     if env['type'] not in _INPUT_ONLY_ITEM_TYPES:
         return False
@@ -367,6 +461,7 @@ def _foreign_role(env: Item) -> bool:
 def _model_items(message: Message, *, stateless: bool) -> list[Item]:
     items: list[Item] = []
     tool_media: list[dict[str, Any]] = []
+    stored = _openai_metadata(message).get('stored') is True
     # The item the previous part added to, while the next part may still join it.
     open_item: Item | None = None
 
@@ -419,13 +514,24 @@ def _model_items(message: Message, *, stateless: bool) -> list[Item]:
             })
             open_item = None
         elif part.media is not None:
-            logger.warning(
-                'Not sending media from a model message back to OpenAI: '
-                'the Responses API takes only text in assistant input.'
-            )
+            image_id = env.get('id') if env is not None and env['type'] == 'image_generation_call' else None
+            if env is None or not isinstance(image_id, str) or not image_id:
+                logger.warning(
+                    'Not sending media from a model message back to OpenAI: '
+                    'the Responses API takes only text in assistant input.'
+                )
+            elif stored:
+                items.append({**_without(env, 'result'), 'result': _base64_of(part.media.url)})
+            else:
+                logger.warning(
+                    'Not replaying a generated image from an unstored response; the API cannot find it',
+                    item_id=image_id,
+                )
             open_item = None
         elif part.custom is not None and env is not None:
-            if env['type'] != 'function_call' and not _input_only(env) and not _caller_action(env):
+            if env['type'] == 'image_generation_call':
+                logger.warning('Not replaying an image call that produced no image', item_id=env.get('id'))
+            elif env['type'] != 'function_call' and not _input_only(env) and not _caller_action(env):
                 items.append(copy.deepcopy(env))
             open_item = None
         else:
@@ -434,13 +540,20 @@ def _model_items(message: Message, *, stateless: bool) -> list[Item]:
     if stateless and any(i.get('type') == 'reasoning' and not i.get('encrypted_content') for i in items):
         # A reasoning item from a stored response has no encrypted_content to stand in for it, and the ids of
         # its turn point at server state this request does not use.
-        items = [_without(i, 'id') for i in items if i.get('type') != 'reasoning' or i.get('encrypted_content')]
+        # A stored image is the exception: the API finds it only by its id.
+        items = [
+            i if i.get('type') == 'image_generation_call' else _without(i, 'id')
+            for i in items
+            if i.get('type') != 'reasoning' or i.get('encrypted_content')
+        ]
     if tool_media:
         items.append({'role': 'user', 'content': tool_media})
     return items
 
 
-def input_from_messages(messages: list[Message], *, stateless: bool) -> tuple[str | None, list[Item]]:
+def input_from_messages(
+    messages: list[Message], *, stateless: bool, chained_after: int = -1
+) -> tuple[str | None, list[Item]]:
     """The ``instructions`` and ``input`` items for ``messages``.
 
     The leading system messages become ``instructions``; a later one becomes a
@@ -449,22 +562,26 @@ def input_from_messages(messages: list[Message], *, stateless: bool) -> tuple[st
     Args:
         messages: The conversation, with any wrapped tool inputs already wrapped.
         stateless: The request has ``store: false``, so stored items can't be referenced by id.
+        chained_after: Index of the message the request chains on. Messages up
+            to it are not sent, except the leading system messages: the server
+            does not keep ``instructions``.
 
     Raises:
         GenkitError: INVALID_ARGUMENT for content the Responses API can't take in that role.
     """
     instructions: list[str] = []
     items: list[Item] = []
-    leading = True
-    for message in messages:
+    leading = next((i for i, m in enumerate(messages) if m.role != Role.SYSTEM), len(messages))
+    for index, message in enumerate(messages):
+        if leading <= index <= chained_after:
+            continue
         if message.role == Role.SYSTEM:
             text = _text_of(message, 'system')
-            if leading:
+            if index < leading:
                 instructions.append(text)
             else:
                 items.append({'role': 'developer', 'content': text})
             continue
-        leading = False
         if message.role == Role.MODEL:
             items.extend(_model_items(message, stateless=stateless))
         elif message.role in (Role.USER, Role.TOOL):
@@ -475,12 +592,20 @@ def input_from_messages(messages: list[Message], *, stateless: bool) -> tuple[st
 
 
 def _without_repeated_ids(items: list[Item]) -> list[Item]:
-    """``items`` with the id stripped from any item whose id an earlier item already sent."""
+    """``items`` with the id stripped from any item whose id an earlier item already sent.
+
+    A repeated image is dropped instead: the API needs its id and rejects the duplicate.
+    """
     seen: set[str] = set()
     result: list[Item] = []
     for item in items:
         item_id = item.get('id')
         if isinstance(item_id, str) and item_id in seen:
+            if item.get('type') == 'image_generation_call':
+                logger.warning(
+                    'Not replaying a generated image a second time; the API rejects a repeated id', item_id=item_id
+                )
+                continue
             item = _without(item, 'id')
         elif isinstance(item_id, str):
             seen.add(item_id)

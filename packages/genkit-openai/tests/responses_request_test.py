@@ -462,6 +462,24 @@ async def test_a_tool_that_returns_an_object_sends_json_output() -> None:
     }
 
 
+@pytest.mark.asyncio
+async def test_a_tool_that_returns_none_sends_empty_output() -> None:
+    """A tool with no output goes back as an empty string, not "null"."""
+    server = ResponsesServer(
+        response([function_call('ring_bell', {})]),
+        response([message('Rung.')]),
+    )
+    ai = server.genkit()
+
+    @ai.tool()
+    async def ring_bell() -> None:
+        """Ring the kitchen bell."""
+
+    await ai.generate(model=MODEL, prompt='Ring the bell.', tools=['ring_bell'])
+
+    assert server.bodies[1]['input'][2] == {'type': 'function_call_output', 'call_id': 'call_1', 'output': ''}
+
+
 class Dish(BaseModel):
     """A menu dish."""
 

@@ -195,11 +195,13 @@ def _function_call_output(part: Part) -> Item:
     response = part.tool_response
     assert response is not None
     output = response.output
-    return {
-        'type': 'function_call_output',
-        'call_id': response.ref or '',
-        'output': output if isinstance(output, str) else json.dumps(output, ensure_ascii=False),
-    }
+    if output is None:
+        text = ''
+    elif isinstance(output, str):
+        text = output
+    else:
+        text = json.dumps(output, ensure_ascii=False)
+    return {'type': 'function_call_output', 'call_id': response.ref or '', 'output': text}
 
 
 def _is_data(part: Part) -> bool:

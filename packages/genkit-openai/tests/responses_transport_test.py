@@ -464,11 +464,12 @@ async def test_published_schema_shows_responses_options_only_where_served() -> N
 
 
 @pytest.mark.asyncio
-async def test_retired_responses_only_id_resolves_with_reasoning_supports() -> None:
-    """A curated id outside the catalog resolves with tools and media, without constrained output."""
+async def test_retired_responses_only_id_resolves_with_responses_only_supports() -> None:
+    """A curated id outside the catalog resolves with media, without tools or constrained output."""
     action = await OpenAI(api_key='k').resolve(ActionKind.MODEL, 'gpt-5.1-codex')
 
     assert action is not None
     supports = cast(dict[str, Any], action.metadata['model'])['supports']
-    assert supports['tools'] is True
+    assert supports['media'] is True
+    assert supports['tools'] is False
     assert 'constrained' not in supports

@@ -1,5 +1,5 @@
 {
-  "description": "Model ids from an OpenAI /v1/models listing, by how discovery treats them. 'chat': listed as a chat model. 'hidden': not listed. 'other': listed under a non-chat kind (embedder, speech, transcription, image). 'chat_without_tools': the 'chat' ids that reject function tools on Chat Completions.",
+  "description": "Model ids from an OpenAI /v1/models listing, by how discovery treats them. 'chat': listed as a chat model. 'hidden': not listed. 'other': listed under a non-chat kind (embedder, speech, transcription, image). 'chat_without_tools': the 'chat' ids listed without function tools.",
   "chat": [
     "chat-latest",
     "gpt-4.1", "gpt-4.1-2025-04-14", "gpt-4.1-mini", "gpt-4.1-mini-2025-04-14",
@@ -32,5 +32,9 @@
     "whisper-1", "gpt-transcribe", "gpt-4o-transcribe", "gpt-4o-transcribe-diarize", "gpt-4o-mini-transcribe", "gpt-4o-mini-transcribe-2025-03-20", "gpt-4o-mini-transcribe-2025-12-15",
     "gpt-image-1-mini", "gpt-image-1.5", "gpt-image-2", "gpt-image-2-2026-04-21", "gpt-image-2.5-flare", "gpt-image-2.5-flare-2026-09-08", "gpt-image-2.5-sunburst", "gpt-image-2.5-sunburst-2026-09-08", "gpt-image-2.6-flare", "gpt-image-2.6-sunburst", "chatgpt-image-latest"
   ],
-  "chat_without_tools": ["gpt-6-astra", "gpt-6.1-sol", "gpt-5-search-api", "gpt-5-search-api-2025-10-14"]
+  "chat_without_tools": [
+    "gpt-6-astra", "gpt-6.1-sol", "gpt-5-search-api", "gpt-5-search-api-2025-10-14",
+    "gpt-5-pro", "gpt-5-pro-2025-10-06", "gpt-5.2-pro", "gpt-5.2-pro-2025-12-11", "gpt-5.4-pro", "gpt-5.4-pro-2026-03-05", "gpt-5.5-pro", "gpt-5.5-pro-2026-04-23", "o3-pro", "o3-pro-2025-06-10",
+    "gpt-5.3-codex", "gpt-5.6-cyber"
+  ]
 }

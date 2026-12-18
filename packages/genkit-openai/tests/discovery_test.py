@@ -236,6 +236,6 @@ async def test_image_ids_with_announced_shutdown_are_listed_as_deprecated(model_
 @pytest.mark.asyncio
 @pytest.mark.parametrize('model_id', sorted(set(_CHAT) - _UNCATALOGED_CHAT_IDS))
 async def test_listed_chat_models_declare_tool_support(model_id: str) -> None:
-    """supports.tools is false only where Chat Completions rejects function tools."""
+    """supports.tools is false only where the plugin sends no function tools for the model."""
     supports = _model_meta((await _listed())[model_id])['supports']
     assert supports['tools'] is (model_id not in _NO_TOOLS)

@@ -36,9 +36,6 @@ RESPONSES_ONLY_MODELS: Final = (
     'gpt-5.6-cyber',
 )
 
-# Responses models that reject stream=True. A suffixed id counts as its base.
-NON_STREAMING_RESPONSES_MODELS: Final = ('o1-pro', 'o3-pro')
-
 # Models that take function tools on /v1/responses but not on /v1/chat/completions. A suffixed id counts as its base.
 CHAT_COMPLETIONS_NO_TOOLS_MODELS: Final = (
     'gpt-6-astra',

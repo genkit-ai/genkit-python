@@ -25,7 +25,17 @@ from genkit_openai._models._transport import RESPONSES_ONLY_FIELDS
 from pydantic import BaseModel
 from responses_fakes import ResponsesServer, function_call, message, reasoning, response
 
-from genkit import FinishReason, Genkit, GenkitError, Media, Message, ModelResponse, Part, Role
+from genkit import (
+    FinishReason,
+    Genkit,
+    GenkitError,
+    Media,
+    Message,
+    ModelResponse,
+    MultipartToolResponse,
+    Part,
+    Role,
+)
 
 MODEL = OpenAI.responses_model('gpt-5-nano')
 
@@ -478,6 +488,42 @@ async def test_a_tool_that_returns_none_sends_empty_output() -> None:
     await ai.generate(model=MODEL, prompt='Ring the bell.', tools=['ring_bell'])
 
     assert server.bodies[1]['input'][2] == {'type': 'function_call_output', 'call_id': 'call_1', 'output': ''}
+
+
+@pytest.mark.asyncio
+async def test_a_multipart_tool_sends_its_text_and_image() -> None:
+    """A multipart tool's text joins its output, and its image follows the output in a user item."""
+    png = 'data:image/png;base64,iVBORw0KGgo='
+    server = ResponsesServer(
+        response([function_call('snap_dish', {'input': 'pho'})]),
+        response([message('Looks good.')]),
+    )
+    ai = server.genkit()
+
+    @ai.tool()
+    async def snap_dish(dish: str) -> MultipartToolResponse:
+        """Photograph a dish."""
+        return MultipartToolResponse(
+            output={'dish': dish},
+            content=[Part.from_text('Plated.'), Part(media=Media(url=png, content_type='image/png'))],
+        )
+
+    await ai.generate(model=MODEL, prompt='Show me the pho.', tools=['snap_dish'])
+
+    assert server.bodies[1]['input'][2:] == [
+        {
+            'type': 'function_call_output',
+            'call_id': 'call_1',
+            'output': '{"dish": "pho"}\n\nPlated.\n\n[1 media part(s) follow in the next message]',
+        },
+        {
+            'role': 'user',
+            'content': [
+                {'type': 'input_text', 'text': 'Media returned by tool "snap_dish":'},
+                {'type': 'input_image', 'image_url': png},
+            ],
+        },
+    ]
 
 
 class Dish(BaseModel):

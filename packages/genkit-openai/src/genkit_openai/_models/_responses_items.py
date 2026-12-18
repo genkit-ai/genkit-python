@@ -25,6 +25,8 @@ Items are wire JSON dicts. The OpenAI SDK's typed objects misread item types
 it does not know, so nothing here reads them.
 """
 
+import base64
+import binascii
 import copy
 import json
 import mimetypes
@@ -191,17 +193,64 @@ def _text_of(message: Message, role: str) -> str:
     return ''.join(texts)
 
 
-def _function_call_output(part: Part) -> Item:
+def _base64_data_type(url: str) -> str:
+    """The bare media type of a base64 data URL, or ``''`` if ``url`` is not one."""
+    header, comma, body = url.partition(',')
+    if not (comma and body and header.startswith('data:') and header.endswith(';base64')):
+        return ''
+    return header.removeprefix('data:').split(';', 1)[0].strip().lower()
+
+
+def _tool_content(part: Part) -> str | dict[str, Any]:
+    """A tool response's content part as text for its output, or as input content for the user item after it.
+
+    Images, media with no type and base64 PDFs are input content; a base64 ``text/*`` file is decoded into the
+    output, and any other media is replaced by a note saying it was left out.
+    """
+    if part.text is not None:
+        return part.text
+    if part.resource is not None:
+        return f'Resource: {part.resource.uri}'
+    if part.media is None:
+        value = part.data if part.data is not None else part.model_dump(mode='json', by_alias=True, exclude_none=True)
+        return json.dumps(value, ensure_ascii=False)
+    url = part.media.url
+    data_type = _base64_data_type(url)
+    content_type = _media_type(part.media)
+    if content_type.startswith('text/') and data_type:
+        try:
+            return base64.b64decode(url.partition(',')[2]).decode('utf-8', errors='replace')
+        except binascii.Error:
+            pass
+    elif not content_type or content_type.startswith('image/') or (data_type and content_type == 'application/pdf'):
+        return _user_media(part.media)
+    return f'[{content_type or "media"} content omitted: not supported by the model]'
+
+
+def _tool_output(part: Part) -> tuple[Item, list[dict[str, Any]]]:
+    """A tool response's ``function_call_output`` item, and the input content for the media it returned.
+
+    The output takes only text, so the response's text content joins it. Its media goes in a user item after the
+    outputs, headed by the tool's name, and the output notes that it follows.
+    """
     response = part.tool_response
     assert response is not None
-    output = response.output
-    if output is None:
-        text = ''
-    elif isinstance(output, str):
-        text = output
-    else:
-        text = json.dumps(output, ensure_ascii=False)
-    return {'type': 'function_call_output', 'call_id': response.ref or '', 'output': text}
+    texts: list[str] = []
+    if isinstance(response.output, str):
+        texts.append(response.output)
+    elif response.output is not None:
+        texts.append(json.dumps(response.output, ensure_ascii=False))
+    media: list[dict[str, Any]] = []
+    for content_part in response.content or []:
+        converted = _tool_content(Part.model_validate(content_part))
+        if isinstance(converted, str):
+            texts.append(converted)
+        else:
+            media.append(converted)
+    if media:
+        texts.append(f'[{len(media)} media part(s) follow in the next message]')
+        media.insert(0, {'type': 'input_text', 'text': f'Media returned by tool "{response.name}":'})
+    return {'type': 'function_call_output', 'call_id': response.ref or '', 'output': '\n\n'.join(texts)}, media
 
 
 def _is_data(part: Part) -> bool:
@@ -253,6 +302,7 @@ def _user_media(media: Media) -> dict[str, Any]:
 def _user_items(message: Message) -> list[Item]:
     items: list[Item] = []
     content: list[dict[str, Any]] = []
+    tool_media: list[dict[str, Any]] = []
 
     def flush() -> None:
         if content:
@@ -266,10 +316,14 @@ def _user_items(message: Message) -> list[Item]:
             content.append(_user_media(part.media))
         elif part.tool_response is not None:
             flush()
-            items.append(_function_call_output(part))
+            output, media = _tool_output(part)
+            items.append(output)
+            tool_media.extend(media)
         elif _is_data(part):
             content.append({'type': 'input_text', 'text': json.dumps(part.data, ensure_ascii=False)})
     flush()
+    if tool_media:
+        items.append({'role': 'user', 'content': tool_media})
     return items
 
 
@@ -312,6 +366,7 @@ def _foreign_role(env: Item) -> bool:
 
 def _model_items(message: Message, *, stateless: bool) -> list[Item]:
     items: list[Item] = []
+    tool_media: list[dict[str, Any]] = []
     # The item the previous part added to, while the next part may still join it.
     open_item: Item | None = None
 
@@ -321,7 +376,9 @@ def _model_items(message: Message, *, stateless: bool) -> list[Item]:
             open_item = None
             continue
         if part.tool_response is not None:
-            items.append(_function_call_output(part))
+            output, media = _tool_output(part)
+            items.append(output)
+            tool_media.extend(media)
             open_item = None
         elif part.reasoning is not None:
             if env is None or env['type'] != 'reasoning':
@@ -378,6 +435,8 @@ def _model_items(message: Message, *, stateless: bool) -> list[Item]:
         # A reasoning item from a stored response has no encrypted_content to stand in for it, and the ids of
         # its turn point at server state this request does not use.
         items = [_without(i, 'id') for i in items if i.get('type') != 'reasoning' or i.get('encrypted_content')]
+    if tool_media:
+        items.append({'role': 'user', 'content': tool_media})
     return items
 
 

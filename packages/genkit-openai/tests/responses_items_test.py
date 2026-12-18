@@ -27,7 +27,7 @@ from responses_fakes import ResponsesServer, function_call, message, reasoning, 
 from structlog.testing import capture_logs
 
 from genkit import FinishReason, Genkit, Media, Message, ModelResponse, Part, Role
-from genkit.model import ToolRequest
+from genkit.model import ToolRequest, ToolResponse
 
 MODEL = OpenAI.responses_model('gpt-5-nano')
 
@@ -191,6 +191,92 @@ def test_media_in_a_model_turn_is_dropped() -> None:
 
     assert [i['type'] for i in items] == ['message']
     assert [entry['log_level'] for entry in logs if 'media' in entry['event']] == ['warning']
+
+
+_PNG = 'data:image/png;base64,iVBORw0KGgo='
+_PDF = 'data:application/pdf;base64,JVBERi0='
+
+
+def _tool_message(*responses: ToolResponse) -> Message:
+    return Message(role=Role.TOOL, content=[Part(tool_response=r) for r in responses])
+
+
+def test_tool_content_joins_the_output_and_its_media_follows_all_outputs() -> None:
+    """Text content joins a tool's output; media goes in one user item after the outputs, headed by each tool."""
+    photo = ToolResponse(
+        name='photo',
+        ref='call_1',
+        output={'dish': 'pho'},
+        content=[
+            {'text': 'Fresh today.'},
+            {'media': {'url': _PNG, 'contentType': 'image/png'}},
+            {'media': {'url': 'https://example.com/menu.pdf', 'contentType': 'application/pdf'}},
+            {'media': {'url': 'https://example.com/order.mp3'}},
+            {'media': {'url': 'data:text/plain;base64,c2F1Y2U6IG7GsOG7m2MgbeG6r20='}},
+            {'resource': {'uri': 'menu://pho'}},
+        ],
+    )
+    receipt = ToolResponse(name='receipt', ref='call_2', content=[{'media': {'url': _PDF}}])
+
+    assert _replay(_tool_message(photo, receipt)) == [
+        {
+            'type': 'function_call_output',
+            'call_id': 'call_1',
+            'output': '\n\n'.join([
+                '{"dish": "pho"}',
+                'Fresh today.',
+                '[application/pdf content omitted: not supported by the model]',
+                '[audio/mpeg content omitted: not supported by the model]',
+                'sauce: nước mắm',
+                'Resource: menu://pho',
+                '[1 media part(s) follow in the next message]',
+            ]),
+        },
+        {'type': 'function_call_output', 'call_id': 'call_2', 'output': '[1 media part(s) follow in the next message]'},
+        {
+            'role': 'user',
+            'content': [
+                {'type': 'input_text', 'text': 'Media returned by tool "photo":'},
+                {'type': 'input_image', 'image_url': _PNG},
+                {'type': 'input_text', 'text': 'Media returned by tool "receipt":'},
+                {'type': 'input_file', 'filename': 'file.pdf', 'file_data': _PDF},
+            ],
+        },
+    ]
+
+
+def test_tool_media_in_a_model_message_follows_its_items() -> None:
+    """Media from a tool response in a model message goes in a user item after that message's items."""
+    msg = Message(
+        role=Role.MODEL,
+        content=[
+            Part(tool_response=ToolResponse(name='photo', ref='call_1', content=[{'media': {'url': _PNG}}])),
+            Part.from_text('Here it is.'),
+        ],
+    )
+
+    assert _replay(msg) == [
+        {'type': 'function_call_output', 'call_id': 'call_1', 'output': '[1 media part(s) follow in the next message]'},
+        {
+            'type': 'message',
+            'role': 'assistant',
+            'content': [{'type': 'output_text', 'text': 'Here it is.', 'annotations': []}],
+        },
+        {
+            'role': 'user',
+            'content': [
+                {'type': 'input_text', 'text': 'Media returned by tool "photo":'},
+                {'type': 'input_image', 'image_url': _PNG},
+            ],
+        },
+    ]
+
+
+def test_tool_output_without_content_is_unchanged() -> None:
+    """A tool with only an output sends just that output, and no user item follows."""
+    assert _replay(_tool_message(ToolResponse(name='count', ref='call_1', output=3))) == [
+        {'type': 'function_call_output', 'call_id': 'call_1', 'output': '3'}
+    ]
 
 
 def test_message_metadata_that_is_not_a_mapping_is_ignored() -> None:

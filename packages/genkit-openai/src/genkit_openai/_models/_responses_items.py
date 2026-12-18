@@ -19,6 +19,7 @@
 import json
 import mimetypes
 from typing import Any, Final, TypeAlias, cast
+from urllib.parse import urlsplit
 
 from genkit_openai._models._utils import parse_data_uri_content_type
 
@@ -96,9 +97,21 @@ def _is_data(part: Part) -> bool:
     )
 
 
+def _media_type(media: Media) -> str:
+    """The part's content type, else a ``data:`` URL's header, else the type a URL's file extension names."""
+    url = media.url
+    if media.content_type:
+        content_type = media.content_type
+    elif url.startswith('data:'):
+        content_type = parse_data_uri_content_type(url)
+    else:
+        content_type = mimetypes.guess_type(urlsplit(url).path)[0] or ''
+    return content_type.split(';', 1)[0].strip().lower()
+
+
 def _user_media(media: Media) -> dict[str, Any]:
     url = media.url
-    content_type = (media.content_type or parse_data_uri_content_type(url)).split(';', 1)[0].strip().lower()
+    content_type = _media_type(media)
     if not content_type or content_type.startswith('image/'):
         return {'type': 'input_image', 'image_url': url}
     if content_type.startswith(('audio/', 'video/')):

@@ -502,6 +502,45 @@ async def test_user_content_kinds() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('url', 'content'),
+    [
+        ('https://example.com/menu.pdf', {'type': 'input_file', 'file_url': 'https://example.com/menu.pdf'}),
+        (
+            'https://example.com/menu.pdf?sig=abc',
+            {'type': 'input_file', 'file_url': 'https://example.com/menu.pdf?sig=abc'},
+        ),
+        ('https://example.com/Menu.JPG', {'type': 'input_image', 'image_url': 'https://example.com/Menu.JPG'}),
+        ('https://example.com/menu', {'type': 'input_image', 'image_url': 'https://example.com/menu'}),
+    ],
+)
+async def test_media_url_without_content_type_takes_its_extension_type(url: str, content: dict[str, Any]) -> None:
+    """A URL with no content type goes out by its file extension's type, and as an image with no extension."""
+    server = ResponsesServer()
+
+    await server.genkit().generate(
+        model=MODEL,
+        messages=[Message(role=Role.USER, content=[Part(media=Media(url=url))])],
+    )
+
+    assert server.bodies[0]['input'][0]['content'] == [content]
+
+
+@pytest.mark.asyncio
+async def test_audio_url_without_content_type_is_rejected() -> None:
+    """A URL whose extension names audio fails before the request is sent."""
+    server = ResponsesServer()
+
+    result = await server.genkit().generate(
+        model=MODEL,
+        messages=[Message(role=Role.USER, content=[Part(media=Media(url='https://example.com/clip.mp3'))])],
+    )
+
+    assert 'does not take audio/mpeg input' in _failed(result, 'INVALID_ARGUMENT')
+    assert server.requests == []
+
+
+@pytest.mark.asyncio
 async def test_media_type_parameters_do_not_hide_the_file_extension() -> None:
     """A content type with parameters still names the file's extension."""
     server = ResponsesServer()

@@ -82,7 +82,7 @@ from genkit_openai._models._mistral import (
 )
 from genkit_openai._models._model import OpenAIModel
 from genkit_openai._models._model_info import (
-    RESPONSES_ONLY_MODEL_SUPPORTS,
+    GPT_REASONING_MODEL_SUPPORTS,
     SUPPORTED_EMBEDDING_MODELS,
     SUPPORTED_OPENAI_MODELS,
     KnownGpt,
@@ -497,12 +497,12 @@ def _chat_model_info(name: str) -> ModelInfo:
     """The ModelInfo for a chat model id, or generic info for an id the plugin does not know.
 
     A dated snapshot takes its catalog alias's info and stage, without constrained output, unless it is shut down.
-    A Responses-only id outside the catalog gets the Responses-only supports, also without constrained output.
+    A Responses-only id outside the catalog gets the reasoning-model supports, also without constrained output.
     """
     if info := _known_chat_model_info(name):
         return info
     if is_responses_only(name):
-        supports = RESPONSES_ONLY_MODEL_SUPPORTS.model_copy(update={'constrained': None})
+        supports = GPT_REASONING_MODEL_SUPPORTS.model_copy(update={'constrained': None})
         return ModelInfo(label=f'OpenAI - {name}', supports=supports)
     return get_default_openai_model_info(name)
 

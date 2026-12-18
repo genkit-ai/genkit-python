@@ -136,8 +136,9 @@ res = await ai.generate(
 - Citations are in `part.metadata['openai']['annotations']`.
 - `previous_response_id`, `reasoning_summary`, `strict` and `tools` work only
   on Responses and raise on Chat Completions. On Responses,
-  `stop_sequences` (unless empty), `response_format`, `n` (unless 1) and
-  `seed` raise `INVALID_ARGUMENT`, and the other Chat Completions-only fields
+  `stop_sequences` (unless empty), `response_format`, `n` (unless 1), `seed`,
+  `modalities` (unless `['text']`), `audio` and `web_search_options` raise
+  `INVALID_ARGUMENT`, and the other Chat Completions-only fields
   (`frequency_penalty`, `logit_bias`, ...) are not sent.
 - `gpt-6-astra` and `gpt-6.1-sol` take function tools only on Responses. A
   tool request to them on Chat Completions raises `INVALID_ARGUMENT` on

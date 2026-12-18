@@ -70,6 +70,16 @@ GPT_6_NO_TOOLS_MODEL_SUPPORTS = ModelSupports(
     constrained=ConstrainedSupport.ALL,
 )
 
+# OpenAI serves these models only on the Responses API, where the plugin sends no function tools yet.
+RESPONSES_ONLY_MODEL_SUPPORTS = ModelSupports(
+    multiturn=True,
+    media=True,
+    tools=False,
+    system_role=True,
+    output=['json', 'text'],
+    constrained=ConstrainedSupport.ALL,
+)
+
 # Quote autocomplete needs a Literal. The catalog below is what you edit when
 # a chat model ships; a test requires these members and the dict keys to be the
 # same set, and the dict is typed so a new key that is not in the Literal
@@ -100,6 +110,10 @@ KnownGpt: TypeAlias = Literal[
     'gpt-6-luna',
     'gpt-6.1-sol',
     'gpt-6.1-terra',
+    'gpt-5.2-pro',
+    'gpt-5.4-pro',
+    'gpt-5.5-pro',
+    'gpt-5.3-codex',
 ]
 
 
@@ -111,9 +125,10 @@ def _info(name: str, supports: ModelSupports, *, deprecated: bool = False) -> Mo
     )
 
 
-# Only ids that OpenAI serves on /v1/chat/completions are listed; other hosts
-# may serve additional ids. deprecated=True marks ids OpenAI is shutting down, with
-# the date beside each group. The bare gpt-4o and gpt-4o-mini aliases have no
+# Only ids that OpenAI serves today are listed; other hosts may serve
+# additional ids. Responses-only ids route to /v1/responses on OpenAI's host.
+# deprecated=True marks ids OpenAI is shutting down, with the date beside each
+# group. The bare gpt-4o and gpt-4o-mini aliases have no
 # date of their own and follow their dated snapshots.
 SUPPORTED_OPENAI_MODELS: dict[KnownGpt, ModelInfo] = {
     # --- GPT-4o / GPT-4.1 (shutdown 2027-01-14) ---
@@ -148,6 +163,11 @@ SUPPORTED_OPENAI_MODELS: dict[KnownGpt, ModelInfo] = {
     'gpt-6-luna': _info('gpt-6-luna', GPT_REASONING_MODEL_SUPPORTS),
     'gpt-6.1-sol': _info('gpt-6.1-sol', GPT_6_NO_TOOLS_MODEL_SUPPORTS),
     'gpt-6.1-terra': _info('gpt-6.1-terra', GPT_REASONING_MODEL_SUPPORTS),
+    # --- Responses API only (gpt-5.3-codex: shutdown 2027-04-01) ---
+    'gpt-5.2-pro': _info('gpt-5.2-pro', RESPONSES_ONLY_MODEL_SUPPORTS),
+    'gpt-5.4-pro': _info('gpt-5.4-pro', RESPONSES_ONLY_MODEL_SUPPORTS),
+    'gpt-5.5-pro': _info('gpt-5.5-pro', RESPONSES_ONLY_MODEL_SUPPORTS),
+    'gpt-5.3-codex': _info('gpt-5.3-codex', RESPONSES_ONLY_MODEL_SUPPORTS, deprecated=True),
 }
 
 SUPPORTED_EMBEDDING_MODELS: dict[str, dict] = {

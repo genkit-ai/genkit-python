@@ -17,7 +17,9 @@
 
 """Test configuration for the OpenAI compatible plugin."""
 
+import sys
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -26,6 +28,9 @@ from openai.types.chat import ChatCompletion, ChatCompletionChunk
 
 from genkit import Message, Part, Role
 from genkit.model import ModelRequest
+
+# Sibling helper modules (responses_fakes) import by name.
+sys.path.insert(0, str(Path(__file__).parent))
 
 
 @pytest.fixture

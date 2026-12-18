@@ -66,15 +66,18 @@ _ERROR_TYPE_TO_STATUS: dict[str, StatusName] = {
 }
 
 
-def _in_band_error_status(error: APIError) -> StatusName | None:
+def error_status(code: object, error_type: object) -> StatusName | None:
     """Status for an error body's code or type, or None if the plugin does not know it."""
-    code = error.code
     if isinstance(code, str) and code in _ERROR_CODE_TO_STATUS:
         return _ERROR_CODE_TO_STATUS[code]
-    error_type = getattr(error, 'type', None)
     if isinstance(error_type, str):
         return _ERROR_TYPE_TO_STATUS.get(error_type)
     return None
+
+
+def _in_band_error_status(error: APIError) -> StatusName | None:
+    """Status for an error body's code or type, or None if the plugin does not know it."""
+    return error_status(error.code, getattr(error, 'type', None))
 
 
 def reraise_openai_error(error: Exception) -> NoReturn:

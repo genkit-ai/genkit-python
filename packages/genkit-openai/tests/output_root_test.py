@@ -196,6 +196,15 @@ def test_response_format_wraps_a_non_object_root_for_an_object_only_host() -> No
     assert schema['properties']['value']['items']['additionalProperties'] is False
 
 
+@pytest.mark.parametrize('object_schema_root', [True, False])
+def test_response_format_names_a_non_object_root_from_its_title(object_schema_root: bool) -> None:
+    """Wrapped or not, a non-object root keeps its own title as the format name."""
+    model = OpenAIModel(model='gpt-4o', client=MagicMock(), object_schema_root=object_schema_root)
+    response_format = model._get_response_format(_json_request({**ARRAY_SCHEMA, 'title': 'Many[Dish]'}))
+    assert response_format is not None
+    assert response_format['json_schema']['name'] == 'Many_Dish'
+
+
 def test_response_format_keeps_defs_at_the_wrapper_root() -> None:
     """References into $defs still resolve once the schema is wrapped."""
     model = OpenAIModel(model='gpt-4o', client=MagicMock(), object_schema_root=True)

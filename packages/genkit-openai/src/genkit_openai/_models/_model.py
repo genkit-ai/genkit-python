@@ -39,6 +39,7 @@ from genkit_openai._models._utils import (
     merge_streamed_reasoning,
     reply_content,
     reraise_openai_error,
+    schema_format_name,
     strip_markdown_fences,
 )
 from genkit_openai._typing import OpenAIConfig, ReasoningEffort
@@ -593,7 +594,7 @@ class OpenAIModel:
                 return {
                     'type': 'json_schema',
                     'json_schema': {
-                        'name': request.output_schema.get('title', 'Response'),
+                        'name': schema_format_name(request.output_schema),
                         'schema': _ensure_strict_json_schema(schema, path=(), root=schema),
                         'strict': True,
                     },

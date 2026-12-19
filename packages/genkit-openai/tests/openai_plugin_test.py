@@ -254,6 +254,10 @@ def test_catalog_stages_match_announced_shutdowns() -> None:
         'gpt-6-luna': None,
         'gpt-6.1-sol': None,
         'gpt-6.1-terra': None,
+        'gpt-5.2-pro': None,
+        'gpt-5.4-pro': None,
+        'gpt-5.5-pro': None,
+        'gpt-5.3-codex': deprecated,
     }
 
 
@@ -550,14 +554,14 @@ async def test_openai_plugin_list_actions() -> None:
     # list_actions is cached after the first API fetch.
     assert mock_client.models.list.call_count == 1
 
-    # Ids Chat Completions does not serve are dropped from the listing.
+    # Ids this plugin can't serve are dropped; Responses-only ids are listed.
     listed = {action.name for action in actions}
-    assert 'openai/codex-mini-latest' not in listed
+    assert 'openai/codex-mini-latest' in listed
+    assert 'openai/o3-pro' in listed
     assert 'openai/babbage-002' not in listed
     assert 'openai/davinci-002' not in listed
-    assert 'openai/o3-pro' not in listed
     assert 'openai/o4-mini-deep-research-2025-06-26' not in listed
-    assert len(actions) == len(entries) - 5
+    assert len(actions) == len(entries) - 3
     assert actions[0].name == 'openai/gpt-4-0613'
     assert actions[-1].name == 'openai/text-embedding-ada-002'
 

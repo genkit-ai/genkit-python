@@ -469,6 +469,197 @@ class TestToInteractionSteps:
             }
         ]
 
+    def test_failed_tool_result_ignores_nested_mcp_is_error(self) -> None:
+        messages = [
+            Message(
+                role='tool',
+                content=[
+                    Part(
+                        tool_response=ToolResponse(name='mcp_fn', output='failed', ref='r1'),
+                        metadata={'mcp': {'isError': True}},
+                    ),
+                ],
+            )
+        ]
+        assert to_interaction_steps(messages) == [
+            {
+                'type': 'function_result',
+                'name': 'mcp_fn',
+                'result': 'failed',
+                'call_id': 'r1',
+            },
+        ]
+
+    def test_multipart_tool_response_coalesces_text_ahead_of_images_part_objects(self) -> None:
+        messages = [
+            Message(
+                role='tool',
+                content=[
+                    Part(
+                        tool_response=ToolResponse(
+                            name='paperTool',
+                            ref='call-2',
+                            output={'docId': 'paper-1'},
+                            content=[
+                                Part.from_media('data:image/png;base64,YWJj', content_type='image/png'),
+                                Part.from_text('caption'),
+                                Part.from_media(
+                                    'data:text/plain;charset=utf-8;base64,aGVsbG8gd29ybGQ=',
+                                    content_type='text/plain',
+                                ),
+                                Part.from_media('data:text/plain,PASSCODE%20KIWI9', content_type='text/plain'),
+                                Part.model_validate({'resource': {'uri': 'demo://doc/alpha'}}),
+                                Part.from_media('data:application/pdf;base64,JVBERi0=', content_type='application/pdf'),
+                                Part.from_media('data:audio/wav;base64,UklG', content_type='audio/wav'),
+                                Part.from_media('data:application/gzip;base64,H4sI', content_type='application/gzip'),
+                                Part.from_media('gs://bucket/thumb.jpg', content_type='image/jpeg'),
+                            ],
+                        )
+                    )
+                ],
+            )
+        ]
+        assert to_interaction_steps(messages) == [
+            {
+                'type': 'function_result',
+                'name': 'paperTool',
+                'call_id': 'call-2',
+                'result': [
+                    {
+                        'type': 'text',
+                        'text': '\n\n'.join([
+                            '{"docId": "paper-1"}',
+                            'caption',
+                            'hello world',
+                            'PASSCODE KIWI9',
+                            'Resource: demo://doc/alpha',
+                            '[application/pdf content omitted: not supported by the model]',
+                            '[audio/wav content omitted: not supported by the model]',
+                            '[application/gzip content omitted: not supported by the model]',
+                        ]),
+                    },
+                    {'type': 'image', 'mime_type': 'image/png', 'data': 'YWJj'},
+                    {'type': 'image', 'mime_type': 'image/jpeg', 'uri': 'gs://bucket/thumb.jpg'},
+                ],
+            }
+        ]
+
+    def test_multipart_tool_response_wire_dicts_output_none_and_malformed_media(self) -> None:
+        messages = [
+            Message(
+                role='tool',
+                content=[
+                    Part(
+                        tool_response=ToolResponse(
+                            name='shot',
+                            ref='call-3',
+                            output=None,
+                            content=[
+                                {'media': {'contentType': 'image/png', 'url': 'data:image/png;base64,YWJj'}},
+                                {'media': {'contentType': 'image/png', 'url': 'data:image/png;base64,!!!bad!!!'}},
+                                {'text': 'after image'},
+                                {'unexpected': 99},
+                            ],
+                        )
+                    )
+                ],
+            )
+        ]
+        assert to_interaction_steps(messages) == [
+            {
+                'type': 'function_result',
+                'name': 'shot',
+                'call_id': 'call-3',
+                'result': [
+                    {
+                        'type': 'text',
+                        'text': '\n\n'.join([
+                            '[image/png content omitted: not supported by the model]',
+                            'after image',
+                            '{"unexpected": 99}',
+                        ]),
+                    },
+                    {'type': 'image', 'mime_type': 'image/png', 'data': 'YWJj'},
+                ],
+            }
+        ]
+
+    def test_multipart_tool_response_image_only_omits_empty_text_block(self) -> None:
+        messages = [
+            Message(
+                role='tool',
+                content=[
+                    Part(
+                        tool_response=ToolResponse(
+                            name='img',
+                            ref='call-4',
+                            output=None,
+                            content=[{'media': {'contentType': 'image/png', 'url': 'data:image/png;base64,YWJj'}}],
+                        )
+                    )
+                ],
+            )
+        ]
+        assert to_interaction_steps(messages) == [
+            {
+                'type': 'function_result',
+                'name': 'img',
+                'call_id': 'call-4',
+                'result': [
+                    {'type': 'image', 'mime_type': 'image/png', 'data': 'YWJj'},
+                ],
+            }
+        ]
+
+    def test_multipart_tool_response_csv_svg_empty_base64_case_and_charset(self) -> None:
+        """Interactions decodes inline text/csv, degrades image/svg+xml and empty base64, handles DATA: and charset."""
+        messages = [
+            Message(
+                role='tool',
+                content=[
+                    Part(
+                        tool_response=ToolResponse(
+                            name='edges',
+                            ref='call-5',
+                            output=None,
+                            content=[
+                                Part.from_media('data:text/csv;base64,YSxiCjEsMg==', content_type='text/csv'),
+                                Part.from_media('data:image/svg+xml;base64,PHN2Zy8+', content_type='image/svg+xml'),
+                                Part.from_media('data:image/png;base64,', content_type='image/png'),
+                                Part.from_media('', content_type='image/png'),
+                                Part.from_media('   ', content_type='image/jpeg'),
+                                Part.from_media('data:,hello%20world'),
+                                Part.from_media('data:text/plain;charset=latin-1,caf%E9', content_type='text/plain'),
+                                Part.from_media('DATA:image/png;BASE64,YWJj'),
+                            ],
+                        )
+                    )
+                ],
+            )
+        ]
+        assert to_interaction_steps(messages) == [
+            {
+                'type': 'function_result',
+                'name': 'edges',
+                'call_id': 'call-5',
+                'result': [
+                    {
+                        'type': 'text',
+                        'text': '\n\n'.join([
+                            'a,b\n1,2',
+                            '[image/svg+xml content omitted: not supported by the model]',
+                            '[image/png content omitted: not supported by the model]',
+                            '[image/png content omitted: not supported by the model]',
+                            '[image/jpeg content omitted: not supported by the model]',
+                            'hello world',
+                            'café',
+                        ]),
+                    },
+                    {'type': 'image', 'mime_type': 'image/png', 'data': 'YWJj'},
+                ],
+            }
+        ]
+
     def test_scalar_tool_request_input_raises(self) -> None:
         messages = [
             Message(

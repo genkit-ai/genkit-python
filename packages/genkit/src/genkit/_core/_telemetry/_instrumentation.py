@@ -277,7 +277,7 @@ async def run_in_new_span(
     outermost. The provider list is snapshotted so configure/reset during an
     await cannot break the chain.
     """
-    if not inspect.iscoroutinefunction(fn):
+    if not (inspect.iscoroutinefunction(fn) or inspect.iscoroutinefunction(type(fn).__call__)):
         name = getattr(fn, '__qualname__', type(fn).__name__)
         raise TypeError(f'run_in_new_span expected an async callback, got {name}')
     attrs: dict[str, SpanAttributeValue] = dict(attributes) if attributes else {}

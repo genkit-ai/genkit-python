@@ -1562,3 +1562,86 @@ async def test_openai_listing_still_classifies_by_name(server: _Server) -> None:
     }
     tts = next(a for a in actions if a.name == 'openai/tts-1')
     assert _supports(tts)['output'] == ['media']
+
+
+@pytest.mark.asyncio
+async def test_mistral_multipart_tool_response_keeps_images_and_degrades_pdf_and_audio(
+    mistral: Genkit, server: _Server
+) -> None:
+    """On Mistral, tool response images go out in a trailing user message while PDF and audio degrade to text."""
+    png_url = 'data:image/png;base64,iVBORw0KGgo='
+    pdf_url = f'data:application/pdf;base64,{base64.b64encode(b"%PDF-1.7").decode("ascii")}'
+    wav_url = f'data:audio/wav;base64,{base64.b64encode(b"RIFF").decode("ascii")}'
+    history = [
+        Message(role=Role.USER, content=[Part.from_text('Inspect the attachment.')]),
+        Message(
+            role=Role.MODEL,
+            content=[Part.from_tool_request(name='inspect', input={}, ref='call-1')],
+        ),
+        Message(
+            role=Role.TOOL,
+            content=[
+                Part.from_tool_response(
+                    name='inspect',
+                    ref='call-1',
+                    output={'ok': True},
+                    content=[
+                        Part.from_media(png_url, content_type='image/png'),
+                        Part.from_media(pdf_url, content_type='application/pdf'),
+                        Part.from_media(wav_url, content_type='audio/wav'),
+                    ],
+                )
+            ],
+        ),
+    ]
+
+    response = await mistral.generate(model='mistral/mistral-small-latest', messages=history)
+
+    assert response.finish_reason == FinishReason.STOP
+    [body] = server.bodies()
+    tool_msg, media_msg = body['messages'][-2:]
+    assert tool_msg == {
+        'role': 'tool',
+        'tool_call_id': 'call-1',
+        'content': (
+            '{"ok": true}\n'
+            '[application/pdf content omitted: not supported by the model]\n'
+            '[audio/wav content omitted: not supported by the model]'
+        ),
+    }
+    assert media_msg['role'] == 'user'
+    assert media_msg['content'][1:] == [{'type': 'image_url', 'image_url': {'url': png_url}}]
+
+
+@pytest.mark.asyncio
+async def test_mistral_text_only_model_degrades_tool_response_images(mistral: Genkit, server: _Server) -> None:
+    """Codestral (media=False) degrades even images in tool responses to text notes."""
+    png_url = 'data:image/png;base64,iVBORw0KGgo='
+    history = [
+        Message(role=Role.USER, content=[Part.from_text('Inspect the image.')]),
+        Message(
+            role=Role.MODEL,
+            content=[Part.from_tool_request(name='inspect', input={}, ref='call-1')],
+        ),
+        Message(
+            role=Role.TOOL,
+            content=[
+                Part.from_tool_response(
+                    name='inspect',
+                    ref='call-1',
+                    output=None,
+                    content=[Part.from_media(png_url, content_type='image/png')],
+                )
+            ],
+        ),
+    ]
+
+    response = await mistral.generate(model='mistral/codestral-latest', messages=history)
+
+    assert response.finish_reason == FinishReason.STOP
+    [body] = server.bodies()
+    assert body['messages'][-1] == {
+        'role': 'tool',
+        'tool_call_id': 'call-1',
+        'content': '[image/png content omitted: not supported by the model]',
+    }

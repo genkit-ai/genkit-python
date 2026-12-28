@@ -398,7 +398,7 @@ async def test_uninstrumented_run_action_omits_telemetry_payload() -> None:
     registry.register_action_from_instance(action)
     app = create_reflection_asgi_app(registry)
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url='http://test') as client:
+    async with AsyncClient(transport=transport, base_url='http://127.0.0.1') as client:
         response = await client.post('/api/runAction', json={'key': '/flow/joke'})
     assert response.status_code == 200
     body = response.json()

@@ -58,7 +58,7 @@ class ListingPlugin(Plugin):
 
 async def api_actions(ai: Genkit) -> dict[str, Any]:
     app = create_reflection_asgi_app(ai._registry)
-    async with AsyncClient(transport=ASGITransport(app=app), base_url='http://test') as client:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url='http://127.0.0.1') as client:
         response = await client.get('/api/actions')
     assert response.status_code == 200
     return response.json()

@@ -208,7 +208,9 @@ async def test_rendering_a_prompt_from_the_dev_ui_records_a_render_span(exporter
     ai = _app()
     ai.define_prompt(name='greeting_prompt', model=MODEL, input_schema=Greeting, prompt='Say hi to {{name}}')
 
-    client = AsyncClient(transport=ASGITransport(app=create_reflection_asgi_app(ai._registry)), base_url='http://test')
+    client = AsyncClient(
+        transport=ASGITransport(app=create_reflection_asgi_app(ai._registry)), base_url='http://127.0.0.1'
+    )
     try:
         for key in ['/executable-prompt/greeting_prompt', '/prompt/greeting_prompt']:
             exporter.clear()

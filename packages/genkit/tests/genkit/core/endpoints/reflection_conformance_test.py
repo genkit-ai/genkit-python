@@ -182,7 +182,7 @@ SPEC = _load_spec()
 async def test_reflection_api_spec(test: dict[str, Any]) -> None:
     """Each request in reflection_api.yaml gets 200 and a body matching the spec."""
     app = create_reflection_asgi_app(build_test_app()._registry)
-    async with AsyncClient(transport=ASGITransport(app=app), base_url='http://test') as client:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url='http://127.0.0.1') as client:
         health = await client.get('/api/__health')
         assert health.status_code == 200
         if 'post' in test:

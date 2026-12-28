@@ -99,7 +99,9 @@ async def test_model_tool_request_with_null_input_uses_python_default() -> None:
 
 @asynccontextmanager
 async def _dev_ui_client(ai: Genkit) -> AsyncIterator[AsyncClient]:
-    client = AsyncClient(transport=ASGITransport(app=create_reflection_asgi_app(ai._registry)), base_url='http://test')
+    client = AsyncClient(
+        transport=ASGITransport(app=create_reflection_asgi_app(ai._registry)), base_url='http://127.0.0.1'
+    )
     try:
         yield client
     finally:

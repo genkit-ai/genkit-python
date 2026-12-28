@@ -78,7 +78,7 @@ async def asgi_client(mock_registry: MagicMock) -> AsyncIterator[AsyncClient]:
     mock_registry.list_actions = AsyncMock(return_value={})
     app = create_reflection_asgi_app(mock_registry)
     transport = ASGITransport(app=app)
-    client = AsyncClient(transport=transport, base_url='http://test')
+    client = AsyncClient(transport=transport, base_url='http://127.0.0.1')
     try:
         yield client
     finally:
@@ -119,7 +119,7 @@ async def test_list_actions(asgi_client: AsyncClient, mock_registry: MagicMock) 
 @pytest.mark.asyncio
 async def test_notify_endpoint(asgi_client: AsyncClient) -> None:
     """Test that the notify endpoint returns 200 OK."""
-    response = await asgi_client.post('/api/notify')
+    response = await asgi_client.post('/api/notify', json={})
     assert response.status_code == 200
 
 
@@ -201,7 +201,7 @@ async def test_run_action_context_reaches_flow_and_subflow() -> None:
         return {'flow': dict(ctx.context), 'subflow': await allergy_check(dish)}
 
     app = create_reflection_asgi_app(ai._registry)
-    async with AsyncClient(transport=ASGITransport(app=app), base_url='http://test') as client:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url='http://127.0.0.1') as client:
         response = await client.post(
             '/api/runAction',
             json={'key': '/flow/order_dish', 'input': 'Smoked Salmon Tartine', 'context': caller},
@@ -224,7 +224,7 @@ async def test_run_action_rejects_non_object_context() -> None:
         return dish
 
     app = create_reflection_asgi_app(ai._registry)
-    async with AsyncClient(transport=ASGITransport(app=app), base_url='http://test') as client:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url='http://127.0.0.1') as client:
         response = await client.post(
             '/api/runAction',
             json={'key': '/flow/order_dish', 'input': 'Tartine', 'context': 'gold'},
@@ -344,7 +344,7 @@ async def _registry_asgi_client(registry: Registry) -> AsyncClient:
     """Build an ASGI client wired to a real Registry instance."""
     app = create_reflection_asgi_app(registry)
     transport = ASGITransport(app=app)
-    return AsyncClient(transport=transport, base_url='http://test')
+    return AsyncClient(transport=transport, base_url='http://127.0.0.1')
 
 
 @pytest.mark.asyncio
@@ -604,7 +604,7 @@ async def test_dev_ui_run_of_failing_flow_returns_message_and_trace_id(hex_ids: 
     _define_missing(ai)
     app = create_reflection_asgi_app(ai._registry)
 
-    async with AsyncClient(transport=ASGITransport(app=app), base_url='http://test') as client:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url='http://127.0.0.1') as client:
         response = await client.post('/api/runAction', json={'key': '/flow/missing', 'input': 'acme'})
 
     error = response.json()['error']
@@ -625,7 +625,7 @@ async def test_dev_ui_run_of_public_error_flow_returns_its_status_and_trace_id(h
 
     app = create_reflection_asgi_app(ai._registry)
 
-    async with AsyncClient(transport=ASGITransport(app=app), base_url='http://test') as client:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url='http://127.0.0.1') as client:
         response = await client.post('/api/runAction', json={'key': '/flow/order', 'input': '99'})
 
     error = response.json()['error']
@@ -673,7 +673,7 @@ async def test_run_action_flushes_dev_ui_collector_only() -> None:
             return dish
 
         app = create_reflection_asgi_app(ai._registry)
-        async with AsyncClient(transport=ASGITransport(app=app), base_url='http://test') as client:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url='http://127.0.0.1') as client:
             response = await client.post('/api/runAction', json={'key': '/flow/order_dish', 'input': 'Tartine'})
 
         assert response.status_code == 200
@@ -713,7 +713,7 @@ async def test_run_action_succeeds_when_dev_ui_collector_flush_raises() -> None:
             raise ValueError(f'sold out: {dish}')
 
         app = create_reflection_asgi_app(ai._registry)
-        async with AsyncClient(transport=ASGITransport(app=app), base_url='http://test') as client:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url='http://127.0.0.1') as client:
             ok_resp = await client.post('/api/runAction', json={'key': '/flow/order_dish', 'input': 'Tartine'})
             err_resp = await client.post('/api/runAction', json={'key': '/flow/fail_dish', 'input': 'Tartine'})
 
@@ -733,7 +733,7 @@ async def test_run_action_error_carries_python_traceback() -> None:
         raise ValueError(f'unknown allergen profile for {dish}')
 
     app = create_reflection_asgi_app(ai._registry)
-    async with AsyncClient(transport=ASGITransport(app=app), base_url='http://test') as client:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url='http://127.0.0.1') as client:
         response = await client.post('/api/runAction', json={'key': '/flow/check_allergens', 'input': 'Tartine'})
 
     stack = response.json()['error']['details']['stack']

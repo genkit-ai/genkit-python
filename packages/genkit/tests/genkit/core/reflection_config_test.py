@@ -180,7 +180,9 @@ def test_invalid_port_raises_rather_than_falling_back(value: str) -> None:
         resolve_reflection_config({'GENKIT_ENV': 'dev', 'GENKIT_REFLECTION_PORT': value})
 
 
-@pytest.mark.parametrize('host', ['127.0.0.1', '127.1.2.3', 'localhost', '::1', '[::1]', '0:0:0:0:0:0:0:1'])
+@pytest.mark.parametrize(
+    'host', ['127.0.0.1', '127.1.2.3', 'localhost', 'LOCALHOST', '::1', '[::1]', '0:0:0:0:0:0:0:1']
+)
 def test_loopback_hosts(host: str) -> None:
     assert is_loopback_host(host)
 

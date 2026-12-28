@@ -187,7 +187,7 @@ async def test_notify_url_in_dev_turns_tracing_on(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setenv(GENKIT_ENV, 'dev')
     app = create_reflection_asgi_app(Registry())
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url='http://test') as client:
+    async with AsyncClient(transport=transport, base_url='http://127.0.0.1') as client:
         response = await client.post('/api/notify', json={'telemetryServerUrl': 'http://127.0.0.1:4041'})
     assert response.status_code == 200
 

@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import os
 import signal
@@ -27,6 +28,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any, cast
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 import uvicorn
@@ -46,7 +48,12 @@ from genkit._core._error import Interrupt, format_exception_stack, get_reflectio
 from genkit._core._logger import get_logger
 from genkit._core._middleware import _MiddlewareMetadata
 from genkit._core._model import AgentInit, AgentInput, ModelRef
-from genkit._core._reflection_config import REFLECTION_SECRET_HEADER, secrets_equal
+from genkit._core._reflection_config import (
+    DEFAULT_REFLECTION_HOST,
+    REFLECTION_SECRET_HEADER,
+    is_loopback_host,
+    secrets_equal,
+)
 from genkit._core._registry import Registry
 from genkit._core._telemetry._http import connect_developer_ui_collector, flush_developer_ui_collector
 from genkit._core._telemetry._log_exporter import enable_log_export
@@ -226,6 +233,120 @@ class ActionRunner:
         return StreamingResponse(gen(), media_type='text/plain' if self.stream else 'application/json', headers=headers)
 
 
+_SAFE_HTTP_METHODS = frozenset({'GET', 'HEAD', 'OPTIONS'})
+_JSON_POST_PATHS = frozenset({'/api/runAction', '/api/notify', '/api/cancelAction'})
+
+
+def _parse_host_header(value: str) -> str | None:
+    """Extract the hostname or IP literal from an HTTP ``Host`` header."""
+    raw = value.strip()
+    if not raw:
+        return None
+    if raw.startswith('['):
+        end = raw.find(']')
+        if end == -1:
+            return None
+        host = raw[1:end]
+        rest = raw[end + 1 :]
+        if rest:
+            if not rest.startswith(':'):
+                return None
+            port = rest[1:]
+            if not (port.isascii() and port.isdigit() and 0 <= int(port) <= 65535):
+                return None
+        try:
+            ipaddress.IPv6Address(host)
+        except ValueError:
+            return None
+        return host
+    if ':' in raw:
+        host, _, port = raw.partition(':')
+        if not host or ':' in port:
+            return None
+        if not (port.isascii() and port.isdigit() and 0 <= int(port) <= 65535):
+            return None
+        return host.lower()
+    return raw.lower()
+
+
+def _is_loopback_origin(value: str) -> bool:
+    """True when an ``Origin`` header is a well-formed ``http(s)`` loopback origin."""
+    raw = value.strip()
+    if not raw or raw.lower() == 'null':
+        return False
+    try:
+        parsed = urlsplit(raw)
+        port = parsed.port
+    except ValueError:
+        return False
+    if parsed.scheme not in ('http', 'https'):
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    if parsed.path or parsed.query or parsed.fragment or parsed.hostname is None:
+        return False
+    expected_host = f'[{parsed.hostname}]' if ':' in parsed.hostname else parsed.hostname
+    expected_netloc = f'{expected_host}:{port}' if port is not None else expected_host
+    if parsed.netloc.lower() != expected_netloc:
+        return False
+    return is_loopback_host(parsed.hostname)
+
+
+def _is_json_content_type(value: str) -> bool:
+    """True when the ``Content-Type`` media type is ``application/json`` (ignoring parameters)."""
+    return value.split(';', 1)[0].strip().lower() == 'application/json'
+
+
+class ReflectionSecurityMiddleware:
+    """Guards the reflection server against DNS rebinding and cross-site browser requests.
+
+    Plain ASGI rather than ``BaseHTTPMiddleware`` so streaming ``runAction``
+    responses pass through untouched.
+    """
+
+    def __init__(self, app: ASGIApp, *, enforce_loopback_host: bool = True) -> None:
+        self._app = app
+        self._enforce_loopback_host = enforce_loopback_host
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope['type'] != 'http':
+            await self._app(scope, receive, send)
+            return
+
+        headers = Headers(scope=scope)
+        if self._enforce_loopback_host:
+            hosts = headers.getlist('host')
+            host = _parse_host_header(hosts[0]) if len(hosts) == 1 else None
+            if host is None or not is_loopback_host(host):
+                await JSONResponse({'error': 'Forbidden: non-loopback Host header'}, status_code=403)(
+                    scope, receive, send
+                )
+                return
+
+        method = scope['method'].upper()
+        if method not in _SAFE_HTTP_METHODS:
+            if any(v.strip().lower() == 'cross-site' for v in headers.getlist('sec-fetch-site')):
+                await JSONResponse({'error': 'Forbidden: cross-site request'}, status_code=403)(scope, receive, send)
+                return
+            origins = headers.getlist('origin')
+            if origins and (len(origins) != 1 or not _is_loopback_origin(origins[0])):
+                await JSONResponse({'error': 'Forbidden: non-loopback Origin header'}, status_code=403)(
+                    scope, receive, send
+                )
+                return
+
+        if method == 'POST' and scope['path'] in _JSON_POST_PATHS:
+            content_types = headers.getlist('content-type')
+            if len(content_types) != 1 or not _is_json_content_type(content_types[0]):
+                await JSONResponse(
+                    {'error': 'Unsupported Media Type: Content-Type must be application/json'},
+                    status_code=415,
+                )(scope, receive, send)
+                return
+
+        await self._app(scope, receive, send)
+
+
 class ReflectionAuthMiddleware:
     """Rejects requests that do not carry the configured secret.
 
@@ -275,6 +396,7 @@ def create_reflection_asgi_app(
     on_shutdown: LifecycleHook | None = None,
     version: str = GENKIT_VERSION,
     secret: str | None = None,
+    host: str = DEFAULT_REFLECTION_HOST,
 ) -> Starlette:
     active_actions: dict[str, asyncio.Task[Any]] = {}
 
@@ -419,15 +541,17 @@ def create_reflection_asgi_app(
     routes = [
         Route('/api/__health', health, methods=['GET']),
     ]
-    # Dev only: it kills the process and answers GET, so any page that can
-    # cause a request to it could take the process down.
+    # Dev only: terminates the process, so only POST is accepted and it is
+    # guarded by Host/Origin/Sec-Fetch-Site checks.
     if is_dev_environment():
-        routes.append(Route('/api/__quitquitquit', terminate, methods=['GET', 'POST']))
+        routes.append(Route('/api/__quitquitquit', terminate, methods=['POST']))
 
-    middleware: list[Middleware] = []
+    # ty (0.0.x) cannot match any factory against Starlette's ParamSpec'd
+    # `_MiddlewareFactory` protocol, including this documented form.
+    middleware: list[Middleware] = [
+        Middleware(ReflectionSecurityMiddleware, enforce_loopback_host=is_loopback_host(host)),  # ty: ignore[invalid-argument-type]
+    ]
     if secret:
-        # ty (0.0.x) cannot match any factory against Starlette's ParamSpec'd
-        # `_MiddlewareFactory` protocol, including this documented form.
         middleware.append(Middleware(ReflectionAuthMiddleware, secret=secret))  # ty: ignore[invalid-argument-type]
 
     app = Starlette(

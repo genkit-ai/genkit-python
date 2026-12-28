@@ -190,7 +190,7 @@ def is_loopback_host(host: str) -> bool:
     dotted-quad ``127.x``); a hostname like ``127.internal.example`` may
     resolve anywhere.
     """
-    if host == 'localhost':
+    if host.lower() == 'localhost':
         return True
     try:
         return ipaddress.ip_address(host.removeprefix('[').removesuffix(']')).is_loopback

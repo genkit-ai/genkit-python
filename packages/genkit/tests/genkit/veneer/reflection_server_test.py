@@ -429,3 +429,40 @@ async def test_run_main_inside_running_loop_points_to_await() -> None:
         warnings.simplefilter('error', RuntimeWarning)
         with pytest.raises(RuntimeError, match=r'await main\(\)'):
             ai.run_main(main())
+
+
+def test_reflection_server_enforces_host_csrf_and_json_guards() -> None:
+    """The live loopback reflection server rejects DNS rebinding, cross-site POSTs, and text/plain CSRF."""
+    port = _find_free_port()
+    with mock.patch.dict(os.environ, {GENKIT_ENV: GenkitEnvironment.DEV}):
+        ai = _genkit_on_port(port)
+
+        @ai.flow()
+        async def greet(name: str) -> str:
+            return f'Hello, {name}!'
+
+        assert ai._reflection_ready.wait(timeout=5)  # pyright: ignore[reportPrivateUsage]
+        url = f'http://127.0.0.1:{port}'
+        assert httpx.get(f'{url}/api/actions', headers={'Host': 'evil.example:3100'}, timeout=1.0).status_code == 403
+        assert (
+            httpx.post(
+                f'{url}/api/runAction',
+                content='{"key": "/flow/greet", "input": "world"}',
+                headers={'Content-Type': 'text/plain'},
+                timeout=1.0,
+            ).status_code
+            == 415
+        )
+        assert (
+            httpx.post(
+                f'{url}/api/notify',
+                json={},
+                headers={'Sec-Fetch-Site': 'cross-site', 'Origin': 'https://evil.example'},
+                timeout=1.0,
+            ).status_code
+            == 403
+        )
+        assert httpx.get(f'{url}/api/__quitquitquit', timeout=1.0).status_code == 405
+        ok = httpx.post(f'{url}/api/runAction', json={'key': '/flow/greet', 'input': 'world'}, timeout=1.0)
+        assert ok.status_code == 200
+        assert ok.json()['result'] == 'Hello, world!'

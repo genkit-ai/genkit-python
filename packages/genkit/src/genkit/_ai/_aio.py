@@ -1456,7 +1456,7 @@ class Genkit:
                     config.host,
                 )
 
-            app = create_reflection_asgi_app(registry=self._registry, secret=config.secret)
+            app = create_reflection_asgi_app(registry=self._registry, secret=config.secret, host=config.host)
             # If the application configured uvicorn loggers, leave log_config
             # and log_level at None so uvicorn's Config doesn't re-apply
             # dictConfig or overwrite levels; ReflectionLogFilter filters
